@@ -43,6 +43,7 @@ from zfs_repository import (
     mounts_stacked_on,
     parse_rate_limit,
     parse_zfs_bytes,
+    pool_covering_path,
     valid_rate_limit,
     validate_dest_mount_chain,
     zvol_device_path,
@@ -2011,6 +2012,65 @@ class TestValidateDestMountChain(unittest.TestCase):
             ok, message, _ = validate_dest_mount_chain("/missing-pool/proxmox")
         self.assertFalse(ok)
         self.assertIn("shadowed", message)
+
+
+class TestPoolCoveringPath(unittest.TestCase):
+    """pool_covering_path names the pool a local endpoint's files land on."""
+
+    def _fake_mount_rows(self, m, rows, rc=0, stderr=""):
+        stdout = "\n".join(f"{name}\t{mp}\t{mounted}" for name, mp, mounted in rows)
+        m.set_command_handler(
+            r"zfs list -H -o name,mountpoint,mounted",
+            lambda cmd, **kwargs: m._completed(stdout, stderr=stderr, rc=rc),
+        )
+
+    def test_deepest_mounted_dataset_names_the_pool(self):
+        with mock_subprocess() as m:
+            self._fake_mount_rows(
+                m,
+                [("tank", "/tank", "yes"), ("tank/proxmox", "/tank/proxmox", "yes")],
+            )
+            pool = pool_covering_path("/tank/proxmox/host/etc/")
+        self.assertEqual(pool, "tank")
+
+    def test_nested_pools_pick_the_deepest(self):
+        # Another pool's dataset mounted below tank's: the files land there.
+        with mock_subprocess() as m:
+            self._fake_mount_rows(
+                m,
+                [("tank", "/tank", "yes"), ("fivebays/backups", "/tank/proxmox", "yes")],
+            )
+            pool = pool_covering_path("/tank/proxmox/etc")
+        self.assertEqual(pool, "fivebays")
+
+    def test_unmounted_deeper_dataset_does_not_count(self):
+        # Its mountpoint is just a directory on the dataset above it.
+        with mock_subprocess() as m:
+            self._fake_mount_rows(
+                m,
+                [("tank", "/tank", "yes"), ("fivebays/backups", "/tank/proxmox", "no")],
+            )
+            pool = pool_covering_path("/tank/proxmox/etc")
+        self.assertEqual(pool, "tank")
+
+    def test_only_unmounted_datasets_name_no_pool(self):
+        with mock_subprocess() as m:
+            self._fake_mount_rows(m, [("tank", "/tank", "no")])
+            self.assertIsNone(pool_covering_path("/tank/etc"))
+
+    def test_path_off_zfs_has_no_pool(self):
+        with mock_subprocess() as m:
+            self._fake_mount_rows(m, [("tank", "/tank", "yes")])
+            self.assertIsNone(pool_covering_path("/var/backups"))
+
+    def test_empty_path_has_no_pool(self):
+        self.assertIsNone(pool_covering_path(""))
+        self.assertIsNone(pool_covering_path("  "))
+
+    def test_zfs_list_failure_names_no_pool(self):
+        with mock_subprocess() as m:
+            self._fake_mount_rows(m, [], rc=1, stderr="permission denied")
+            self.assertIsNone(pool_covering_path("/tank/etc"))
 
 
 class TestFindUnreachableMounts(unittest.TestCase):

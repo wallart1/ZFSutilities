@@ -756,8 +756,16 @@ class TestBackupRunDialog(unittest.TestCase):
             build_post_backup_command=MagicMock(),
             build_backup_prune_command=MagicMock(),
             prepare_rsync_destination=MagicMock(return_value=True),
+            # Mocked for the same reason as the fence: the real resolver
+            # reads the mount state and the enclosure inventory.
+            resolve_rsync_rate=MagicMock(return_value=""),
             _do_generate_snap=MagicMock(),
         )
+
+    def _ok_dialog(self, backup_page):
+        dialog_mock = MagicMock()
+        dialog_mock.run.return_value = backup_page.Gtk.ResponseType.OK
+        backup_page.Gtk.MessageDialog.return_value = dialog_mock
 
     def test_cancel_logs_cancellation_and_returns(self):
         with mock_gtk(fresh=True):
@@ -841,7 +849,73 @@ class TestBackupRunDialog(unittest.TestCase):
             backup_page.on_backup_run(app, app.ctx)
 
             backup_page.build_rsync_command.assert_called_once_with(
-                "remote:/src", "/dst", excludes=["*.tmp", "cache/"]
+                "remote:/src", "/dst", excludes=["*.tmp", "cache/"], rate_limit=""
+            )
+
+    def test_pull_step_is_built_with_the_resolved_rate(self):
+        """The resolver's answer (job limit, tightened by caps) reaches the command."""
+        with mock_gtk(fresh=True):
+            import backup_page
+
+        app = _FakeBackupApp()
+        app.backup_nextsnap_entry.set_text("@daily-2026-06-11T12:00-d")
+        app.backup_pull_steps_active.set_active(True)
+        app.backup_pull_store.append([True, "remote:/src", "/dst", ""])
+        self._ok_dialog(backup_page)
+
+        with self._patch_run(backup_page):
+            backup_page.collect_backup_config.return_value["variables"] = {
+                "transfer_rate_limit": "100M"
+            }
+            backup_page.resolve_rsync_rate.return_value = "60M"
+            backup_page.on_backup_run(app, app.ctx)
+
+            backup_page.resolve_rsync_rate.assert_called_once_with(
+                "remote:/src", "/dst", "100M", app.ctx.zfs_repository
+            )
+            backup_page.build_rsync_command.assert_called_once_with(
+                "remote:/src", "/dst", excludes=[], rate_limit="60M"
+            )
+
+    def test_invalid_rate_skips_rsync_step(self):
+        """None from the resolver (it logged the WARN) builds no step."""
+        with mock_gtk(fresh=True):
+            import backup_page
+
+        app = _FakeBackupApp()
+        app.backup_nextsnap_entry.set_text("@daily-2026-06-11T12:00-d")
+        app.backup_pull_steps_active.set_active(True)
+        app.backup_pull_store.append([True, "remote:/src", "/dst", ""])
+        self._ok_dialog(backup_page)
+
+        with self._patch_run(backup_page):
+            backup_page.resolve_rsync_rate.return_value = None
+            backup_page.on_backup_run(app, app.ctx)
+
+            backup_page.build_rsync_command.assert_not_called()
+
+    def test_zfs_keys_copy_is_built_with_the_resolved_rate(self):
+        with mock_gtk(fresh=True):
+            import backup_page
+
+        app = _FakeBackupApp()
+        app.backup_nextsnap_entry.set_text("@daily-2026-06-11T12:00-d")
+        self._ok_dialog(backup_page)
+
+        with self._patch_run(backup_page):
+            collected = backup_page.collect_backup_config.return_value
+            collected["variables"] = {"transfer_rate_limit": "100M"}
+            collected["zfs_keys_path"] = "/keys/src"
+            collected["zfs_keys_dest"] = "/tank/keys"
+            backup_page.resolve_rsync_rate.return_value = "60M"
+            with patch.object(backup_page, "is_dataset_encrypted", return_value=True):
+                backup_page.on_backup_run(app, app.ctx)
+
+            backup_page.resolve_rsync_rate.assert_called_once_with(
+                "/keys/src", "/tank/keys", "100M", app.ctx.zfs_repository
+            )
+            backup_page.build_rsync_command.assert_called_once_with(
+                "/keys/src", "/tank/keys", rate_limit="60M"
             )
 
     def test_fenced_destination_skips_rsync_step(self):

@@ -106,15 +106,20 @@ This script copies the whole set, once per run, into
 `<pool>/zfsutilities/settings-backups/<timestamp>/` on every online pool —
 the same dataset family the iSCSI state map uses, created on first use.
 Each backup carries a `manifest.json` recording the host, the node mode, the
-retention, and every file with its mode and size. File modes survive the
-round trip, so the 0600 of `smtp-credentials.json` stays root-only. A
+retention, and every file with its mode and size. Every file is copied for
+its content and then given its original mode, so the 0600 of
+`smtp-credentials.json` stays root-only. Timestamps travel when the pool
+accepts them. Ownership, ACLs, and extended attributes are not part of a
+backup. A
 short `flock` serializes backup and restore runs against each other.
 
 Two-node hosts write to the configured pools (`POOL_TARGET`), exactly where
 `export-iscsi-state` writes the state map. Single-node hosts write to every
 online pool, because no `POOL_TARGET` exists there. An offline pool is
-skipped with an informational note — a rotation pool spends most of its time
-offline, and the remaining pools still receive the copy.
+skipped with a debug note: a rotation pool spends most of its time offline,
+and the remaining pools still receive the copy. The note stays out of the
+cron log unless `ZFSUTILITIES_MSG_LEVEL=DEBUG` is set; the session log
+keeps it.
 
 Every run prunes backup entries older than the retention. A daily line in
 `/etc/cron.d/zfsutilities` runs the backup once a night (default 00:17, off

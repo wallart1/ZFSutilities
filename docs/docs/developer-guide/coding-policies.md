@@ -523,13 +523,15 @@ intentional patterns:
   (e.g. by name from a sourced helper or heredoc).
 
 Run ShellCheck from the repository root on the bash modules and tests
-(`bin/watchall` and the Python scripts under `share/dev/` are not shell;
-`lib/*.sh` keeps the Python pacer out of the glob):
+(`bin/watchall`, `lib/pace_stream.py`, and the Python scripts under
+`share/dev/` are not shell; the `find` commands exclude them, and
+`lib/*.sh` keeps the pacer out of the glob, so the extension-less bash
+helper `lib/rsync-paced-rsh` is named explicitly):
 
 ```bash
 shellcheck -S warning \
     $(find bin -maxdepth 1 -type f ! -name watchall) \
-    lib/*.sh tests/test-* tests/integration/* \
+    lib/*.sh lib/rsync-paced-rsh tests/test-* tests/integration/* \
     tests/integrated/itf tests/integrated/lib/*.sh \
     tests/integrated/journeys/*.journey \
     tests/integrated/journeys/survey-lib.sh \

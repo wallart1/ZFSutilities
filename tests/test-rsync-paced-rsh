@@ -1,0 +1,199 @@
+#!/usr/bin/bash
+# shellcheck disable=SC1090,SC2034,SC2154
+# tests/test-rsync-paced-rsh — lib/rsync-paced-rsh, rsync's remote shell with
+# the pacer (lib/pace_stream.py) spliced into both directions of the transport.
+#
+# The error paths run everywhere. The transfer checks drive the real rsync
+# through the helper's local transport and are skipped when rsync is absent.
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/test-lib.sh"
+
+setup_test_env
+
+HELPER="$mydir/lib/rsync-paced-rsh"
+PACED_TEST_DIR=$(mktemp -d)
+FAKE_BIN="$PACED_TEST_DIR/fakebin"
+mkdir -p "$FAKE_BIN"
+
+# A rate nothing else on the machine is likely to pace at, so the leftover
+# check below finds this suite's pacers and no one else's.
+PACED_MARK_RATE=9876543
+
+need_rsync() {
+    if ! command -v rsync >/dev/null 2>&1; then
+        test_skip "rsync is not installed"
+        return 1
+    fi
+    return 0
+}
+
+# True when the span between two `date +%s.%N` readings is at least $3 seconds.
+elapsed_at_least() {
+    python3 -c '
+import sys
+sys.exit(0 if float(sys.argv[2]) - float(sys.argv[1]) >= float(sys.argv[3]) else 1)
+' "$1" "$2" "$3"
+}
+
+# A stand-in for ssh: records what it was handed, exits with $PACED_FAKE_RC.
+cat > "$FAKE_BIN/ssh" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$*" >> "$PACED_FAKE_LOG"
+exit "$PACED_FAKE_RC"
+EOF
+chmod +x "$FAKE_BIN/ssh"
+export PACED_FAKE_LOG="$PACED_TEST_DIR/ssh_args"
+
+test_usage_error_without_arguments() {
+    test_start "No arguments: usage error before any byte moves"
+    local err rc
+    err=$("$HELPER" 2>&1 >/dev/null)
+    rc=$?
+    assert_contains "$err" "usage: rsync-paced-rsh"
+    assert_rc 2 "$rc"
+}
+
+test_usage_error_without_remote_command() {
+    test_start "Rate and host but no remote command: usage error"
+    local err rc
+    err=$("$HELPER" 1K localhost 2>&1 >/dev/null)
+    rc=$?
+    assert_contains "$err" "usage: rsync-paced-rsh"
+    assert_rc 2 "$rc"
+}
+
+test_missing_pacer_exits_2() {
+    test_start "Pacer not beside the helper: rc 2 before any byte moves"
+    local lone="$PACED_TEST_DIR/lone" err rc
+    mkdir -p "$lone"
+    cp "$HELPER" "$lone/"
+    err=$("$lone/rsync-paced-rsh" 1K localhost true 2>&1 >/dev/null)
+    rc=$?
+    assert_contains "$err" "pace_stream.py not found"
+    assert_rc 2 "$rc"
+}
+
+test_transport_exit_status_becomes_the_helpers() {
+    test_start "The transport's exit status is the helper's own"
+    local rc
+    : > "$PACED_FAKE_LOG"
+    PACED_FAKE_RC=7 PATH="$FAKE_BIN:$PATH" "$HELPER" 1K somehost rsync --server . /x >/dev/null
+    rc=$?
+    assert_equals "somehost rsync --server . /x" "$(cat "$PACED_FAKE_LOG")"
+    assert_rc 7 "$rc"
+}
+
+test_rsync_reports_ssh_failure_as_255() {
+    test_start "rsync sees a failing remote shell as rc 255, as with plain ssh"
+    need_rsync || return 0
+    local src="$PACED_TEST_DIR/tiny" rc
+    echo hi > "$src"
+    : > "$PACED_FAKE_LOG"
+    PACED_FAKE_RC=255 timeout 30 rsync -a --rsh="$HELPER 1K" "$src" fakehost:/nowhere/ 2>/dev/null
+    rc=$?
+    assert_rc 255 "$rc"
+}
+
+test_paced_local_copy_is_byte_identical() {
+    test_start "Paced local copy lands a byte-identical file"
+    need_rsync || return 0
+    local src="$PACED_TEST_DIR/payload" dst="$PACED_TEST_DIR/dest" rc
+    head -c 65536 /dev/urandom > "$src"
+    mkdir -p "$dst"
+    timeout 60 rsync -a --rsh="$HELPER --local 2M" "$src" "localhost:$dst/" 2>/dev/null
+    rc=$?
+    assert_rc 0 "$rc"
+    if cmp -s "$src" "$dst/payload"; then
+        test_pass
+    else
+        test_fail "copied file differs from the source"
+    fi
+}
+
+test_local_transport_lands_protected_paths() {
+    test_start "Local transport undoes rsync's argument protection (spaces, parentheses)"
+    need_rsync || return 0
+    local src="$PACED_TEST_DIR/payload2" dst="$PACED_TEST_DIR/dest (odd) name" rc
+    echo protected > "$src"
+    mkdir -p "$dst"
+    # Directly exec'ing the server command would receive the backslashes
+    # rsync puts before "(" and ")" for a remote shell to strip.
+    timeout 30 rsync -a --rsh="$HELPER --local 2M" "$src" "localhost:$dst/" 2>/dev/null
+    rc=$?
+    assert_rc 0 "$rc"
+    if cmp -s "$src" "$dst/payload2"; then
+        test_pass
+    else
+        test_fail "file did not land in '$dst'"
+    fi
+}
+
+test_tiny_copy_is_not_held_for_a_chunk() {
+    test_start "A few bytes at 1K finish at once: the relay never waits for a chunk"
+    need_rsync || return 0
+    local src="$PACED_TEST_DIR/three" dst="$PACED_TEST_DIR/dest3" rc start end
+    printf 'abc' > "$src"
+    mkdir -p "$dst"
+    start=$(date +%s.%N)
+    timeout 30 rsync -a --rsh="$HELPER --local 1K" "$src" "localhost:$dst/" 2>/dev/null
+    rc=$?
+    end=$(date +%s.%N)
+    # A pacer that read a full 64 KiB before writing would stall the
+    # protocol handshake until the timeout (rc 124).
+    assert_rc 0 "$rc"
+    if elapsed_at_least "$start" "$end" 20; then
+        test_fail "the protocol handshake was held back for most of the run"
+    else
+        test_pass
+    fi
+}
+
+test_paced_copy_respects_its_cap() {
+    test_start "A paced copy takes at least as long as its cap allows"
+    need_rsync || return 0
+    local src="$PACED_TEST_DIR/capped" dst="$PACED_TEST_DIR/dest4" rc start end
+    head -c 262144 /dev/urandom > "$src"
+    mkdir -p "$dst"
+    start=$(date +%s.%N)
+    timeout 60 rsync -a --rsh="$HELPER --local 100K" "$src" "localhost:$dst/" 2>/dev/null
+    rc=$?
+    end=$(date +%s.%N)
+    assert_rc 0 "$rc"
+    # 256 KiB at 100K: the first 64 KiB chunk is immediate, the remaining
+    # 192 KiB take 1.875 s. A limit that did nothing would finish in well
+    # under a second.
+    if elapsed_at_least "$start" "$end" 1.6; then
+        test_pass
+    else
+        test_fail "copy of 256 KiB at 100K took less than 1.6 s"
+    fi
+}
+
+test_no_pacer_outlives_rsync() {
+    test_start "No pacer process survives the rsync that started it"
+    need_rsync || return 0
+    local src="$PACED_TEST_DIR/marked" dst="$PACED_TEST_DIR/dest5" rc left
+    head -c 65536 /dev/urandom > "$src"
+    mkdir -p "$dst"
+    timeout 60 rsync -a --rsh="$HELPER --local $PACED_MARK_RATE" "$src" "localhost:$dst/" \
+        2>/dev/null
+    rc=$?
+    assert_rc 0 "$rc"
+    sleep 0.5
+    left=$(pgrep -f "pace_stream[.]py $PACED_MARK_RATE" || true)
+    assert_equals "" "$left"
+}
+
+test_usage_error_without_arguments
+test_usage_error_without_remote_command
+test_missing_pacer_exits_2
+test_transport_exit_status_becomes_the_helpers
+test_rsync_reports_ssh_failure_as_255
+test_paced_local_copy_is_byte_identical
+test_local_transport_lands_protected_paths
+test_tiny_copy_is_not_held_for_a_chunk
+test_paced_copy_respects_its_cap
+test_no_pacer_outlives_rsync
+
+rm -rf "${PACED_TEST_DIR:?}"
+teardown_test_env
+test_summary

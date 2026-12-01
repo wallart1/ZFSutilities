@@ -16,6 +16,7 @@ from command_builders import (
     build_send_receive_command,
     parse_rsync_endpoint,
     prepare_rsync_destination,
+    resolve_rsync_rate,
 )
 from config_core import BACKUP_DEFAULTS
 from feature_config import (
@@ -110,7 +111,10 @@ _BACKUP_VAR_TOOLTIPS = {
     "verify_after_transfer": (
         "Y = compare destination snapshot GUID with source after each receive; mismatch is fatal."
     ),
-    "transfer_rate_limit": "Max transfer rate for the pacer (e.g. 200M, 1G); empty = no limit.",
+    "transfer_rate_limit": (
+        "Max transfer rate for send/receive (pacer) and rsync pull steps (e.g. 200M, 1G); "
+        "empty = no limit."
+    ),
 }
 
 
@@ -691,6 +695,10 @@ def on_backup_run(app, ctx):
         active_pulls = []
         log_msg("INFO: Pull steps disabled by user; skipping")
 
+    # One rate for every transfer in the job: each rsync step resolves it
+    # against the enclosure caps of the pools it touches, and the
+    # send/receive engine does the same for its own transfers.
+    activity_rate = variables.get("transfer_rate_limit", "")
     done_hosts = set()
 
     for source, dest, excludes_text in active_pulls:
@@ -710,8 +718,12 @@ def on_backup_run(app, ctx):
         excludes = shlex.split(excludes_text.strip()) if excludes_text.strip() else []
         if dryrun:
             log_msg(f"INFO: Dry-run: Would rsync {source} -> {dest}")
-        else:
-            steps.append(build_rsync_command(source, dest, excludes=excludes))
+            continue
+        # None after the WARN that skips the step (an invalid rate).
+        rate_limit = resolve_rsync_rate(source, dest, activity_rate, ctx.zfs_repository)
+        if rate_limit is None:
+            continue
+        steps.append(build_rsync_command(source, dest, excludes=excludes, rate_limit=rate_limit))
 
     # Optional ZFS keys backup
     zfs_keys_path = backup_cfg.get("zfs_keys_path", "").strip()
@@ -748,7 +760,16 @@ def on_backup_run(app, ctx):
                     elif dryrun:
                         log_msg(f"INFO: Dry-run: Would rsync {zfs_keys_path} -> {zfs_keys_dest}")
                     else:
-                        steps.append(build_rsync_command(zfs_keys_path, zfs_keys_dest))
+                        # None after the WARN that skips the step (an invalid rate).
+                        rate_limit = resolve_rsync_rate(
+                            zfs_keys_path, zfs_keys_dest, activity_rate, ctx.zfs_repository
+                        )
+                        if rate_limit is not None:
+                            steps.append(
+                                build_rsync_command(
+                                    zfs_keys_path, zfs_keys_dest, rate_limit=rate_limit
+                                )
+                            )
         else:
             if not is_dataset_encrypted(zfs_keys_dest):
                 log_msg(
@@ -761,7 +782,14 @@ def on_backup_run(app, ctx):
             elif dryrun:
                 log_msg(f"INFO: Dry-run: Would rsync {zfs_keys_path} -> {zfs_keys_dest}")
             else:
-                steps.append(build_rsync_command(zfs_keys_path, zfs_keys_dest))
+                # None after the WARN that skips the step (an invalid rate).
+                rate_limit = resolve_rsync_rate(
+                    zfs_keys_path, zfs_keys_dest, activity_rate, ctx.zfs_repository
+                )
+                if rate_limit is not None:
+                    steps.append(
+                        build_rsync_command(zfs_keys_path, zfs_keys_dest, rate_limit=rate_limit)
+                    )
 
     # Send/receive steps
     pause_scrubs = backup_cfg.get("pause_scrubs", False)

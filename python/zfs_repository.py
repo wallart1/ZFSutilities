@@ -130,13 +130,7 @@ def validate_dest_mount_chain(dest):
     if rows is None:
         return False, "could not verify the destination mount chain: zfs list failed", None
 
-    # Datasets whose mountpoint lies on the destination path, deepest first.
-    chain = [
-        (name, mountpoint, mounted)
-        for name, mountpoint, mounted in rows
-        if abs_path == mountpoint or abs_path.startswith(mountpoint + "/")
-    ]
-    chain.sort(key=lambda item: len(item[1]), reverse=True)
+    chain = _covering_datasets(abs_path, rows)
 
     for name, mountpoint, mounted in chain:
         if mounted != "yes":
@@ -161,6 +155,42 @@ def validate_dest_mount_chain(dest):
             )
     base = chain[0][1] if chain else None
     return True, "", base
+
+
+def _covering_datasets(abs_path, rows):
+    """Datasets whose mountpoint lies on *abs_path*, deepest mountpoint first."""
+    chain = [
+        (name, mountpoint, mounted)
+        for name, mountpoint, mounted in rows
+        if abs_path == mountpoint or abs_path.startswith(mountpoint + "/")
+    ]
+    chain.sort(key=lambda item: len(item[1]), reverse=True)
+    return chain
+
+
+def pool_covering_path(path):
+    """Return the pool of the deepest mounted ZFS filesystem on *path*.
+
+    The transfer-rate resolver caps a transfer by the pools it touches, and
+    an rsync step touches the pool of the dataset its local endpoint sits
+    on — the deepest mounted one when datasets nest, since that is where
+    the files land (an unmounted dataset's mountpoint is just a directory
+    on the next dataset up).
+
+    Returns None when *path* is not on a ZFS filesystem or the mount state
+    cannot be listed: an endpoint off ZFS touches no pool, and an
+    unlistable state is no reason to name one.
+    """
+    if not path or not path.strip():
+        return None
+    rows = _list_fs_mount_state()
+    if rows is None:
+        return None
+    abs_path = os.path.normpath(os.path.abspath(path))
+    for name, _mountpoint, mounted in _covering_datasets(abs_path, rows):
+        if mounted == "yes":
+            return name.split("/", 1)[0]
+    return None
 
 
 def find_unreachable_mounts():

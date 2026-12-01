@@ -27,3 +27,40 @@ or, under sudo on the dev host:
     python3 -m pytest tests/python/test_backup_payload_e2e.py -q -k migrate
 
 ---
+## Bare `DEBUG:` lines print to the terminal by default
+
+Three scripts log their debug lines through a bare
+`log_msg "DEBUG: ..."`: `bin/zfscheckrunningvms` (Proxmox tools not
+found), `bin/zfsscruball` (both "issuing zpool scrub command" lines),
+and `bin/zfs-send-receive` (Proxmox tools not available). The bash gate
+is "unset = print every message", so those lines reach the terminal and
+the cron log of every run. A `VERB:` line routed through `log_verb`
+stays off the terminal, and the GUI viewers' default threshold is
+`INFO`.
+
+`bashinit` has `log_debug` for exactly this case: the sibling of
+`log_verb`, kept in the session log and shown only under a `DEBUG` gate.
+`tests/test-logging` covers the helper itself.
+
+Fix shape: route the lines through `log_debug` and pin each script's
+output with a test.
+
+Found 2026-11-30 while adding `log_debug` for the settings-backup pool
+copy fix; outside that fix's scope.
+
+---
+
+## backup-settings logs its VERB lines bare, so they reach the cron log
+
+`bin/backup-settings` emits three `VERB:` messages through a bare
+`log_msg`: the optional-file skip, the missing-profiles-directory skip,
+and the prune record. The bash gate prints every message when no level is
+set, so `VERB: smtp-credentials.json not present — skipped` appears in the
+nightly cron log of every host without that file. `log_verb` exists for
+exactly this purpose. Fix shape: route the three calls through `log_verb`
+and pin the default-off behavior in `tests/test-backup-settings`.
+
+Found 2026-11-30 while moving the offline-pool line to `DEBUG`; not part
+of that request.
+
+---

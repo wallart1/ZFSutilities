@@ -523,6 +523,13 @@ mirror is `log_verb <text...>`: the message is logged at `VERB` level, so it
 stays off the terminal unless the operator's gate allows `VERB`, while the
 session log keeps it either way.
 
+`log_debug <text...>` is the same helper one level down. The message is
+logged at `DEBUG`, so only a `DEBUG` gate shows it on the terminal, while
+the session log keeps it. A standing condition that an unattended run would
+otherwise report every night belongs here; `backup-settings` reports an
+offline rotation pool this way. A bare `log_msg "DEBUG: ..."` has no such
+floor: with no gate set, it prints with every other message.
+
 `archive-vm` sets the gate to `WARN` for the archive engine calls. An archive
 run therefore narrates its own steps, and the engine speaks only when
 something is wrong. A message that must survive a driven gate lifts the gate

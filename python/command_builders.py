@@ -9,7 +9,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from logging_config import log_msg
-from zfs_repository import validate_dest_mount_chain
+from path_utils import find_script
+from zfs_repository import (
+    ZfsRepository,
+    parse_rate_limit,
+    pool_covering_path,
+    validate_dest_mount_chain,
+)
 
 # Regex: \[\s*[\d.]+\s*[kKMGTP]?i?B/s\]
 # Purpose: Match pv progress output rate fields like [28.1MiB/s] or [ 148MiB/s].
@@ -226,8 +232,72 @@ DEFAULT_RSYNC_EXCLUDES = (
     "**/.cache/doc/",
 )
 
+# rsync's --bwlimit carries whole KiB per second only: rsync re-serializes
+# the rate for the remote side as an integer KiB count, so nothing smaller
+# than 1 KiB/s can be expressed, and a count above 2^31-1 overflows that
+# integer (rsync 3.2.7 forwards a negative limit; 3.5.0 drops the option).
+RSYNC_BWLIMIT_MIN_KIB = 1
+RSYNC_BWLIMIT_MAX_KIB = 2**31 - 1
 
-def build_rsync_command(source, dest, remote_log_path=None, excludes=None):
+
+def rsync_bwlimit(rate):
+    """Translate a pacer-grammar rate into rsync's ``--bwlimit`` spelling.
+
+    rsync's own RATE grammar only partly overlaps the pacer's — a bare
+    number is KiB/s there and bytes/s here, ``MB`` is 1000-based there and
+    1024-based here, and the ``E`` multiplier is unknown to it — so the
+    rate is parsed by the one parser the pipelines use and re-emitted in
+    whole KiB, the unit rsync keeps internally. Between the bounds the KiB
+    are floored, so a pull never runs above the configured rate; outside
+    them the rate is clamped to the nearest bound rsync can carry.
+
+    Returns "" for an empty rate (no limit). Raises ValueError on a rate
+    outside the pacer grammar — zero included, which rsync would read as
+    "no limit".
+    """
+    text = (rate or "").strip()
+    if not text:
+        return ""
+    bytes_per_sec = parse_rate_limit(text)
+    if bytes_per_sec is None:
+        raise ValueError(f"invalid rate limit {text!r}")
+    kib = min(max(bytes_per_sec // 1024, RSYNC_BWLIMIT_MIN_KIB), RSYNC_BWLIMIT_MAX_KIB)
+    return f"--bwlimit={kib}K"
+
+
+def _rsync_rate_adjustment(rate):
+    """Describe the bound rsync forces on pacer-grammar *rate*, or None.
+
+    A step moving at a rate the operator did not type must say so in the
+    session log, the same way an enclosure cap does.
+    """
+    text = (rate or "").strip()
+    if not text:
+        return None
+    bytes_per_sec = parse_rate_limit(text)
+    if bytes_per_sec is None:
+        return None
+    if bytes_per_sec < 1024:
+        return f"Rate limit {text!r} is below rsync's 1K minimum; pulling at 1K"
+    if bytes_per_sec // 1024 > RSYNC_BWLIMIT_MAX_KIB:
+        return (
+            f"Rate limit {text!r} is above rsync's 2T ceiling; pulling at {RSYNC_BWLIMIT_MAX_KIB}K"
+        )
+    return None
+
+
+def paced_rsh_path():
+    """Return the path of ``lib/rsync-paced-rsh``, or None when not installed.
+
+    The helper puts the pacer in rsync's transport; it lives beside the
+    pacer, and the lookup is the one ``zfs_repository`` uses for
+    ``enclosure_rate.py``, so it resolves the same way in the repository and
+    in a deployed version tree.
+    """
+    return find_script("rsync-paced-rsh", script_dir=os.path.dirname(os.path.realpath(__file__)))
+
+
+def build_rsync_command(source, dest, remote_log_path=None, excludes=None, rate_limit=""):
     """Build an rsync command list from source and dest strings.
 
     Args:
@@ -245,10 +315,37 @@ def build_rsync_command(source, dest, remote_log_path=None, excludes=None):
             appended after the defaults so they add additional exclusions; the
             defaults are always applied first because they protect unreadable
             system paths.
+        rate_limit: Optional pacer-grammar rate — the step's effective rate,
+            from ``resolve_rsync_rate``. Wherever this host streams the data
+            (pull, push, local copy), the command runs through
+            ``lib/rsync-paced-rsh`` (``--rsh``), which puts the pacer in both
+            directions of the transport. A local copy is presented to rsync
+            as remote-style through the helper's ``--local`` transport, with
+            ``--whole-file`` keeping the copy rsync makes between local paths.
+            Only a remote→remote step — rsync runs on the source host, this
+            host carries none of the data — falls back to rsync's own
+            ``--bwlimit`` (``rsync_bwlimit``). Empty (the default) adds no
+            limit and no transport.
     """
     src_host, src_path = parse_rsync_endpoint(source)
     dst_host, dst_path = parse_rsync_endpoint(dest)
     rsync_opts = ["rsync", "--delete", "--progress", "-rav"]
+    rate = (rate_limit or "").strip()
+    if rate and src_host and dst_host:
+        # The helper would have to exist on the source host, which this
+        # installation does not administer; rsync's average limiter is all
+        # that can apply to a stream this host never carries.
+        rsync_opts.append(rsync_bwlimit(rate))
+    elif rate:
+        helper = paced_rsh_path()
+        if helper is None:
+            raise RuntimeError("rsync-paced-rsh was not found beside python/")
+        rsh = shlex.quote(helper)
+        if src_host is None and dst_host is None:
+            rsh += " --local"
+            dst_path = f"localhost:{dst_path}"
+            rsync_opts.append("--whole-file")
+        rsync_opts.append(f"--rsh={rsh} {rate}")
     for pattern in DEFAULT_RSYNC_EXCLUDES:
         rsync_opts.append(f"--exclude={pattern}")
     if excludes:
@@ -353,6 +450,80 @@ def prepare_rsync_destination(source, dest, dryrun):
                 return False
             log_msg(f"INFO: Created destination directory {dest_dir}")
     return True
+
+
+def resolve_rsync_rate(source, dest, activity_rate="", repository=None):
+    """Return the effective rate for an rsync step, "" when unlimited.
+
+    The rsync side of rate governance, and the rule the bash engines apply
+    through ``transfer_resolve_rate``: the minimum of the activity limit
+    (*activity_rate*, the job's ``transfer_rate_limit``) and every enclosure
+    cap of the pools the step touches locally — the destination of a pull,
+    the source of a push, both ends of a local copy. An endpoint on another
+    host touches no local pool, so a remote-to-remote step runs at the
+    activity limit alone: caps apply on the node that streams the data.
+    Resolution goes through ``ZfsRepository.effective_transfer_rate``, the
+    Python seam of the shared resolver, and fails open the same way — a
+    resolver failure runs the step at the activity limit. *repository* is
+    the repository whose seam is consulted; None builds one, so a caller
+    that holds a repository (the GUI) passes it and keeps its
+    enclosure-inventory cache.
+
+    Every rate the operator did not type is announced: an enclosure cap
+    that tightened the limit, and — only for a remote-to-remote step, the
+    one shape left on rsync's own limiter — the bounds that limiter forces
+    (see ``rsync_bwlimit``). A paced step honors its rate exactly.
+
+    Returns None, after logging the WARN that skips the step, when the
+    activity rate is outside the pacer grammar (an invalid rate must never
+    reach rsync, which reads 0 as "no limit") or when the step needs the
+    paced transport and ``lib/rsync-paced-rsh`` is not installed: a limited
+    step never runs silently unlimited.
+    """
+    activity = (activity_rate or "").strip()
+    try:
+        rsync_bwlimit(activity)
+    except ValueError as exc:
+        log_msg(f"WARN: Skipping {source} -> {dest}: {exc} — use a rate value such as 100M")
+        return None
+
+    src_host, src_path = parse_rsync_endpoint(source)
+    dst_host, dst_path = parse_rsync_endpoint(dest)
+    pools = []
+    for host, path in ((src_host, src_path), (dst_host, dst_path)):
+        # A remote endpoint's path lives on another host: no local pool.
+        pool = None if host else pool_covering_path(path)
+        if pool and pool not in pools:
+            pools.append(pool)
+
+    if pools:
+        if repository is None:
+            repository = ZfsRepository()
+        effective = repository.effective_transfer_rate(pools, activity)
+        if effective and effective != activity:
+            log_msg(f"INFO: Enclosure rate cap applied: {effective} ({source} -> {dest})")
+    else:
+        effective = activity
+    if not effective:
+        return effective
+
+    if src_host and dst_host:
+        # The pacer cannot sit in a stream this host never carries, so only
+        # rsync's own limiter — an average — can apply there. Say so.
+        log_msg(
+            "INFO: Step streams between other hosts; rsync's average limiter "
+            f"applies the rate {effective} ({source} -> {dest})"
+        )
+        adjustment = _rsync_rate_adjustment(effective)
+        if adjustment:
+            log_msg(f"INFO: {adjustment} ({source} -> {dest})")
+    elif paced_rsh_path() is None:
+        log_msg(
+            f"WARN: Skipping {source} -> {dest}: rate limit set but "
+            "lib/rsync-paced-rsh was not found"
+        )
+        return None
+    return effective
 
 
 def build_send_receive_command(source, dest, variables, parent_dir, nextsnap, dryrun=False):

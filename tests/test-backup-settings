@@ -167,6 +167,35 @@ reset_mocks() {
     node_mode="two-node"
     list_only=false
     restore_ts=""
+    # The cp/touch stand-ins a test defines shadow the real commands in
+    # this shell, and main() runs in a subshell that inherits them. Drop
+    # them here so a stand-in can never leak into a later test.
+    unset -f cp touch 2>/dev/null || true
+}
+
+# cp stand-in for hosts where attribute preservation fails wholesale: a
+# filesystem that cannot carry one attribute makes cp refuse the whole
+# copy, while a plain copy onto the same filesystem succeeds. Every
+# attribute flag (-a, -p, -d, --preserve...) is refused with the error
+# such a host reports; everything else runs the real cp.
+_bs_cp_refusing_preservation() {
+    local a last="${*: -1}"
+    for a in "$@"; do
+        [[ "$a" == "--" ]] && break
+        case "$a" in
+            --preserve*|--archive|--no-dereference|--attributes-only)
+                echo "cp: preserving permissions for '${last}': Operation not supported" >&2
+                return 1
+                ;;
+            -[!-]*)
+                if [[ "$a" == *[adp]* ]]; then
+                    echo "cp: preserving permissions for '${last}': Operation not supported" >&2
+                    return 1
+                fi
+                ;;
+        esac
+    done
+    command cp "$@"
 }
 
 # ------------------------------------------------------------------
@@ -263,16 +292,32 @@ test_backup_creates_dataset_on_first_use() {
 }
 
 test_backup_skips_offline_pool() {
-    test_start "Backup skips an offline configured pool and reports it"
+    test_start "Backup skips an offline configured pool and records it at DEBUG"
     make_settings
     reset_mocks
     register_online_pool threeamigos
     register_offline_pool z22tb
-    local out rc=0
+    local logfile out rc=0
+    logfile=$(mktemp)
+    # Default: the standing condition stays off the terminal (the nightly
+    # cron log) and reaches the session log as a DEBUG line.
+    export ZFSUTILITIES_LOG_FILE="$logfile" ZFSUTILITIES_LOG_INHERIT=N
     out=$(main 2>&1) || rc=$?
+    unset ZFSUTILITIES_LOG_FILE ZFSUTILITIES_LOG_INHERIT
     [[ $rc -eq 0 ]] || test_fail "backup should succeed with one online pool"
-    grep -q "z22tb is offline" <<< "$out" \
-        || test_fail "offline pool should be reported"
+    if [[ "$out" == *"z22tb is offline"* ]]; then
+        test_fail "the offline note is DEBUG and must stay off the terminal by default: $out"
+    fi
+    grep -qF "DEBUG: Pool z22tb is offline — settings backup not written there" \
+        "$logfile" \
+        || test_fail "the session log should keep the DEBUG line: $(cat "$logfile")"
+    rm -f "$logfile"
+    # An operator who lowers the gate to DEBUG sees the line on the terminal.
+    export ZFSUTILITIES_MSG_LEVEL=DEBUG
+    out=$(main 2>&1) || rc=$?
+    unset ZFSUTILITIES_MSG_LEVEL
+    grep -qF "DEBUG: Pool z22tb is offline" <<< "$out" \
+        || test_fail "a DEBUG gate should reveal the offline note: $out"
     [[ -n "$(latest_backup_ts threeamigos)" ]] \
         || test_fail "online pool should still receive the backup"
     test_pass
@@ -320,6 +365,132 @@ test_optional_files_and_mode_preservation() {
     local mode
     mode=$(stat -c '%a' "${dir}/smtp-credentials.json")
     [[ "$mode" == "600" ]] || test_fail "0600 should survive the backup (got $mode)"
+    test_pass
+}
+
+test_pool_write_needs_no_cp_attribute_preservation() {
+    test_start "Pool write succeeds when cp cannot preserve attributes"
+    make_settings
+    reset_mocks
+    printf '{"smtp": true}\n' > "$_etc/smtp-credentials.json"
+    chmod 600 "$_etc/smtp-credentials.json"
+    register_online_pool threeamigos
+    register_online_pool NVME1
+    cp() { _bs_cp_refusing_preservation "$@"; }
+    local out rc=0
+    out=$(main 2>&1) || rc=$?
+    unset -f cp
+    [[ $rc -eq 0 ]] || test_fail "backup should succeed (rc=$rc): $out"
+    local pool dir mode
+    for pool in threeamigos NVME1; do
+        dir="$(pool_backup_root "$pool")/$(latest_backup_ts "$pool")"
+        [[ -f "${dir}/config.json" && -f "${dir}/manifest.json" ]] \
+            || test_fail "$pool: backup entry missing"
+        mode=$(stat -c '%a' "${dir}/smtp-credentials.json" 2>/dev/null)
+        [[ "$mode" == "600" ]] \
+            || test_fail "$pool: 0600 should survive the backup (got ${mode:-none})"
+    done
+    if [[ "$out" == *"Could not copy"* || "$out" == *"FATAL"* ]]; then
+        test_fail "no pool may be skipped over attribute preservation: $out"
+    fi
+    test_pass
+}
+
+test_pool_copy_failure_names_the_tool_error() {
+    test_start "A failed pool copy reports cp's own error and skips only that pool"
+    make_settings
+    reset_mocks
+    register_online_pool NVME1
+    register_online_pool threeamigos
+    cp() {
+        # Only the pool-side copies fail (the staging copies into /tmp
+        # still succeed, so the run reaches the pool write).
+        local last="${*: -1}"
+        if [[ "$last" == */threeamigos/settings-backups/* ]]; then
+            echo "cp: cannot create regular file 'x': No space left on device" >&2
+            return 1
+        fi
+        command cp "$@"
+    }
+    local out rc=0
+    out=$(main 2>&1) || rc=$?
+    unset -f cp
+    [[ $rc -eq 0 ]] || test_fail "the run should succeed on the remaining pool (rc=$rc): $out"
+    [[ -n "$(latest_backup_ts NVME1)" ]] \
+        || test_fail "NVME1 should still receive the backup"
+    [[ -z "$(latest_backup_ts threeamigos)" ]] \
+        || test_fail "a pool whose copy failed must not count as written"
+    grep -qF "No space left on device" <<< "$out" \
+        || test_fail "the WARN must carry cp's own error text: $out"
+    grep -qF "Could not copy settings onto pool threeamigos" <<< "$out" \
+        || test_fail "the skipped pool should be named: $out"
+    # No staging leftovers on the skipped pool.
+    local leftover
+    leftover=$(find "$(pool_backup_root threeamigos)" -maxdepth 1 \
+        -name '.staging.*' -print -quit 2>/dev/null)
+    [[ -z "$leftover" ]] || test_fail "the failed pool's staging directory must be removed"
+    test_pass
+}
+
+test_pool_timestamps_are_optional() {
+    test_start "A pool that refuses timestamps still receives the backup"
+    make_settings
+    reset_mocks
+    register_online_pool threeamigos
+    touch() {
+        # The destination refuses to take the source's timestamps.
+        local last="${*: -1}"
+        if [[ "${1:-}" == "-r" ]]; then
+            echo "touch: setting times of '${last}': Operation not permitted" >&2
+            return 1
+        fi
+        command touch "$@"
+    }
+    local logfile out rc=0
+    logfile=$(mktemp)
+    export ZFSUTILITIES_LOG_FILE="$logfile" ZFSUTILITIES_LOG_INHERIT=N
+    out=$(main 2>&1) || rc=$?
+    unset ZFSUTILITIES_LOG_FILE ZFSUTILITIES_LOG_INHERIT
+    unset -f touch
+    [[ $rc -eq 0 ]] || test_fail "backup should succeed without timestamps (rc=$rc): $out"
+    local dir mode
+    dir="$(pool_backup_root threeamigos)/$(latest_backup_ts threeamigos)"
+    [[ -f "${dir}/config.json" ]] || test_fail "the backup entry should exist"
+    mode=$(stat -c '%a' "${dir}/config.json")
+    [[ "$mode" == "$(stat -c '%a' "$_state/config.json")" ]] \
+        || test_fail "the mode must still be carried (got $mode)"
+    grep -qF "VERB: Timestamps not carried" "$logfile" \
+        || test_fail "the session log should record the refused timestamps: $(cat "$logfile")"
+    rm -f "$logfile"
+    test_pass
+}
+
+test_modes_survive_a_restrictive_umask() {
+    test_start "File modes are carried exactly under a restrictive umask"
+    make_settings
+    reset_mocks
+    printf 'DEPLOY=1\n' > "$_etc/deploy.conf"
+    printf '{"smtp": true}\n' > "$_etc/smtp-credentials.json"
+    # Pin the source modes: the harness's own umask decides what `>`
+    # creates, and the expectations below must not depend on it.
+    chmod 644 "$_state/config.json" "$_etc/deploy.conf" "$_etc/node.conf"
+    chmod 664 "$_state/profiles/root-daily.json"
+    chmod 600 "$_etc/smtp-credentials.json"
+    register_online_pool threeamigos
+    local old_umask out rc=0
+    old_umask=$(umask)
+    umask 077
+    out=$(main 2>&1) || rc=$?
+    umask "$old_umask"
+    [[ $rc -eq 0 ]] || test_fail "backup should succeed (rc=$rc): $out"
+    local dir mode want
+    dir="$(pool_backup_root threeamigos)/$(latest_backup_ts threeamigos)"
+    for want in "config.json 644" "deploy.conf 644" \
+            "profiles/root-daily.json 664" "smtp-credentials.json 600"; do
+        mode=$(stat -c '%a' "${dir}/${want%% *}" 2>/dev/null)
+        [[ "$mode" == "${want##* }" ]] \
+            || test_fail "${want%% *} should keep mode ${want##* } (got ${mode:-none})"
+    done
     test_pass
 }
 
@@ -680,6 +851,10 @@ test_backup_skips_offline_pool
 test_backup_fails_with_no_online_pool
 test_backup_fails_with_no_settings
 test_optional_files_and_mode_preservation
+test_pool_write_needs_no_cp_attribute_preservation
+test_pool_copy_failure_names_the_tool_error
+test_pool_timestamps_are_optional
+test_modes_survive_a_restrictive_umask
 test_prune_removes_old_entries_keeps_recent
 test_prune_matches_only_whole_timestamp_names
 test_retention_env_override

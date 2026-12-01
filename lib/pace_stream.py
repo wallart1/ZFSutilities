@@ -2,16 +2,20 @@
 """Rate-limited byte-stream pacer: stdin (or a file) to stdout, capped flat.
 
 Used by lib/archive-engine.sh and lib/transfer-lib.sh wherever a transfer rate
-limit is configured. Semantics:
+limit is configured, and by lib/rsync-paced-rsh, which splices it into both
+directions of an rsync transport. Semantics:
 
   * The stream never exceeds the configured rate by more than two chunks, ever
     — including right after a slow read or a stalled downstream consumer.
-  * Deadline pacing: each chunk owns a budget of chunk/rate seconds; small
-    per-chunk overheads are absorbed by the next chunk's sleep, so the
+  * Deadline pacing: each read owns a budget of its byte count over the rate;
+    small per-read overheads are absorbed by the next read's sleep, so the
     long-run rate is exact.
   * Forfeit, not catch-up: when the pipeline stalls for longer than two chunk
     budgets (ZFS txg flush, dirty-data throttle, a slow consumer), the missed
     budget is discarded. A stall extends the transfer; it never buys a burst.
+  * Transparent relay: a read forwards what has arrived as soon as it arrives
+    — it is never held back to fill a chunk — so the pacer can sit inside a
+    request/response stream such as rsync's without stalling the protocol.
 
 This replaces `pv -q -L`, which enforces only a long-run average: after every
 downstream stall pv spends its accumulated deficit in bursts far above the cap
@@ -45,6 +49,17 @@ MULTIPLIERS = {
 MIN_CHUNK = 64 * 1024
 MAX_CHUNK = 16 * 1024**2
 CHUNKS_PER_SECOND = 25
+
+# One Linux pipe buffer: a pipe read cannot return more, and asking for more
+# costs a fresh allocation of that size on every read (measured: 16 MiB
+# requests capped the pacer near 575 MiB/s, 64 KiB requests reach ~1460).
+READ_UNIT = 64 * 1024
+
+# A lead shorter than this is carried into the next sleep instead of being
+# slept away: a small message costs its bytes only, never a wake-up. At the
+# chunk's 40 ms budget this keeps the two-chunk burst bound for every rate
+# below ~6 GiB/s (one chunk below ~3 GiB/s).
+MIN_SLEEP = 0.005
 
 # Injectable for tests (dependency-injection style used elsewhere in python/).
 _monotonic = time.monotonic
@@ -80,23 +95,30 @@ def chunk_size_for(rate):
 
 
 def paced_copy(src, out, rate):
-    """Copy src to out, never exceeding rate beyond two chunk budgets."""
+    """Copy src to out, never exceeding rate beyond two chunk budgets.
+
+    A transparent relay: each read forwards what has arrived, at most
+    READ_UNIT, and is charged its own byte count, so a request/response
+    stream is never held back waiting for a full chunk. The chunk stays the
+    pacing quantum — the forfeit window and the burst bound.
+    """
     chunk = chunk_size_for(rate)
     budget = chunk / rate
+    read = src.read1 if hasattr(src, "read1") else src.read
     deadline = _monotonic()
     while True:
-        data = src.read(chunk)
+        data = read(min(chunk, READ_UNIT))
         if not data:
             break
         out.write(data)
         out.flush()
-        deadline += budget
-        now = _monotonic()
-        if deadline > now:
-            _sleep(deadline - now)
-        elif now - deadline > 2 * budget:
+        deadline += len(data) / rate
+        lead = deadline - _monotonic()
+        if lead >= MIN_SLEEP:
+            _sleep(lead)
+        elif lead < -2 * budget:
             # Forfeit: a stall must not buy a later burst.
-            deadline = now
+            deadline = _monotonic()
 
 
 def main(argv):

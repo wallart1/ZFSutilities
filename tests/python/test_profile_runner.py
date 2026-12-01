@@ -25,6 +25,7 @@ def _mock_popen_process(stdout="", stderr="", rc=0):
     return proc
 
 
+import command_builders
 import feature_config
 import log_index
 import offsite_runner
@@ -586,6 +587,192 @@ class TestRunBackupProfile(unittest.TestCase):
             bash_script = pull_calls[0][0][2]
             self.assertIn("--exclude=*.tmp", bash_script)
             self.assertIn("--exclude=cache/", bash_script)
+
+    def _pull_profile(self, **variables):
+        """A backup profile whose only step is one active pull from a remote host."""
+        variables.setdefault("label", "dailybackup")
+        return {
+            "config": {
+                "variables": variables,
+                "pull_steps": [{"source": "remote:/src", "dest": "/dst", "active": True}],
+                "send_receive_steps": [],
+                "post_steps": {"run_retention": False, "remove_snapfile": False},
+                "pre_backup_script_enabled": False,
+                "post_backup_script_enabled": False,
+            }
+        }
+
+    def _bash_scripts(self, m):
+        """The scripts of every ``bash -c`` step the runner spawned."""
+        return [
+            call[0][2]
+            for call in m.calls
+            if call[0] and isinstance(call[0], list) and call[0][0] == "bash" and len(call[0]) > 2
+        ]
+
+    def _pull_scripts(self, m):
+        return [s for s in self._bash_scripts(m) if "rsync --delete" in s]
+
+    def _fixed_helper(self):
+        """Pin the paced transport's helper path, so scripts assert the same."""
+        return patch.object(command_builders, "paced_rsh_path", return_value="/LIB/rsync-paced-rsh")
+
+    def test_pull_step_carries_the_rate_limit(self):
+        # The profile's transfer_rate_limit reaches the pull through the
+        # paced transport: rsync's remote shell is lib/rsync-paced-rsh.
+        with temp_config_dir():
+            profile = self._pull_profile(transfer_rate_limit="100M")
+            config = {}
+            with self._fixed_helper(), mock_subprocess() as m:
+                m.set_command_handler(".*", lambda cmd, **kwargs: m._completed("", rc=0))
+                rc = profile_runner.run_backup_profile(profile, config, "/bin")
+            self.assertEqual(rc, 0)
+            scripts = self._pull_scripts(m)
+            self.assertEqual(len(scripts), 1)
+            self.assertIn("--rsh=/LIB/rsync-paced-rsh 100M", scripts[0])
+            self.assertNotIn("--bwlimit", scripts[0])
+
+    def test_pull_step_without_rate_limit_adds_no_transport(self):
+        with temp_config_dir():
+            profile = self._pull_profile()
+            config = {}
+            with mock_subprocess() as m:
+                m.set_command_handler(".*", lambda cmd, **kwargs: m._completed("", rc=0))
+                rc = profile_runner.run_backup_profile(profile, config, "/bin")
+            self.assertEqual(rc, 0)
+            scripts = self._pull_scripts(m)
+            self.assertEqual(len(scripts), 1)
+            self.assertNotIn("--bwlimit", scripts[0])
+            self.assertNotIn("--rsh=", scripts[0])
+
+    def test_pull_step_sub_minimum_rate_is_paced_as_typed(self):
+        # The pacer has no floor: 600 bytes/s runs as typed, with nothing to
+        # announce.
+        with temp_config_dir():
+            profile = self._pull_profile(transfer_rate_limit="600")
+            config = {}
+            with self._fixed_helper(), mock_subprocess() as m:
+                m.set_command_handler(".*", lambda cmd, **kwargs: m._completed("", rc=0))
+                with capture_logs() as logs:
+                    rc = profile_runner.run_backup_profile(profile, config, "/bin")
+            self.assertEqual(rc, 0)
+            self.assertIn("--rsh=/LIB/rsync-paced-rsh 600", self._pull_scripts(m)[0])
+            self.assertFalse(any("1K minimum" in msg for msg in logs))
+
+    def test_pull_step_enclosure_cap_tightens_the_rate(self):
+        # The destination's pool is looked up locally; the shared resolver's
+        # answer (the lower of limit and cap) is what the pull carries.
+        with temp_config_dir():
+            profile = self._pull_profile(transfer_rate_limit="100M")
+            config = {}
+            with (
+                self._fixed_helper(),
+                mock_subprocess() as m,
+                patch.object(command_builders, "pool_covering_path", return_value="tank") as lookup,
+                patch.object(profile_runner, "ZfsRepository") as repository_cls,
+            ):
+                repository_cls.return_value.effective_transfer_rate.return_value = "60M"
+                m.set_command_handler(".*", lambda cmd, **kwargs: m._completed("", rc=0))
+                with capture_logs() as logs:
+                    rc = profile_runner.run_backup_profile(profile, config, "/bin")
+            self.assertEqual(rc, 0)
+            self.assertIn("--rsh=/LIB/rsync-paced-rsh 60M", self._pull_scripts(m)[0])
+            # Only the local endpoint is looked up; the remote source is not.
+            lookup.assert_called_once_with("/dst")
+            repository_cls.return_value.effective_transfer_rate.assert_called_once_with(
+                ["tank"], "100M"
+            )
+            self.assertTrue(
+                any("Enclosure rate cap applied: 60M (remote:/src -> /dst)" in msg for msg in logs)
+            )
+
+    def test_pull_step_invalid_rate_skips_step_and_fails_run(self):
+        # The rest of the profile still runs; the run reports the refused pull.
+        with temp_config_dir():
+            profile = self._pull_profile(transfer_rate_limit="10oM")
+            profile["config"]["send_receive_steps"] = [
+                {"source": "tank/src", "dest": "tank/dst", "active": True}
+            ]
+            config = {}
+            with mock_subprocess() as m:
+                m.set_command_handler(".*", lambda cmd, **kwargs: m._completed("", rc=0))
+                with capture_logs() as logs:
+                    rc = profile_runner.run_backup_profile(profile, config, "/bin")
+            self.assertEqual(rc, 11)
+            self.assertEqual(self._pull_scripts(m), [])
+            self.assertTrue(any("invalid rate limit '10oM'" in msg for msg in logs))
+            self.assertTrue(any("send-receive" in script for script in self._bash_scripts(m)))
+
+    def test_zfs_keys_copy_carries_the_rate_limit(self):
+        with temp_config_dir():
+            profile = self._pull_profile(transfer_rate_limit="100M")
+            cfg = profile["config"]
+            cfg["pull_steps"] = []
+            cfg["zfs_keys_path"] = "/keys/src"
+            cfg["zfs_keys_dest"] = "/tank/keys"
+            config = {}
+            with (
+                self._fixed_helper(),
+                mock_subprocess() as m,
+                patch.object(profile_runner, "is_dataset_encrypted", return_value=True),
+            ):
+                m.set_command_handler(".*", lambda cmd, **kwargs: m._completed("", rc=0))
+                rc = profile_runner.run_backup_profile(profile, config, "/bin")
+            self.assertEqual(rc, 0)
+            scripts = self._pull_scripts(m)
+            self.assertEqual(len(scripts), 1)
+            # A local copy takes the helper's local transport, remote-style.
+            self.assertIn("--rsh=/LIB/rsync-paced-rsh --local 100M", scripts[0])
+            self.assertIn("/keys/src localhost:/tank/keys", scripts[0])
+
+    def test_remote_to_remote_pull_keeps_rsync_bwlimit(self):
+        # rsync runs on the source host; this host carries none of the data,
+        # so only rsync's own limiter can apply, and the log says so.
+        with temp_config_dir():
+            profile = self._pull_profile(transfer_rate_limit="100M")
+            profile["config"]["pull_steps"] = [
+                {"source": "srchost:/src", "dest": "dsthost:/dst", "active": True}
+            ]
+            config = {}
+            with mock_subprocess() as m:
+                m.set_command_handler(".*", lambda cmd, **kwargs: m._completed("", rc=0))
+                with capture_logs() as logs:
+                    rc = profile_runner.run_backup_profile(profile, config, "/bin")
+            self.assertEqual(rc, 0)
+            started = [call[0] for call in m.calls if call[0] and call[0][:1] == ["ssh"]]
+            self.assertEqual(len(started), 1)
+            self.assertEqual(started[0][1], "root@srchost")
+            self.assertIn("--bwlimit=102400K", started[0][2])
+            self.assertNotIn("--rsh=", started[0][2])
+            self.assertTrue(
+                any(
+                    "rsync's average limiter applies the rate 100M (srchost:/src -> dsthost:/dst)"
+                    in msg
+                    for msg in logs
+                )
+            )
+
+    def test_missing_helper_skips_the_limited_pull(self):
+        # Never silently unlimited: without lib/rsync-paced-rsh the limited
+        # pull is refused and the run reports it, like any other refused pull.
+        with temp_config_dir():
+            profile = self._pull_profile(transfer_rate_limit="100M")
+            profile["config"]["send_receive_steps"] = [
+                {"source": "tank/src", "dest": "tank/dst", "active": True}
+            ]
+            config = {}
+            with (
+                patch.object(command_builders, "paced_rsh_path", return_value=None),
+                mock_subprocess() as m,
+            ):
+                m.set_command_handler(".*", lambda cmd, **kwargs: m._completed("", rc=0))
+                with capture_logs() as logs:
+                    rc = profile_runner.run_backup_profile(profile, config, "/bin")
+            self.assertEqual(rc, 11)
+            self.assertEqual(self._pull_scripts(m), [])
+            self.assertTrue(
+                any("rate limit set but lib/rsync-paced-rsh was not found" in msg for msg in logs)
+            )
 
     def test_prune_step_skipped_when_no_sr_steps_active(self):
         with temp_config_dir():

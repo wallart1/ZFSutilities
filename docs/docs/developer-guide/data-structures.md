@@ -262,7 +262,7 @@ Top-level keys:
 | `history_retention_days`                                              | integer                   | How many days of backup log history entries to keep (default `90`)                                                   |
 | `ui_state`                                                            | object                    | Saved GUI window geometry, pop-out state, TreeView column widths, and paned divider positions (see below)            |
 | `archive_rate_limit`                                                  | string                    | Default transfer rate limit for archive-vm/unarchive-vm (rate value, e.g. `100M`; empty = unlimited; prompt-saved, seeded by migration v28) |
-| `transfer_rate_limit` (variables)                                     | string                    | GUI profile/backup-offsite-restore rate-limit variable (renamed from `pv_rate_limit` by migration v29; enforced by `lib/pace_stream.py`) |
+| `transfer_rate_limit` (variables)                                     | string                    | GUI profile/backup-offsite-restore rate-limit variable (renamed from `pv_rate_limit` by migration v29; enforced by `lib/pace_stream.py` — directly on send/receive transfers, and through `lib/rsync-paced-rsh` inside rsync's connection on the backup's rsync pull steps and ZFS keys copy) |
 | `enclosures`                                                          | object                    | Per-enclosure settings keyed by discovery id (see below; seeded empty by migration v30)                                                                                |
 | `notifications`                                                       | object                    | Desktop/email run-completion notification settings (see below; absent until first configured — both channels default off)              |
 | `paths`                                                               | object                    | Installation-specific file paths (see below); seeded from the centralized path layer on first access                  |
@@ -645,8 +645,10 @@ Rules that hold across the layout:
   the prune both parse. Directories with any other name are left
   untouched.
 - `manifest.json` records `version`, `generated`, `host`, `node_mode`,
-  `retention_days`, and a `files` array of `{name, mode, bytes}`. A file's
-  mode travels with the copied file itself; the manifest only records it.
+  `retention_days`, and a `files` array of `{name, mode, bytes}`. Each file
+  is copied for its content and given its original mode. Timestamps travel
+  when the pool accepts them; ownership, ACLs, and extended attributes are
+  not part of a backup. The manifest only records the mode.
   A restore does not compare files against the manifest. The manifest's
   presence is what marks a timestamp directory as a complete backup, which
   is why `--restore` requires it.

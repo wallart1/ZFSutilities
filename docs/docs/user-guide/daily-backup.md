@@ -214,6 +214,80 @@ These defaults are prepended to every rsync step. You can still supply your
 own exclude patterns in the **Excludes** column; they are appended after the
 defaults and add additional exclusions.
 
+## Rate Limiting Pull Steps
+
+Pull steps run at a limited rate when the backup has one configured. The
+**Advanced** variable `transfer_rate_limit` sets that rate (for example
+`100M` or `1G`; empty means no limit). The same variable limits the
+send/receive steps, so one setting governs every transfer in the job.
+
+Two limits can apply to one pull, and the lower one wins:
+
+- **The backup's rate limit** — `transfer_rate_limit`.
+- **Enclosure caps** — the **Max I/O Rate** set on the Disks tab for the
+  enclosures that hold the pool a pull writes into. A cap applies even when
+  the backup has no rate limit of its own.
+
+A pull touches a local pool only at the endpoints that sit on this host: the
+destination of a pull, the source of a push, or both ends of a local copy.
+A step with both endpoints on other hosts gets the backup's rate limit alone,
+because this host moves none of the data. See
+[Transfer Rate Limits and Enclosure Caps](concepts.md#transfer-rate-limits-and-enclosure-caps).
+
+### How the limit is enforced
+
+The ZFSutilities pacer (`lib/pace_stream.py`) enforces the limit, exactly as
+it does for send/receive steps. The helper `lib/rsync-paced-rsh` takes the
+place of `ssh` as rsync's remote shell. It puts the pacer into both directions
+of the connection, which gives pull steps a hard cap:
+
+- Data never moves faster than the configured rate by more than two pacer
+  chunks. A chunk is 1/25 of a second's worth of data.
+- A stall never buys a burst. After a slow disk or a paused network, the
+  transfer resumes at the cap instead of catching up.
+- Any rate the pacer accepts is honored as typed, including rates below
+  1 KiB/s.
+
+Local copies are covered too. rsync offers no hook for them, so a limited
+local copy is presented to rsync as a remote-style transfer through the same
+helper on this host. The copy itself is unchanged: rsync still copies files
+whole between local paths.
+
+Nothing has to be installed on the remote host. For a pull, the data arrives
+on this host's side of the connection, where the pacer waits.
+
+### The one exception
+
+A step with both endpoints on other hosts is not paced. This host only starts
+rsync on the source host and carries none of the data. rsync's own
+`--bwlimit` applies there instead. That limiter keeps an average rate by
+writing a block and then sleeping, so short bursts above the limit can occur.
+The session log names such a step. Its bounds differ from the pacer's:
+
+- A rate below 1 KiB/s runs at 1 KiB/s, the slowest pace rsync supports.
+- A rate of 2 TiB/s or above runs at that ceiling, the fastest limit rsync
+  accepts.
+
+### What the session log shows
+
+Every step moving at a rate that was not typed announces the reason:
+
+- `INFO: Enclosure rate cap applied: ...` — an enclosure cap lowered the rate.
+- `INFO: Step streams between other hosts; rsync's average limiter applies
+  the rate ...` — the step is the exception above.
+- `INFO: Rate limit '...' is below rsync's 1K minimum; pulling at 1K` and
+  `INFO: Rate limit '...' is above rsync's 2T ceiling; pulling at ...` — the
+  exception's rate met one of rsync's bounds.
+
+A rate that is not valid (for example `10oM`, or `0`, which rsync would read
+as "no limit") skips that pull step with a warning that names the fix. The
+same happens when `lib/rsync-paced-rsh` is not installed: a limited step
+never runs without its limit. The other steps still run. In a scheduled
+profile the run then finishes with rc=11, like any other refused pull.
+
+The `zfsdailybackup` script runs its own rsync jobs from the site-specific
+`rsync-dailybackup` template. Those jobs do not use `transfer_rate_limit`.
+
 ## Dry Run
 
 To simulate the entire backup without making changes:

@@ -53,6 +53,9 @@ from command_builders import (
 from command_builders import (
     prepare_rsync_destination as _prepare_rsync_destination,
 )
+from command_builders import (
+    resolve_rsync_rate as _resolve_rsync_rate,
+)
 from config_core import get_paths_config, load_config, prune_old_logs
 from cron_manager import _match_weekday_ordinal, _parse_weekday, converge_scheduler_files
 from feature_config import (
@@ -74,7 +77,7 @@ from scrub_manager import (
     attach_step_scrub_callbacks,
     get_all_pool_scrub_states,
 )
-from zfs_repository import is_dataset_encrypted
+from zfs_repository import ZfsRepository, is_dataset_encrypted
 
 # Directory for per-profile advisory locks. Override for testing.
 PROFILE_LOCK_DIR = os.environ.get("ZFSUTILITIES_PROFILE_LOCK_DIR", paths.get_profile_lock_dir())
@@ -532,6 +535,11 @@ def run_backup_profile(profile, config, parent_dir, session_log_file=None):
 
     done_hosts = set()
     refused = False
+    # One rate for every transfer in the job: each rsync step resolves it
+    # against the enclosure caps of the pools it touches, and the
+    # send/receive engine does the same for its own transfers.
+    activity_rate = variables.get("transfer_rate_limit", "")
+    repository = ZfsRepository()
 
     for source, dest, excludes in active_pulls:
         src_host, src_path = _parse_rsync_endpoint(source)
@@ -550,15 +558,21 @@ def run_backup_profile(profile, config, parent_dir, session_log_file=None):
             continue
         if dryrun:
             log_msg(f"INFO: Dry-run: Would rsync {source} -> {dest}")
-        else:
-            steps.append(
-                _build_rsync_command(
-                    source,
-                    dest,
-                    remote_log_path=_REMOTE_RSYNC_LOG_PATH,
-                    excludes=excludes,
-                )
+            continue
+        # None after the WARN that skips the step (an invalid rate).
+        rate_limit = _resolve_rsync_rate(source, dest, activity_rate, repository)
+        if rate_limit is None:
+            refused = True
+            continue
+        steps.append(
+            _build_rsync_command(
+                source,
+                dest,
+                remote_log_path=_REMOTE_RSYNC_LOG_PATH,
+                excludes=excludes,
+                rate_limit=rate_limit,
             )
+        )
 
     # Optional ZFS keys backup
     zfs_keys_path = cfg.get("zfs_keys_path", "").strip()
@@ -594,13 +608,21 @@ def run_backup_profile(profile, config, parent_dir, session_log_file=None):
                     elif dryrun:
                         log_msg(f"INFO: Dry-run: Would rsync {zfs_keys_path} -> {zfs_keys_dest}")
                     else:
-                        steps.append(
-                            _build_rsync_command(
-                                zfs_keys_path,
-                                zfs_keys_dest,
-                                remote_log_path=_REMOTE_RSYNC_LOG_PATH,
-                            )
+                        # None after the WARN that skips the step (an invalid rate).
+                        rate_limit = _resolve_rsync_rate(
+                            zfs_keys_path, zfs_keys_dest, activity_rate, repository
                         )
+                        if rate_limit is None:
+                            refused = True
+                        else:
+                            steps.append(
+                                _build_rsync_command(
+                                    zfs_keys_path,
+                                    zfs_keys_dest,
+                                    remote_log_path=_REMOTE_RSYNC_LOG_PATH,
+                                    rate_limit=rate_limit,
+                                )
+                            )
         else:
             if not is_dataset_encrypted(zfs_keys_dest):
                 log_msg(
@@ -612,13 +634,21 @@ def run_backup_profile(profile, config, parent_dir, session_log_file=None):
             elif dryrun:
                 log_msg(f"INFO: Dry-run: Would rsync {zfs_keys_path} -> {zfs_keys_dest}")
             else:
-                steps.append(
-                    _build_rsync_command(
-                        zfs_keys_path,
-                        zfs_keys_dest,
-                        remote_log_path=_REMOTE_RSYNC_LOG_PATH,
-                    )
+                # None after the WARN that skips the step (an invalid rate).
+                rate_limit = _resolve_rsync_rate(
+                    zfs_keys_path, zfs_keys_dest, activity_rate, repository
                 )
+                if rate_limit is None:
+                    refused = True
+                else:
+                    steps.append(
+                        _build_rsync_command(
+                            zfs_keys_path,
+                            zfs_keys_dest,
+                            remote_log_path=_REMOTE_RSYNC_LOG_PATH,
+                            rate_limit=rate_limit,
+                        )
+                    )
 
     pause_scrubs = cfg.get("pause_scrubs", False)
     managed = _managed_pools(config)
