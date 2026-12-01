@@ -574,6 +574,16 @@ def set_text_if_changed(label, text):
         label.set_text(text)
 
 
+def combo_text(combo) -> str:
+    """Return a combo box's active text as a str ('' when it is not one).
+
+    Mocked combo boxes answer get_active_text() with objects that are not
+    str; every change handler reads the text through this helper.
+    """
+    text = combo.get_active_text()
+    return text if isinstance(text, str) else ""
+
+
 def reconcile_rows(store, new_rows):
     """Update a ListStore in place (flicker-free).
 

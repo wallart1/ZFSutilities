@@ -234,13 +234,19 @@ class TestSnapshot(unittest.TestCase):
                 return_value=[{"type": "dataset", "name": "tank/a", "zfs_type": "filesystem"}],
             ),
             patch.object(da, "_input_dialog") as mock_dialog,
-            patch.object(da, "log_msg"),
+            patch.object(da, "log_msg") as mock_log,
             patch.object(da, "refresh_datasets_page"),
             patch.object(da, "zlm"),
         ):
             mock_dialog.return_value = (da.Gtk.ResponseType.OK, "manual-test")
             da.on_datasets_snapshot(app)
 
+        # Name the bail path if the handler never reaches the dialog: the
+        # only silent way out logs a WARN first.
+        self.assertIsNotNone(
+            mock_dialog.call_args,
+            f"snapshot handler never reached the name dialog; log calls: {mock_log.call_args_list}",
+        )
         tooltip = mock_dialog.call_args.kwargs.get("tooltip")
         self.assertTrue(tooltip and tooltip.strip(), "snapshot name entry lacks a tooltip")
         self.assertIn("snapshot", tooltip.lower())
@@ -3468,6 +3474,17 @@ class TestVolumeLoopActions(unittest.TestCase):
 
 class TestVolumeLoopHelpers(unittest.TestCase):
     """Direct unit tests for the single-call-site volume mount helpers."""
+
+    def setUp(self):
+        # The helpers take a real dataset write lock on their volume. Under
+        # pytest-xdist every worker inherits one lock directory, so an
+        # unpatched test contends with whatever worker happens to hold the
+        # same fixture name — the real lock raises "conflict", the helper
+        # takes its refused path, and the test fails only under parallel
+        # load. The lock is the unit's boundary, not its subject: stub it.
+        patcher = patch.object(zlm, "lock")
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def _import_under_mock(self):
         with mock_gtk():

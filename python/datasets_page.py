@@ -640,6 +640,11 @@ def update_ds_button_sensitivity(app):
     # button stays disabled for them.
     can_details = len(items) == 1 and types <= {"pool", "dataset", "snapshot", "hold"}
 
+    # Migrate… acts on the selected dataset rows; a pool root is never a
+    # migration subject on its own (the whole-pool scope picks its pool in
+    # the dialog).
+    can_migrate = any(i["type"] == "dataset" for i in items)
+
     can_apply_profile = len(items) == 1 and _is_tunable(items[0])
     can_rewrite = (
         bool(items)
@@ -664,6 +669,7 @@ def update_ds_button_sensitivity(app):
         ("_ds_expand_selected_btn", can_expand_selected),
         ("_ds_showbigstuff_btn", can_show_big_stuff),
         ("_ds_sever_clone_btn", can_sever_clone),
+        ("_ds_migrate_btn", can_migrate),
         ("_ds_details_btn", can_details),
     ]:
         btn = getattr(app, attr, None)

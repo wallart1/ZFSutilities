@@ -13,6 +13,7 @@ relevant to developers working on ZFS Utilities.
 | [Coding Policies](coding-policies.md)                | Project coding policies for Bash and Python                         |
 | [Bash Logging Exceptions](bash-logging-exceptions.md)| Scripts and output patterns exempt from the `log_msg` requirement   |
 | [Testing](testing.md)                                | Automated test harness, mock infrastructure, and writing new suites |
+| [Dependency Graph](dependency-graph.md)              | Where each dependency is declared and how GitHub's dependency graph learns it |
 | [Lock Manager](lock-manager.md)                      | The interlock system for preventing conflicting operations          |
 | [Two-Node Configuration](two-node-config.md)         | Centralised config for storage host / compute host scripts          |
 | [Documentation Server](doc-server.md)                | MkDocs configuration and edit-in-MarkText integration               |
@@ -60,7 +61,11 @@ relevant to developers working on ZFS Utilities.
 - `qm` — Proxmox VE VM management tools (required on the two-node compute
   node; optional on a single node that uses VM features)
 
-### GUI (optional)
+### GUI
+
+The GUI is an optional way to use the utilities, but its packages are
+required: `bin/check-prerequisites` fails without every one of them and the
+installers offer to install them.
 
 - `python3-gi`, `python3-gi-cairo`, `gir1.2-gtk-3.0` — GTK bindings
 - `gir1.2-webkit2-4.1`, `libwebkit2gtk-4.1-0` — embedded documentation viewer
@@ -68,6 +73,9 @@ relevant to developers working on ZFS Utilities.
 ### Development / diagnostics
 
 - `lsof` — used by `switch-version` and `zfs-diagnose-busy`
+
+[Dependency Graph](dependency-graph.md) lists where each dependency is
+declared and how GitHub's dependency graph learns it.
 
 ## Testing
 

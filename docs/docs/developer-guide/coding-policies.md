@@ -523,8 +523,8 @@ intentional patterns:
   (e.g. by name from a sourced helper or heredoc).
 
 Run ShellCheck from the repository root on the bash modules and tests
-(`bin/watchall` and `lib/pace_stream.py` are Python scripts; the `find`
-excludes watchall, and `lib/*.sh` keeps the pacer out of the glob):
+(`bin/watchall` and the Python scripts under `share/dev/` are not shell;
+`lib/*.sh` keeps the Python pacer out of the glob):
 
 ```bash
 shellcheck -S warning \
@@ -532,7 +532,8 @@ shellcheck -S warning \
     lib/*.sh tests/test-* tests/integration/* \
     tests/integrated/itf tests/integrated/lib/*.sh \
     tests/integrated/journeys/*.journey \
-    tests/integrated/journeys/survey-lib.sh share/dev/*
+    tests/integrated/journeys/survey-lib.sh \
+    $(find share/dev -maxdepth 1 -type f ! -name '*.py')
 ```
 
 When a warning cannot be avoided without changing behavior (for example, a

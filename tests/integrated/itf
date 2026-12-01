@@ -645,7 +645,7 @@ cmd_journey() {
             # shellcheck disable=SC2034
             ITF_RUN_CALLER="journey:$name"
             # Template-profile selection (--template), read by journeys
-            # that support it (j21); harmless for the rest.
+            # that support it (j11, j21); harmless for the rest.
             # shellcheck disable=SC2034
             ITF_JOURNEY_TEMPLATE="$jtemplate"
             # One run at a time per dev host, enforced by the driver itself

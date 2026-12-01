@@ -450,6 +450,35 @@ the old zvol is destroyed.
 
 ---
 
+## Rewriting a Dataset
+
+Some settings cannot change data that is already written. `zfs set` governs
+future writes only: a new `recordsize` never reaches existing files, and a
+volume's `volblocksize` is fixed at creation. `zfs send` and `zfs receive`
+copy blocks as they are, and `zfs rewrite` gives every new block the size
+of the block it replaces. Changing a block size therefore means rewriting
+the data into new blocks.
+
+The Migrate action's Selected datasets scope does that with a dataset
+profile. For each ticked dataset it builds a copy with the profile applied,
+verifies the copy, and swaps it in under the original name:
+
+- **In place** the copy is built beside the original. The pool needs room
+  for both until the swap.
+- **Via a holding pool** the copy is built on another pool. Once verified,
+  the original is removed and the copy is sent back into the freed space.
+
+Three consequences follow from the copy. Snapshots do not travel, so they
+survive only on a kept pre-migrate copy. The dataset must stay out of use
+from the migration snapshot until the swap, because the copy cannot pick up
+writes made afterwards. The rewritten dataset has no snapshot history, so
+its next backup is a full copy. An interrupted migration leaves a state
+file, and the next Migrate on the pool offers to finish, discard, or roll
+back — finishing from the moment the copy is verified, discarding only
+while the original dataset is intact.
+
+---
+
 ## Glossary
 
 | Term                       | Meaning                                                                                                                                                              |

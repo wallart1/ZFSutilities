@@ -476,7 +476,7 @@ source_helper iscsi-lib.sh
 | Function                          | Purpose                                                        |
 | --------------------------------- | -------------------------------------------------------------- |
 | `iscsi_teardown_zvol(<dataset>)`  | Remove targetcli LUN/backstore for `vm-<N>-disk-<N>` zvols; record teardown. |
-| `iscsi_rebuild_torn_down()`       | Rebuild all recorded LUNs after a `zfs receive`.               |
+| `iscsi_rebuild_torn_down()`       | Rebuild all recorded LUNs after a `zfs receive` or a rename, at their original LUN indexes; waits on `$ZFSUTILITIES_ZVOL_DEV_PREFIX` for each device. |
 | `manifest_remove_backstore()`     | Remove a backstore from the expected-backstores manifest.      |
 | `manifest_add_backstore()`        | Add a backstore to the expected-backstores manifest.           |
 | `encrypted_conf_remove_backstore()` | Remove a backstore from the encrypted-LUNs config.           |

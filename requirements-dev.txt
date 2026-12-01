@@ -1,9 +1,24 @@
-# Development/test dependencies for ZFS Utilities.
-# System dependencies (GTK/PyGObject, pv, zfsutils-linux, rsync, smartmontools)
-# are installed via the OS package manager — see docs/docs/developer-guide/testing.md.
+# Python packages ZFS Utilities installs with pip: the test runner, the chart
+# renderer the CI suites exercise, and the documentation tooling.
+#
+# This file is the pip half of share/dev/install-test-deps.sh and the
+# repository's pip manifest for GitHub's dependency graph. A package installed
+# with pip is declared here, never spelled out inside a script.
+#
+# System packages (the installer prerequisites: GTK/PyGObject, cairo, pv,
+# zfsutils-linux, rsync, smartmontools) are installed via the OS package
+# manager. bin/check-prerequisites --list-prerequisites names them; see
+# docs/docs/developer-guide/dependency-graph.md.
 pytest>=7.4
 pytest-xdist>=3.0
 # The realized Performance-page check must exercise the production
 # matplotlib renderer on CI, not just the Cairo fallback; the wheel ships
 # the GTK3-Agg backend against the system python3-gi.
 matplotlib>=3.6
+
+# Documentation tooling: the docs-integrity suite parses mkdocs.yml with
+# pyyaml, and the GUI docs-viewer suites need the built site. MkDocs is
+# pinned below 2 because MkDocs 2.x is incompatible with this project.
+pyyaml
+mkdocs<2
+mkdocs-material

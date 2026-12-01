@@ -1752,9 +1752,13 @@ managed pools only — pools that are both registered and online:
   pool.
 
 Everything in this view is **advisory only**: it never changes pool or
-dataset properties. `ashift` and `volblocksize` are fixed at creation
-time; `recordsize` changes go through Workload profiles on the Datasets
-tab or Migrate Pool, which this view points at rather than replacing.
+dataset properties. A block size already written cannot be changed in
+place — not `ashift`, not a volume's `volblocksize`, not the
+`recordsize` of a filesystem's existing files (Workload profiles and
+`zfs set` govern future writes only, and `zfs rewrite` keeps each block's
+size). Changing one means rewriting the data into new blocks: **Migrate…**
+does that for a pool or for selected datasets, and this view points at it
+rather than replacing it.
 
 The view is built from six sections, refreshed independently of the
 charts view:
@@ -2267,7 +2271,19 @@ selected disks form a mirror; one disk is a single device:
 
 The exact command is `zpool add <pool> <special|log|cache> [mirror] <by-id…>`.
 
-#### Migrate Pool
+#### Migrate
+
+The **Migrate…** button opens one dialog with a scope choice at the top:
+
+- **Whole pool** — Migrate Pool, described in this section: the pool is
+  copied and swapped.
+- **Selected datasets** — the datasets you tick are rewritten so a dataset
+  profile applies to their data; see
+  [Selected datasets](#selected-datasets) below. The Datasets tab's
+  **Migrate…** button opens the dialog on this scope with the selection
+  already ticked.
+
+##### Migrate Pool
 
 Migrate Pool makes changes ZFS cannot perform in place by copying the pool.
 Use it to:
@@ -2278,7 +2294,7 @@ Use it to:
 
 Pick the source pool and one of two destination modes.
 
-##### Destination modes
+###### Destination modes
 
 - **New disks** — select eligible disks and a topology for a new pool. The
   new pool is built under a temporary name like `<pool>_mig`.
@@ -2320,7 +2336,7 @@ The choice between the modes depends on your spare disks:
   disks, alone or combined with additional unused disks — or you have no
   spare disks at all.
 
-##### New pool settings
+###### New pool settings
 
 The **new pool settings** section decides what the rebuilt pool looks like.
 It defaults to **Match origin pool** — a pseudo-profile derived from the
@@ -2532,12 +2548,86 @@ Disks-page pool selector points at such a pool when you start Migrate Pool,
 the run refuses to open with an explanation instead of silently switching
 to another pool.
 
+##### Selected datasets
+
+This scope rewrites datasets so a dataset profile applies to the data
+itself. `zfs set` only governs future writes, so a profile's block size
+never reaches data that is already written. A rewrite fixes that: for each
+ticked dataset the tool builds a copy with the profile applied, verifies
+it, and swaps it in under the original name. The result stays in the same
+pool with the same name, so Proxmox and iSCSI references keep working.
+
+Pick the datasets on the source pool, a dataset profile, and how to apply
+it:
+
+- **Dataset profile** — Match origin keeps everything and only repacks, or
+  a saved workload profile whose block size is written into the data and
+  whose other properties are set on the copy.
+- **Method** — **Automatic** rewrites only the datasets whose block size
+  the profile changes and sets properties on the rest. **Rewrite data**
+  rewrites every ticked dataset, also at the same block size (a repack).
+  **Properties only** runs plain `zfs set` and leaves the data untouched.
+- **Where to build the copy** — **In this pool** builds the copy beside the
+  original, so the pool needs room for both. **Via holding pool** builds
+  the copy on another pool; once the copy is verified, the original is
+  removed and the copy is sent back into the freed space. With **Keep**
+  selected, the original is first replicated to the holding pool.
+- **Pre-migrate copy** — after verification the original is discarded
+  (default; frees its space) or kept. Kept, it is renamed
+  `<dataset>-replaced` beside the rewritten dataset, or stays on the
+  holding pool as a replica when one is used. Delete it on the Datasets
+  tab when it is no longer needed.
+- **Bandwidth limit** — optional, as for the pool scope.
+
+The review lists what will happen to each dataset. A dataset with child
+datasets cannot be migrated until its children are. Any dataset that will
+be rewritten needs the pool name typed before **Migrate** is enabled.
+
+Three limits follow from the way a rewrite works:
+
+- **Snapshots do not travel.** They survive only on a kept pre-migrate
+  copy.
+- **The dataset must stay out of use** from its migration snapshot until
+  the swap; a running VM is refused. The copy cannot pick up writes made
+  after the snapshot, and the tool refuses to swap in a stale copy.
+- **The rewritten dataset has no snapshot history**, so its next backup is
+  a full copy.
+
+Encrypted datasets are supported: the copy is created encrypted with the
+source's key. A key that is not loaded, or that is located at a prompt,
+is refused with the remedy.
+
+The run sets the profile's properties first, then takes each rewritten
+dataset in turn: the copy is built and verified, and a dialog asks what to
+do with it — **Swap in**, **Later** (the copy stays; the next Migrate on
+the dataset offers to finish or discard it), or **Discard the copy**. The
+original is not touched until you choose **Swap in**.
+
+If a migration is interrupted (a cancelled job, a lost connection), the
+next **Migrate…** on that pool reports the unfinished migration — and the
+state it stopped in — and offers what is possible from there:
+
+- **Finish** puts the copy in place. It is offered once the copy is
+  verified; a copy that was still being built cannot be finished.
+- **Discard…** (optionally together with the kept copy) removes the copy
+  and leaves the dataset as it was. It is offered only while the original
+  dataset is intact. Once the original was removed, the copy is the data,
+  and the ways on are **Finish** or **Roll back**.
+- **Roll back** returns the kept pre-migrate copy under the original name.
+
+A copy-back from a holding pool that was interrupted resumes where it
+stopped. Until the migration is resolved, that dataset is not offered for
+migration.
+
 ### Workload profiles
 
 Dataset tuning lives on the [Datasets](#datasets-tab) tab: select a dataset
 there and use **Apply Profile…** to change live properties
-with `zfs set`, **Rewrite Data** to restripe existing blocks in place, and
-**Advanced: Manage Profiles…** to maintain the profiles themselves. Profiles
+with `zfs set`, **Rewrite Data** to rewrite a filesystem's existing blocks
+so its compression, checksum, and copies settings apply to them (a block
+size never changes this way), **Migrate…** to put a profile's block size
+into the data itself, and **Advanced: Manage Profiles…** to maintain the
+profiles themselves. Profiles
 hold dataset-scope properties (recordsize, compression, atime, logbias,
 sync, primarycache, special_small_blocks, canmount — filesystem datasets
 only, so ZFS never mounts a dataset whose profile sets it to `off` — and
@@ -2556,8 +2646,8 @@ cannot be deleted; Reset to Defaults restores them.
 ### Pool profiles
 
 Pool-scope tuning lives on the [Disks](#disks-tab) tab: **Create Pool…**
-applies a pool profile when building a new pool, **Migrate Pool…** applies
-one (or the origin-derived "Match origin pool" defaults) when rebuilding a
+applies a pool profile when building a new pool, **Migrate…** (Whole pool
+scope) applies one (or the origin-derived "Match origin pool" defaults) when rebuilding a
 pool, and **Advanced: Manage Pool Profiles…** maintains the profiles
 themselves. A pool profile bundles the settings that shape a pool at
 creation:
@@ -2590,7 +2680,7 @@ ZFS default and what "(not set)" / an empty field means.
 ### Actions
 
 The pool- and disk-scoped actions (Create Pool, Add Data Vdev, Expand Vdev,
-Replace, Detach, Add Infra Vdev, Migrate Pool, Wipe Labels, SMART Details,
+Replace, Detach, Add Infra Vdev, Migrate…, Wipe Labels, SMART Details,
 Surface Test) follow the same gating: on two-node systems they are restricted
 to the storage host. Dataset locking is per dataset (and per pool root for
 pool-wide operations), so these actions are not disabled by other running
@@ -2622,8 +2712,10 @@ lock's holder.
   [Add Infrastructure Vdev](#add-infrastructure-vdev)). Storage host only on
   two-node systems;
   refused at confirmation while another operation holds the pool's lock.
-- **Migrate Pool…** — copy a pool to new disks (or via a holding pool) to
-  change its topology or blocksize, then swap (see [Migrate Pool](#migrate-pool)).
+- **Migrate…** — copy a pool to new disks (or via a holding pool) to
+  change its topology or blocksize, then swap (see [Migrate Pool](#migrate-pool)),
+  or rewrite selected datasets with a dataset profile (see
+  [Selected datasets](#selected-datasets)).
   Storage host only on two-node systems;
   refused at confirmation while another operation holds the source pool's lock.
 - **Enroll in Proxmox…** — register the pool selected in the pool drop-down as
@@ -3003,8 +3095,9 @@ Action buttons are enabled or disabled based on what is selected.
 | **Mount**                      | One or more mountable filesystems, snapshots, or volumes selected                                                                     | Mounts each selected filesystem (`sudo zfs mount`) or triggers ZFS auto-mount for each selected snapshot. Unmounted ancestor datasets are mounted first so the target's mountpoint is not hidden. Ancestors with `canmount=off` are skipped — they cannot be mounted, and ZFS creates their mountpoint directory automatically when the target mounts. Filesystems with `canmount=off` (including pool roots) can never be mounted either: Mount is disabled for them with an explanatory tooltip, and when a mixed selection is mounted they are skipped with the same gated-skip message as ancestors. Mount is also disabled while a running operation (backup, offsite transfer, or send/receive) holds a conflicting dataset lock on every mountable selected filesystem — the tooltip says so — and any selected item that still cannot be mounted (a lock conflict with a running operation, a failed mount command, or a `canmount=off` filesystem in a mixed selection) is reported in one warning dialog naming the blocking lock holder, never silently dropped. If a selected snapshot's parent dataset is unmounted, a dialog first lists the unmounted parent datasets and the snapshots they block and offers to mount them all: confirming mounts the parents root-first and then the snapshots; cancelling skips the mounts, and the snapshots report the parent-not-mounted warning. A selected volume is attached to a read-only loop device and its partitions are listed under the volume's entry (see below). Partitions labeled `No filesystem` cannot be mounted. Snapshots of volumes cannot be mounted; Mount is disabled for them with an explanatory tooltip. Disabled for holds.                                         |
 | **Unmount**                    | One or more mounted filesystems, snapshots, volume partitions, or loop-attached volumes selected                                      | Unmounts each selected filesystem (`sudo zfs unmount`) or snapshot (`sudo umount` on its `.zfs/snapshot/<name>` path). Pool root datasets can be unmounted. Unmounting a filesystem also unmounts its mounted children (see the note below). Unmounting a volume detaches its loop device after unmounting its mounted partitions. If processes are still using an item, a warning dialog lists them and asks you to close them before retrying. Unreachable (orphaned or shadowed) mounts are recovered automatically (see the note below). |
 | **Apply Profile…**             | Exactly one pool/dataset row (filesystem or volume) selected; snapshots, holds, volume partitions, and multi-selections disable it | Shows the workload-profile picker for the selected dataset; the list contains only the profiles whose *applies to* includes the dataset's type (filesystem or volume). A preview lists the exact `zfs set` commands; profiles that may be unsafe (e.g. `sync=disabled`) require explicit confirmation. Applying to a pool root sets pool-wide inheritance defaults. See [Workload profiles](#workload-profiles).          |
-| **Rewrite Data**               | Every selected item is a filesystem dataset, and OpenZFS 2.3.4+/2.4+ with the pool's `physical_rewrite` feature                       | Runs `zfs rewrite -P -r -x -v <mountpoint>` on each selected dataset in turn, physically rewriting existing blocks so they match the current properties (see [Workload profiles](#workload-profiles)). Volumes cannot be rewritten. Unmounted datasets are mounted temporarily and returned to their prior state. This may take a long time and cannot be undone. The completion summary states what was actually rewritten — the per-dataset file counts captured from `zfs rewrite -v` — and says "rewrote nothing" when the command finished rc=0 without rewriting any file, never a bare "complete". The list of rewritten files goes to the Rewrite Data log (`/var/log/zfsutilities/rewrite-data.log`, in the Logs tab's Miscellaneous list), not to the Messages panel or the session log; the session log names that log for each dataset. Error lines from `zfs rewrite` stay in the session log and are not counted as rewritten files.                   |
+| **Rewrite Data**               | Every selected item is a filesystem dataset, and OpenZFS 2.3.4+/2.4+ with the pool's `physical_rewrite` feature                       | Runs `zfs rewrite -P -r -x -v <mountpoint>` on each selected dataset in turn, physically rewriting existing blocks so they match the current compression, checksum, and copies properties (see [Workload profiles](#workload-profiles)). A block size is never changed this way — `zfs rewrite` gives each new block the size of the one it replaces, so use [Migrate…](#selected-datasets) to put existing data into a new block size. Volumes cannot be rewritten. Unmounted datasets are mounted temporarily and returned to their prior state. This may take a long time and cannot be undone. The completion summary states what was actually rewritten — the per-dataset file counts captured from `zfs rewrite -v` — and says "rewrote nothing" when the command finished rc=0 without rewriting any file, never a bare "complete". The list of rewritten files goes to the Rewrite Data log (`/var/log/zfsutilities/rewrite-data.log`, in the Logs tab's Miscellaneous list), not to the Messages panel or the session log; the session log names that log for each dataset. Error lines from `zfs rewrite` stay in the session log and are not counted as rewritten files.                   |
 | **Sever Clone**                | At least one selected row is a clone dataset — a volume whose Origin column names a snapshot                                            | Runs `sever-vm-clone` on the selected clone dataset(s) only — never on the unselected disks of the same VM. A typed-confirmation dialog names the selected dataset(s), their origin snapshot(s), and the owning VM(s) (derived from the `vm-<id>-disk-<n>` name), and states that severance is a full copy and that the VM(s) must be stopped for the cutover phase. The script's remaining questions (transfer mode, tight-space holding pool, origin-snapshot destruction) appear as prompts in the log panel, and the tree refreshes when the step finishes. See [Severing a Clone](../user-guide/concepts.md#severing-a-clone) for what severance does and why `zfs promote` is not it.                                  |
+| **Migrate…** | At least one selected row is a dataset, and the selected datasets all belong to one pool (a pool root alone is not enough) | Opens the Migrate dialog on its Datasets scope with the selected datasets ticked on their pool (see [Selected datasets](#selected-datasets)). A selection that spans pools is refused with a log line that names the pools. Storage host only in two-node configurations. |
 | **Advanced: Manage Profiles…** | Always                                                                                                                                | Opens the workload profile manager: add, edit, delete, or reset profiles. Built-in profiles can be opened for editing as a starting point but cannot be overwritten — saving requires a new profile name or an existing custom profile (with an overwrite confirmation); they also cannot be deleted. See [Workload profiles](#workload-profiles).                                                                                                        |
 | **Refresh**                    | Always                                                                                                                                | Re-reads all datasets, snapshots, and holds while preserving the tree's vertical scroll position and current selection whenever possible.                                                                                                                                                                                                                                                                                                        |
 | **Expand Selected**            | One or more pool/dataset/snapshot rows selected                                                                                       | Recursively expands each selected row and its descendants.                                                                                                                                                                                                                                                                                                                                                                                       |

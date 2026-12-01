@@ -1193,8 +1193,12 @@ itf_journey_stage_test_pools() {
 set -e
 # parted/partprobe are not part of a base Debian install, and a plain
 # desktop OS (the mint leg) ships the ZFS kernel module but not the
-# userland — install both so the recipe is self-sufficient.
-apt-get install -y parted zfsutils-linux
+# userland — install both so the recipe is self-sufficient.  The index is
+# refreshed first: a template's index goes stale between refreshes and
+# Debian replaces archived builds, so an install against it 404s (run
+# 20261130-143536: libparted2t64 3.6-5 gone) — the sibling install sites
+# below already refresh.
+apt-get update -qq && apt-get install -y parted zfsutils-linux
 modprobe zfs || true
 parted -s /dev/sdb mklabel gpt
 for i in {1..15}; do
@@ -3218,7 +3222,54 @@ itf_journey_stage_boot_workload_lab() {
     return 0
 }
 
-# itf_single_node_lab_main <gname> [--template T] [--bare-baseline]
+# itf_journey_profile_placement <profile>
+#
+# Echoes "<template> <base host> <product>" for a baseline profile: the
+# facts a single-node lab needs to clone the right template, to attach its
+# pool disk on the host that runs it, and to know whether the template
+# carries a ZFSutilities install (installed|bare).  Compute lives on the
+# compute base; storage, ubuntu, and mint on the storage base.  Only the
+# storage template carries the product today.  An unknown profile, or one
+# the site config cannot place, fails its step and echoes nothing, so a
+# journey stops before it clones instead of silently running on another
+# baseline.
+itf_journey_profile_placement() {
+    local profile="${1:-storage}" template="" base="" product=bare
+    local storage_base="${ITF_STORAGE_BASE:-${ITF_BASE_HOSTS[0]:-}}"
+    case "$profile" in
+        compute)
+            template="${ITF_COMPUTE_TEMPLATE_NAME:-}"
+            base="${ITF_COMPUTE_BASE:-}"
+            ;;
+        ubuntu)
+            template="${ITF_UBUNTU_TEMPLATE_NAME:-}"
+            base="$storage_base"
+            ;;
+        mint)
+            template="${ITF_MINT_TEMPLATE_NAME:-}"
+            base="$storage_base"
+            ;;
+        storage)
+            template="${ITF_TEMPLATE_NAME:-}"
+            base="$storage_base"
+            product=installed
+            ;;
+        *)
+            itf_step fail "site config: profile placement" \
+                "unknown profile '$profile' (storage|compute|ubuntu|mint)"
+            return 1
+            ;;
+    esac
+    if [[ -z "$template" || -z "$base" ]]; then
+        itf_step fail "site config: profile placement" \
+            "profile=$profile resolves no template name / base host —" \
+            "check the site config keys for the profile"
+        return 1
+    fi
+    echo "$template $base $product"
+}
+
+# itf_single_node_lab_main <gname> [--template T] [--base B] [--bare-baseline]
 #
 # The single-node lab prefix, factored from j04/j11: clone the
 # post-install baseline template, verify the installed state, and create
@@ -3227,27 +3278,34 @@ itf_journey_stage_boot_workload_lab() {
 #
 # --template T clones a named baseline instead of the storage default
 # (j22's mint leg: the desktop template, which carries no product).
-# --bare-baseline goes with it: the installed-state verify becomes an
-# info step, because the product-less template's caller installs or
-# stages the product itself (the first-time-user path).
+# --base B names the host that runs that template, which also takes the
+# pool disk; itf_journey_profile_placement supplies both for a profile.
+# --bare-baseline goes with a product-less template: the installed-state
+# verify becomes an info step, because the caller installs or stages the
+# product itself (the first-time-user path).
 itf_single_node_lab_main() {
     local gname="$1"
     shift
-    local template="" bare=0
+    local template="" base="" bare=0
     while (( $# > 0 )); do
         case "$1" in
-            --template) template="$2"; shift 2 ;;
+            --template|--base)
+                if [[ $# -lt 2 || -z "$2" ]]; then
+                    echo "itf: itf_single_node_lab_main $1 needs a value" >&2
+                    return 2
+                fi
+                if [[ "$1" == "--template" ]]; then template="$2"; else base="$2"; fi
+                shift 2 ;;
             --bare-baseline) bare=1; shift ;;
             *) echo "itf: unknown itf_single_node_lab_main option: $1" >&2; return 2 ;;
         esac
     done
 
     itf_step_start "stage: single-node lab" "$gname (clone, verify, test pools)"
-    if [[ -n "$template" ]]; then
-        itf_journey_stage_from_template "$gname" --template "$template" || return 1
-    else
-        itf_journey_stage_from_template "$gname" || return 1
-    fi
+    local -a clone_args=("$gname")
+    [[ -n "$template" ]] && clone_args+=(--template "$template")
+    [[ -n "$base" ]] && clone_args+=(--base "$base")
+    itf_journey_stage_from_template "${clone_args[@]}" || return 1
 
     if (( bare )); then
         itf_step info "installed state verified" \
@@ -3257,7 +3315,7 @@ itf_single_node_lab_main() {
         itf_journey_verify_installed "$J_GUEST_IP"
     fi
 
-    itf_journey_stage_test_pools "$gname" "${ITF_BASE_HOSTS[0]}" "$J_VMID" \
+    itf_journey_stage_test_pools "$gname" "${base:-${ITF_BASE_HOSTS[0]}}" "$J_VMID" \
         "$J_GUEST_IP" || return 1
     return 0
 }

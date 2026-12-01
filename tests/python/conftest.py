@@ -14,10 +14,8 @@ import atexit
 import glob
 import os
 import shutil
-import subprocess
 import sys
 import tempfile
-import time
 import warnings
 
 import pytest
@@ -34,13 +32,38 @@ os.environ.setdefault("NO_AT_BRIDGE", "1")
 # zfs_lock_manager binds from ZFSLOCK_DIR; tests must never
 # touch the host's real lock directory: it may be root-owned (breaking
 # non-root runs) or held by a live instance. pytest imports this module before
-# any test module, so the import-time bindings pick the temporary location up;
-# under pytest-xdist each worker gets its own directory. An explicitly
-# exported value is respected for manual debugging.
-if "ZFSUTILITIES_LOCK_DIR" not in os.environ:
-    _isolated_lock_dir = tempfile.mkdtemp(prefix="zfsutilities-test-locks-")
-    os.environ["ZFSUTILITIES_LOCK_DIR"] = _isolated_lock_dir
-    atexit.register(shutil.rmtree, _isolated_lock_dir, ignore_errors=True)
+# any test module, so the import-time bindings pick the temporary location up.
+# A pytest-xdist worker inherits the controller's environment, so it makes
+# its OWN directory (the inherited one carries a marker): every worker that
+# reaches zfs_lock_manager without stubbing it takes a REAL dataset lock on
+# its fixture name, and workers sharing one directory contend on those names
+# under load. An explicitly exported value is respected for manual debugging.
+_LOCK_DIR_ISOLATION_MARKER = "ZFSUTILITIES_TEST_LOCK_DIR_ISOLATED"
+
+
+def _isolated_lock_directory(suffix):
+    lock_dir = tempfile.mkdtemp(prefix=f"zfsutilities-test-locks-{suffix}-")
+    os.environ["ZFSUTILITIES_LOCK_DIR"] = lock_dir
+    os.environ[_LOCK_DIR_ISOLATION_MARKER] = "1"
+    atexit.register(shutil.rmtree, lock_dir, ignore_errors=True)
+    return lock_dir
+
+
+_inherited_lock_dir = os.environ.get("ZFSUTILITIES_LOCK_DIR")
+_inherited_marker = os.environ.get(_LOCK_DIR_ISOLATION_MARKER)
+_worker_id = os.environ.get("PYTEST_XDIST_WORKER")
+if _worker_id and _inherited_marker == "1":
+    _isolated_lock_dir = _isolated_lock_directory(_worker_id)
+    # A derived ZFSLOCK_DIR follows the lock directory; an exported one keeps
+    # its value.
+    if os.environ.get("ZFSLOCK_DIR") == _inherited_lock_dir:
+        os.environ["ZFSLOCK_DIR"] = _isolated_lock_dir
+elif _inherited_lock_dir is None:
+    _isolated_lock_dir = _isolated_lock_directory("controller")
+# An explicitly exported lock directory is respected for manual debugging and
+# is not marked as the harness's own. zfs_lock_manager still never binds to
+# the host's real directory: it follows the lock directory unless it was
+# exported too.
 if "ZFSLOCK_DIR" not in os.environ:
     os.environ["ZFSLOCK_DIR"] = os.environ["ZFSUTILITIES_LOCK_DIR"]
 
@@ -70,6 +93,8 @@ _REPO_PYTHON = os.path.realpath(os.path.join(_HERE, "..", "..", "python"))
 for _path in (_HERE, _REPO_PYTHON):
     if _path not in sys.path:
         sys.path.insert(0, _path)
+
+from private_xvfb import start_private_xvfb, stop_private_xvfb
 
 
 def pytest_configure(config):
@@ -161,48 +186,20 @@ _XVFB_PROC = None
 
 
 def _start_private_xvfb():
-    """Start a private Xvfb; return (proc, display) or (None, None)."""
-    if not os.path.exists("/usr/bin/Xvfb"):
-        return None, None
-    for number in range(89, 79, -1):
-        socket_path = f"/tmp/.X11-unix/X{number}"
-        if os.path.exists(socket_path):
-            continue
-        try:
-            proc = subprocess.Popen(
-                [
-                    "/usr/bin/Xvfb",
-                    f":{number}",
-                    "-nolisten",
-                    "tcp",
-                    "-screen",
-                    "0",
-                    "1024x768x24",
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        except OSError:
-            return None, None
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline:
-            if os.path.exists(socket_path):
-                return proc, f":{number}"
-            if proc.poll() is not None:
-                break
-            time.sleep(0.05)
-        proc.terminate()
-    return None, None
+    """Start a private Xvfb; return (proc, display) or (None, None).
+
+    The starter (tests/python/private_xvfb.py) claims the display number
+    under a machine-global lock and verifies ownership, so a concurrent
+    gate from another session or lane cannot have this one adopt — and
+    then lose — its server.
+    """
+    return start_private_xvfb(range(89, 79, -1))
 
 
 def _stop_private_xvfb():
     global _XVFB_PROC
     if _XVFB_PROC is not None:
-        _XVFB_PROC.terminate()
-        try:
-            _XVFB_PROC.wait(timeout=5)
-        except Exception:
-            _XVFB_PROC.kill()
+        stop_private_xvfb(_XVFB_PROC)
         _XVFB_PROC = None
 
 

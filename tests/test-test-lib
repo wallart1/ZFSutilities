@@ -93,6 +93,49 @@ test_failed_suite_retains_log_but_removes_state_dir() {
     rm -f "$log"
 }
 
+test_summary_fails_a_defined_test_that_never_ran() {
+    test_start "a defined test missing from the call list fails the suite"
+    local out rc
+    out=$(bash -c "
+        source '$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/test-lib.sh'
+        test_ran() { test_start 'ran'; test_pass; }
+        test_forgot_to_call() { test_start 'never'; test_pass; }
+        test_ran
+        test_typo_in_the_list
+        test_summary
+    " 2>&1)
+    rc=$?
+    # The defined test is named and the run one is not.
+    if [[ $rc -ne 0 && "$out" == *"Defined but never run: test_forgot_to_call"* \
+        && "$out" != *"Defined but never run: test_ran"* ]]; then
+        test_pass
+    else
+        test_fail "Expected the unrun test to fail the summary, got rc=$rc: $out"
+    fi
+}
+
+test_summary_ends_when_a_suite_left_a_mocked_read_behind() {
+    test_start "a mocked read() left behind by a suite cannot hang the summary"
+    # Suites override read() to script answers; one defined at the suite's
+    # top level is still in effect at test_summary.
+    local out rc
+    out=$(timeout 30 bash -c "
+        source '$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/test-lib.sh'
+        read() { return 0; }
+        test_ran() { test_start 'ran'; test_pass; }
+        test_never_called() { test_start 'never'; test_pass; }
+        test_ran
+        test_summary
+    " 2>&1)
+    rc=$?
+    # 124 is timeout's own status: the summary did not end.
+    if [[ $rc -eq 1 && "$out" == *"Defined but never run: test_never_called"* ]]; then
+        test_pass
+    else
+        test_fail "Expected the summary to end and fail, got rc=$rc: $out"
+    fi
+}
+
 test_suite_exit_status_preserved_through_cleanup() {
     test_start "suite exit status survives the EXIT cleanup trap"
     local out rc pid
@@ -271,6 +314,8 @@ test_skip_counter_is_idempotent
 test_late_failure_counts_as_failure
 test_green_suite_removes_its_tmp_artifacts
 test_failed_suite_retains_log_but_removes_state_dir
+test_summary_fails_a_defined_test_that_never_ran
+test_summary_ends_when_a_suite_left_a_mocked_read_behind
 test_suite_exit_status_preserved_through_cleanup
 test_source_reaps_orphaned_state_dirs
 test_source_keeps_live_suite_state_dirs

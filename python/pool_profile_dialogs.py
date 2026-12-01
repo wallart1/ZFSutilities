@@ -27,6 +27,7 @@ from gi.repository import Gtk
 from gui_helpers import (
     attach_cell_tooltips,
     capped_treeview_scroll,
+    combo_text,
     configure_treeview_column,
     create_scrolled_dialog,
     enable_ctrl_click_deselect,
@@ -398,12 +399,6 @@ def _choice_combo(choices: tuple[str, ...], current: str) -> Gtk.ComboBoxText:
     return combo
 
 
-def _combo_text(combo) -> str:
-    """Return the active combo text, tolerating mocks."""
-    text = combo.get_active_text()
-    return text if isinstance(text, str) else ""
-
-
 def show_pool_profile_editor_dialog(app, name=None):
     """Show the Add/Edit Pool Profile dialog and persist on OK.
 
@@ -566,11 +561,11 @@ def show_pool_profile_editor_dialog(app, name=None):
             _show_validation_error(dialog, f"A pool profile named {new_name} already exists.")
             continue
 
-        blocksize = _combo_text(blocksize_combo) or BLOCKSIZE_CHOICES[0]
+        blocksize = combo_text(blocksize_combo) or BLOCKSIZE_CHOICES[0]
         pool_properties = {
-            prop: _combo_text(combo)
+            prop: combo_text(combo)
             for prop, combo in pool_prop_combos.items()
-            if _combo_text(combo) not in ("", _POOL_PROP_UNSET)
+            if combo_text(combo) not in ("", _POOL_PROP_UNSET)
         }
         filesystem_properties = {
             prop: entry.get_text().strip()

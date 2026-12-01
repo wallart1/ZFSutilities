@@ -202,6 +202,9 @@ class TestBuildApplyPlan(unittest.TestCase):
         by_prop = {e["property"]: e for e in plan}
         self.assertFalse(by_prop["volblocksize"]["will_apply"])
         self.assertIn("fixed at dataset creation", by_prop["volblocksize"]["explanation"])
+        # The explanation names the action that can apply the block size to
+        # existing data; Apply Profile itself cannot.
+        self.assertIn("Migrate…", by_prop["volblocksize"]["explanation"])
 
     def test_skips_type_incompatible_properties(self):
         plan = build_apply_plan(self._profile(), "tank/data", "volume", {"compression": "zstd"})

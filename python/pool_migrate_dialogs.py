@@ -49,15 +49,43 @@ gi.require_version("Gtk", "3.0")
 import node_config
 import zfs_lock_manager as zlm
 from command_builders import BashStep
+from dataset_migrate import (
+    MATCH_ORIGIN_DATASET,
+    METHOD_AUTO,
+    OLD_DISCARD,
+    ROUTE_IN_PLACE,
+    SCOPE_DATASETS,
+    SCOPE_POOL,
+    DatasetFacts,
+    DatasetMigrationRequest,
+    InterruptedMigration,
+    find_interrupted_migrations,
+    is_transient_copy_name,
+)
+from dataset_migrate_dialogs import (
+    build_dataset_scope,
+    on_combo_changed,
+    on_dataset_migrate,
+    pool_dataset_names,
+    run_recovery,
+    show_recovery_dialog,
+)
+from datasets_page import get_tree_selection_items
 from disk_repository import DiskInfo, format_bytes
 from disks_page import (
     managed_display_pool_names,
     refresh_disks_page,
     update_disks_button_sensitivity,
 )
-from feature_config import get_pool_profiles
+from feature_config import get_pool_profiles, get_workload_profiles
 from gi.repository import Gtk
-from gui_helpers import create_dialog, create_scrolled_dialog, run_dialog, set_action_tooltip
+from gui_helpers import (
+    combo_text,
+    create_dialog,
+    create_scrolled_dialog,
+    run_dialog,
+    set_action_tooltip,
+)
 from iscsi_enroll import is_iscsi_managed_pool, log_manual_enrollment_steps
 from logging_config import log_msg
 from path_utils import resolve_local_bin
@@ -186,6 +214,20 @@ class _MigrateState:
     # both reset whenever the source pool changes.
     origin_pool_props: dict[str, str] = field(default_factory=dict)
     replay_selection: set[str] = field(default_factory=set)
+    # --- Datasets scope (dataset_migrate / dataset_migrate_dialogs) ---
+    scope: str = SCOPE_POOL
+    root_pool: str = ""
+    workload_profiles: dict = field(default_factory=dict)  # saved workload profiles
+    dataset_facts: dict[str, list[DatasetFacts]] = field(default_factory=dict)  # per pool
+    selected_datasets: list[str] = field(default_factory=list)
+    pending_migrations: set[str] = field(default_factory=set)  # unfinished copies
+    dataset_profile: str = MATCH_ORIGIN_DATASET
+    dataset_method: str = METHOD_AUTO
+    dataset_route: str = ROUTE_IN_PLACE
+    dataset_holding_pool: str = ""
+    dataset_old_policy: str = OLD_DISCARD
+    dataset_rate_limit: str = ""
+    dataset_typed: str = ""
 
 
 @dataclass
@@ -1095,11 +1137,6 @@ def build_migration_steps(
 # ---------------------------------------------------------------------------
 
 
-def _combo_text(combo) -> str:
-    text = combo.get_active_text()
-    return text if isinstance(text, str) else ""
-
-
 def _on_mode_toggled(radio, mode: str, state: _MigrateState, on_change) -> None:
     active = radio.get_active()
     if isinstance(active, bool) and not active:
@@ -1108,10 +1145,11 @@ def _on_mode_toggled(radio, mode: str, state: _MigrateState, on_change) -> None:
     on_change()
 
 
-def _on_holding_changed(combo, state: _MigrateState, on_change) -> None:
-    text = _combo_text(combo)
-    if text:
-        state.holding_pool = text
+def _on_scope_toggled(radio, scope: str, state: _MigrateState, on_change) -> None:
+    active = radio.get_active()
+    if isinstance(active, bool) and not active:
+        return  # deactivation signal from the previously selected radio
+    state.scope = scope
     on_change()
 
 
@@ -1122,7 +1160,7 @@ def _on_rate_limit_changed(entry, state: _MigrateState, on_change) -> None:
 
 
 def _on_profile_combo_changed(combo, state: _MigrateState, on_change) -> None:
-    text = _combo_text(combo)
+    text = combo_text(combo)
     if text:
         state.profile_name = text
     # A fresh profile re-applies its own blocksize choice; only an explicit
@@ -1132,7 +1170,7 @@ def _on_profile_combo_changed(combo, state: _MigrateState, on_change) -> None:
 
 
 def _on_blocksize_combo_changed(combo, state: _MigrateState, on_change) -> None:
-    text = _combo_text(combo)
+    text = combo_text(combo)
     if not text:
         return
     if not state.blocksize_syncing:
@@ -1156,14 +1194,20 @@ def _on_replay_prop_toggled(check, prop: str, state: _MigrateState, on_change) -
     on_change()
 
 
-def show_migrate_pool_dialog(app, state: _MigrateState) -> MigrationRequest | None:
-    """Run the Migrate-Pool dialog.
+def show_migrate_dialog(
+    app, state: _MigrateState
+) -> MigrationRequest | DatasetMigrationRequest | None:
+    """Run the Migrate dialog: the pool scope, or the Datasets scope.
 
-    Returns a ``MigrationRequest`` when the user confirms migration,
-    or ``None`` when the dialog is cancelled.
+    A scope choice at the top switches between the pool scope (the dialog
+    as it was: a pool copied to new disks or via a holding pool) and the
+    Datasets scope (selected datasets rewritten with a dataset profile;
+    ``dataset_migrate_dialogs``). Returns a ``MigrationRequest`` or a
+    ``DatasetMigrationRequest`` when the user confirms, or ``None`` when
+    the dialog is cancelled.
     """
     dialog, content = create_scrolled_dialog(
-        "Migrate Pool",
+        "Migrate",
         app,
         [(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL)],
         size=(860, 760),
@@ -1180,8 +1224,9 @@ def show_migrate_pool_dialog(app, state: _MigrateState) -> MigrationRequest | No
     caption.set_line_wrap(True)
     caption.set_text(
         "Copy a pool to new disks (or via a holding pool) to change its "
-        "topology, then swap. Use this when ZFS cannot expand the pool in "
-        "place (for example stripe to raidz)."
+        "topology, then swap — or rewrite selected datasets so a dataset "
+        "profile applies to their data. Use this when ZFS cannot make the "
+        "change in place (a pool's layout or blocksize, a dataset's block size)."
     )
     content.pack_start(caption, False, False, 0)
 
@@ -1201,6 +1246,33 @@ def show_migrate_pool_dialog(app, state: _MigrateState) -> MigrationRequest | No
     )
     pool_row.pack_start(pool_combo, True, True, 0)
     content.pack_start(pool_row, False, False, 0)
+
+    # The scope choice: the pool wizard as it was, or the Datasets scope.
+    scope_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    scope_label = Gtk.Label(label="What to migrate:")
+    scope_label.set_halign(Gtk.Align.END)
+    scope_row.pack_start(scope_label, False, False, 0)
+    pool_scope_radio = Gtk.RadioButton(label="Whole pool")
+    pool_scope_radio.set_tooltip_text(
+        "Every dataset on the pool, copied to new disks or via a holding pool"
+    )
+    dataset_scope_radio = Gtk.RadioButton.new_from_widget(pool_scope_radio)
+    dataset_scope_radio.set_label("Selected datasets")
+    dataset_scope_radio.set_tooltip_text(
+        "Rewrite ticked datasets so a dataset profile applies to their data "
+        "(a new block size or compression goes into every block)"
+    )
+    for radio in (pool_scope_radio, dataset_scope_radio):
+        radio.set_halign(Gtk.Align.START)
+        scope_row.pack_start(radio, False, False, 0)
+    content.pack_start(scope_row, False, False, 0)
+
+    # Everything of the pool scope packs into pool_box, so the scope switch
+    # hides it as a unit; from here on ``content`` names that box.
+    pool_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+    content.pack_start(pool_box, False, False, 0)
+    scope_content = content
+    content = pool_box
 
     mode_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
     mode_group = None
@@ -1482,6 +1554,13 @@ def show_migrate_pool_dialog(app, state: _MigrateState) -> MigrationRequest | No
             state.holding_pool = ""
 
     def _refresh() -> None:
+        on_datasets = state.scope == SCOPE_DATASETS
+        pool_box.set_visible(not on_datasets)
+        dataset_scope.box.set_visible(on_datasets)
+        if on_datasets:
+            # The Datasets scope owns the review and the Migrate button.
+            dataset_scope.refresh()
+            return
         new_disks_box.set_visible(state.mode == MIGRATE_NEW_DISKS)
         holding_box.set_visible(state.mode == MIGRATE_HOLDING_POOL)
         problems = _migrate_problems(state)
@@ -1563,8 +1642,15 @@ def show_migrate_pool_dialog(app, state: _MigrateState) -> MigrationRequest | No
     profile_combo.connect("changed", _on_profile_combo_changed, state, _refresh)
     blocksize_combo.connect("changed", _on_blocksize_combo_changed, state, _refresh)
 
+    dataset_scope = build_dataset_scope(app, state, migrate_btn, lambda: _refresh())
+    scope_content.pack_start(dataset_scope.box, False, False, 0)
+    for radio, scope in ((pool_scope_radio, SCOPE_POOL), (dataset_scope_radio, SCOPE_DATASETS)):
+        if scope == state.scope:
+            radio.set_active(True)
+        radio.connect("toggled", _on_scope_toggled, scope, state, _refresh)
+
     def _on_source_changed(combo):
-        text = _combo_text(combo)
+        text = combo_text(combo)
         if text:
             state.pool_name = text
         if state.holding_pool == state.pool_name:
@@ -1583,7 +1669,7 @@ def show_migrate_pool_dialog(app, state: _MigrateState) -> MigrationRequest | No
 
     _populate_holding_combo()
     pool_combo.connect("changed", _on_source_changed)
-    holding_combo.connect("changed", _on_holding_changed, state, _refresh)
+    holding_combo.connect("changed", on_combo_changed, "holding_pool", state, _refresh)
 
     dialog.show_all()
     _rebuild_props_section()
@@ -1599,6 +1685,11 @@ def show_migrate_pool_dialog(app, state: _MigrateState) -> MigrationRequest | No
             ):
                 return None
             if response == _RESPONSE_MIGRATE:
+                if state.scope == SCOPE_DATASETS:
+                    dataset_scope.refresh()
+                    if dataset_scope.problems:
+                        continue
+                    return dataset_scope.build_request()
                 problems = _migrate_problems(state)
                 if problems:
                     continue
@@ -1974,8 +2065,63 @@ def _log_holds_file_preservation(source_pool: str, holds_file: str) -> None:
     )
 
 
-def on_disks_migrate_pool(app) -> None:
-    """Migrate a pool to new disks or via a holding pool (Disks page action)."""
+def _pending_migrations(app, state: _MigrateState) -> list[InterruptedMigration]:
+    """Return the migrations of the source pool that did not finish.
+
+    A leftover copy or state file on any managed pool counts; the datasets
+    concerned are held back from the Datasets scope until the migration is
+    finished, discarded, or rolled back.
+    """
+    repository = app.ctx.zfs_repository
+    dataset_names = sorted(
+        name
+        for name in pool_dataset_names(repository, state.pool_name)
+        if name != state.pool_name and not is_transient_copy_name(name)
+    )
+    if not dataset_names:
+        return []
+    existing: set[str] = set()
+    pools = sorted(set(state.pools) | set(state.holding_pools))
+    for pool_name in pools:
+        existing |= pool_dataset_names(repository, pool_name)
+    return find_interrupted_migrations(state.pool_name, dataset_names, existing, pools)
+
+
+def on_datasets_migrate(app) -> None:
+    """Open the Migrate dialog on its Datasets scope with the selection ticked.
+
+    Acts only on the selected dataset rows, and all of them must lie in one
+    pool — the dialog's source pool. A selection that spans pools is refused,
+    so no part of it is dropped silently.
+    """
+    selected = [
+        item["name"]
+        for item in get_tree_selection_items(app.datasets_view)
+        if item["type"] == "dataset"
+    ]
+    if not selected:
+        log_msg("WARN: Select one or more datasets to migrate")
+        return
+    pools = sorted({name.split("/", 1)[0] for name in selected})
+    if len(pools) > 1:
+        log_msg(
+            "WARN: Select datasets of one pool; Migrate… works per pool — "
+            f"pools selected: {', '.join(pools)}"
+        )
+        return
+    on_migrate(app, preselected_datasets=selected)
+
+
+def on_migrate(app, preselected_datasets: list[str] | None = None) -> None:
+    """Migrate a pool, or rewrite datasets with a dataset profile.
+
+    From the Disks page the dialog opens on its pool scope with the pool
+    selected in the page's selector. *preselected_datasets* (the Datasets
+    page's selection) opens it on the Datasets scope with those datasets
+    ticked, on the pool of the first of them. A migration of the source
+    pool that did not finish is offered for recovery before the dialog
+    opens.
+    """
     if node_config.is_two_node() and not node_config.is_storage_host():
         log_msg("WARN: Pool migration is available only on the storage host")
         return
@@ -2039,25 +2185,36 @@ def on_disks_migrate_pool(app) -> None:
     eligibility = disk_eligibility(data.disks, imported, importable)
     existing_names = set(data.topologies) | repository.list_importable_pool_names()
 
-    preselected = app._disks_pool_selector.get_active_text()
-    if preselected and preselected not in pools:
-        # The Disks-page selector points at a pool that cannot be a migration
-        # source (it hosts the root filesystem or has no datasets). Opening
-        # the wizard with a silently substituted source pool would migrate a
-        # pool the user did not pick, so explain and stop instead.
-        if preselected == root_pool:
-            reason = (
-                f"Pool '{preselected}' hosts the root filesystem and "
-                "cannot be exported or migrated."
-            )
-        else:
-            reason = (
-                f"Pool '{preselected}' has no datasets to migrate. An empty "
-                "pool can still be used as a holding pool for another "
-                "pool's migration."
-            )
-        _show_info_dialog(app, "Pool cannot be migrated", reason)
-        return
+    # The Datasets page hands over its selection: the dialog opens on the
+    # Datasets scope with those datasets ticked, on the pool of the first.
+    # That pool is the user's pick, so the Disks-page selector is not consulted.
+    ticked = list(preselected_datasets or [])
+    if ticked:
+        preselected = ticked[0].split("/", 1)[0]
+        if preselected not in pools:
+            log_msg(f"WARN: Pool '{preselected}' has no datasets to migrate")
+            return
+    else:
+        preselected = app._disks_pool_selector.get_active_text()
+        if preselected and preselected not in pools:
+            # The Disks-page selector points at a pool that cannot be a
+            # migration source (it hosts the root filesystem or has no
+            # datasets). Opening the wizard with a silently substituted
+            # source pool would migrate a pool the user did not pick, so
+            # explain and stop instead.
+            if preselected == root_pool:
+                reason = (
+                    f"Pool '{preselected}' hosts the root filesystem and "
+                    "cannot be exported or migrated."
+                )
+            else:
+                reason = (
+                    f"Pool '{preselected}' has no datasets to migrate. An empty "
+                    "pool can still be used as a holding pool for another "
+                    "pool's migration."
+                )
+            _show_info_dialog(app, "Pool cannot be migrated", reason)
+            return
     state = _MigrateState(
         pools=pools,
         holding_pools=holding_pools,
@@ -2072,12 +2229,28 @@ def on_disks_migrate_pool(app) -> None:
         existing_names=existing_names,
         snap_name=migration_snapshot_name(),
         pool_profiles=get_pool_profiles(app.config),
+        scope=SCOPE_DATASETS if ticked else SCOPE_POOL,
+        root_pool=root_pool,
+        workload_profiles=get_workload_profiles(app.config),
+        selected_datasets=ticked,
     )
+    # An earlier migration that did not finish gets its way out first; its
+    # datasets stay out of the Datasets scope until it is resolved.
+    pending = _pending_migrations(app, state)
+    if pending:
+        choice = show_recovery_dialog(app, pending[0], len(pending) - 1)
+        if choice is not None:
+            run_recovery(app, pending[0], choice[0], choice[1])
+            return
+        state.pending_migrations = {finding.dataset for finding in pending}
     # The new pool's defaults come from the origin pool (Match origin pool):
     # its topology shape, blocksize, pool properties, and root properties.
     _apply_origin_defaults(state, repository)
-    request = show_migrate_pool_dialog(app, state)
+    request = show_migrate_dialog(app, state)
     if request is None:
+        return
+    if isinstance(request, DatasetMigrationRequest):
+        on_dataset_migrate(app, request)
         return
 
     # The review data was captured when the wizard opened; the pool may have

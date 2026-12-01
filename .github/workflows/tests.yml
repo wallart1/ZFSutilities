@@ -12,6 +12,11 @@ concurrency:
   group: tests-${{ github.ref }}
   cancel-in-progress: true
 
+# Both jobs only check out the tree and run the suites: nothing here needs
+# more than read access (the dependency-graph workflow is the one that writes).
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest

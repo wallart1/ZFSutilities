@@ -72,6 +72,11 @@ declare -gA iscsi_teardown=()
 : "${ISCSI_ENCRYPTED_CONF_LOCK:=${ZFSUTILITIES_LOCK_DIR:-/run/lock/zfsutilities}"\
 "/.encrypted_luns.lock}"
 
+# Device-tree prefix iscsi_rebuild_torn_down waits on after a receive or a
+# rename. Tests point it at a fake tree of symlinks to a real block device
+# (the sever-vm-clone SEVER_ZVOL_DEV_PREFIX law).
+ZFSUTILITIES_ZVOL_DEV_PREFIX="${ZFSUTILITIES_ZVOL_DEV_PREFIX:-/dev/zvol}"
+
 # Legacy fallback: if the new path does not exist and the legacy path does, use
 # the legacy path so existing installs keep working before the Step 5 migration.
 if [[ ! -e "$ISCSI_ENCRYPTED_CONF" && -f "/etc/iscsi-encrypted-luns.conf" ]]; then
@@ -1178,9 +1183,20 @@ function iscsi_rebuild_torn_down {
     [[ ${#iscsi_teardown[@]} -gt 0 ]] || return 0
 
     local dataset target lun_num bsname zvol_dev encrypted_flag rebuilt=false
+    local record
     for dataset in "${!iscsi_teardown[@]}"; do
-        IFS=: read -r target lun_num bsname encrypted_flag <<< "${iscsi_teardown[$dataset]}"
-        zvol_dev="/dev/zvol/$dataset"
+        # The record is target:lun:backstore:encrypted, and a target IQN
+        # always contains colons itself (iqn.yyyy-mm.domain:name), so a
+        # colon split from the left scrambles every field. Read it from the
+        # end: the last three fields never contain a colon.
+        record="${iscsi_teardown[$dataset]}"
+        encrypted_flag="${record##*:}"
+        record="${record%:*}"
+        bsname="${record##*:}"
+        record="${record%:*}"
+        lun_num="${record##*:}"
+        target="${record%:*}"
+        zvol_dev="${ZFSUTILITIES_ZVOL_DEV_PREFIX}/$dataset"
 
         # Wait up to 10s for zvol device to appear after zfs receive.
         local _i

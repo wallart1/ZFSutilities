@@ -104,7 +104,7 @@ from pool_growth_dialogs import (
     on_disks_detach_device,
     on_disks_replace_device,
 )
-from pool_migrate_dialogs import on_disks_migrate_pool
+from pool_migrate_dialogs import on_datasets_migrate, on_migrate
 from pools_page import on_pools_refresh, update_pools_button_sensitivity
 from profile_dialogs import show_add_profile_dialog, show_recall_profile_dialog
 from proxmox_enroll import on_disks_enroll_proxmox
@@ -360,10 +360,13 @@ PAGE_SPECS = {
                 "Add a cache/log/special/spare vdev built from the selected disks.",
             ),
             (
-                "Migrate Pool…",
+                "Migrate…",
                 "edit-copy",
                 "_disks_migrate_pool_btn",
-                "Rewrite a pool's data with a new vdev layout or profile settings.",
+                (
+                    "Copy a pool to change what ZFS cannot in place, or rewrite "
+                    "datasets with a dataset profile."
+                ),
             ),
             (
                 "Enroll in Proxmox…",
@@ -523,13 +526,22 @@ PAGE_SPECS = {
                 "Rewrite Data",
                 "document-edit",
                 "_ds_rewrite_data_btn",
-                "Rewrite the selected dataset's data with new recordsize/volblock settings.",
+                (
+                    "Rewrite a filesystem's existing blocks to match its compression, "
+                    "checksum, and copies settings."
+                ),
             ),
             (
                 "Sever Clone",
                 "edit-cut",
                 "_ds_sever_clone_btn",
                 "Promote a clone so it no longer depends on its origin snapshot.",
+            ),
+            (
+                "Migrate…",
+                "edit-copy",
+                "_ds_migrate_btn",
+                "Rewrite the selected dataset(s) so a dataset profile applies to their data.",
             ),
             (
                 "Advanced: Manage Profiles…",
@@ -870,7 +882,7 @@ ACTION_HANDLERS = {
         "Replace…": on_disks_replace_device,
         "Detach…": on_disks_detach_device,
         "Add Infra Vdev…": on_disks_add_infra_vdev,
-        "Migrate Pool…": on_disks_migrate_pool,
+        "Migrate…": on_migrate,
         "Enroll in Proxmox…": on_disks_enroll_proxmox,
         "Advanced: Manage Pool Profiles…": on_disks_manage_pool_profiles,
         "Wipe Labels…": on_disks_wipe_labels,
@@ -908,6 +920,7 @@ ACTION_HANDLERS = {
         "Apply Profile…": on_datasets_apply_profile,
         "Rewrite Data": on_datasets_rewrite_data,
         "Sever Clone": on_datasets_sever_clone,
+        "Migrate…": on_datasets_migrate,
         "Advanced: Manage Profiles…": on_datasets_manage_profiles,
         "Refresh": _handler_datasets_refresh,
         "Expand Selected": expand_selected_datasets,

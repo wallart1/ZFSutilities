@@ -11,6 +11,7 @@ gi tests/python/test_alignment_realized.py
 gi tests/python/test_backup_realized.py
 gi tests/python/test_ctrl_click_realized.py
 gi tests/python/test_datasets_banner_realized.py
+gi tests/python/test_log_search_realized.py
 gi tests/python/test_disks_dialogs_realized.py
 gi tests/python/test_rolling_realized.py
 gi tests/python/test_dashboard_page.py
@@ -20,6 +21,7 @@ gi tests/python/test_offsite_page.py
 gi tests/python/test_pool_create_wizard.py
 gi tests/python/test_pool_growth_dialogs.py
 gi tests/python/test_pool_migrate_dialogs.py
+gi tests/python/test_dataset_migrate_dialogs.py
 gi tests/python/test_pool_profile_dialogs.py
 gi tests/python/test_notifications_dialog.py
 gi tests/python/test_schedule_page.py

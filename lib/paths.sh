@@ -43,6 +43,11 @@ ZFSUTILITIES_RUN_NEXTSNAP_PREFIX=\
 ZFSUTILITIES_SCRUBALL_STATEFILE=\
 "${ZFSUTILITIES_SCRUBALL_STATEFILE:-${ZFSUTILITIES_RUN_DIR}/zfsscruball.state}"
 ZFSUTILITIES_PID_FILE="${ZFSUTILITIES_PID_FILE:-${ZFSUTILITIES_RUN_DIR}/main.pid}"
+# Print-once markers of bin/zfscheckagainst and the scripts that sweep them.
+# Under the run dir (root-owned, like every other runtime file) rather than
+# /tmp: a root run must not read a file a local user could plant.
+ZFSUTILITIES_CHECKAGAINST_MARKER_DIR=\
+"${ZFSUTILITIES_CHECKAGAINST_MARKER_DIR:-${ZFSUTILITIES_RUN_DIR}/checkagainst}"
 ZFSUTILITIES_SESSION_LOG_DIR="${ZFSUTILITIES_SESSION_LOG_DIR:-${ZFSUTILITIES_LOG_DIR}/sessions}"
 ZFSUTILITIES_CRON_FILE="${ZFSUTILITIES_CRON_FILE:-/etc/cron.d/zfsutilities}"
 ZFSUTILITIES_PROFILE_LOCK_DIR="${ZFSUTILITIES_PROFILE_LOCK_DIR:-${ZFSUTILITIES_LOCK_DIR}/profiles}"

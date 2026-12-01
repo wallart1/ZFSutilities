@@ -150,11 +150,14 @@ class TestDisksGrowthButtons(unittest.TestCase):
             "on_disks_add_infra_vdev",
         ),
         (
-            "Migrate Pool…",
+            "Migrate…",
             "edit-copy",
             "_disks_migrate_pool_btn",
-            "Rewrite a pool's data with a new vdev layout or profile settings.",
-            "on_disks_migrate_pool",
+            (
+                "Copy a pool to change what ZFS cannot in place, or rewrite "
+                "datasets with a dataset profile."
+            ),
+            "on_migrate",
         ),
     )
 
@@ -174,7 +177,7 @@ class TestDisksGrowthButtons(unittest.TestCase):
         buttons = action_dispatch.PAGE_SPECS["disks"]["buttons"]
         labels = [b[0] for b in buttons if b[0] is not None]
         first_growth = labels.index("Add Data Vdev…")
-        last_growth = labels.index("Migrate Pool…")
+        last_growth = labels.index("Migrate…")
         self.assertLess(labels.index("Create Pool…"), first_growth)
         self.assertLess(first_growth, last_growth)
 
@@ -496,7 +499,10 @@ class TestDatasetsPageSpec(unittest.TestCase):
                 "Rewrite Data",
                 "document-edit",
                 "_ds_rewrite_data_btn",
-                "Rewrite the selected dataset's data with new recordsize/volblock settings.",
+                (
+                    "Rewrite a filesystem's existing blocks to match its compression, "
+                    "checksum, and copies settings."
+                ),
             ),
             buttons,
         )

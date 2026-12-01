@@ -35,7 +35,7 @@ for path in (PYTHON_SRC, TESTS_SRC):
 
 # Reuse the alignment check's display plumbing (private Xvfb, GTK env
 # scrub, rebind dance) — importing it is side-effect free (main is guarded).
-from alignment_realized_check import _ensure_display
+from alignment_realized_check import _ensure_display, _release_display
 
 PULL_ROWS = 11
 # Pixel slack over the header + rows block: viewport borders and the
@@ -180,8 +180,7 @@ def main():
     try:
         _run_checks()
     finally:
-        if xvfb is not None:
-            xvfb.terminate()
+        _release_display(xvfb)
     print("BACKUP-REALIZED-OK")
     return 0
 

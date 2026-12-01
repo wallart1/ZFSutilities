@@ -31,9 +31,12 @@ available), anything else failure with a traceback on stderr.
 """
 
 import os
+import shutil
 import sys
 import tempfile
+import time
 import types
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 REPO_ROOT = os.path.realpath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -45,7 +48,7 @@ for path in (PYTHON_SRC, TESTS_SRC):
 
 # Reuse the alignment check's display plumbing (private Xvfb, GTK env
 # scrub, rebind dance) — importing it is side-effect free (main is guarded).
-from alignment_realized_check import _ensure_display
+from alignment_realized_check import _ensure_display, _release_display
 
 FEW_ROWS = 6
 MANY_ROWS = 30
@@ -138,10 +141,58 @@ def _check_real_migrate_dialog():
 
     pmd = import_gui_fresh("pool_migrate_dialogs")
     import gui_helpers
-    from zfs_repository import TopologyNode
+    from zfs_repository import DatasetRow, TopologyNode
 
     Gtk = pmd.Gtk
-    from gi.repository import GLib
+    from gi.repository import Gdk, GLib
+
+    # The Datasets scope reads the pool's datasets through the repository.
+    scope_datasets = (("data", "filesystem", "1G"), ("vm-100-disk-0", "volume", "10G"))
+
+    def _list_datasets(pool=None, depth=None):
+        rows = [DatasetRow(pool, "-", "filesystem", "1K", "-", "1K", "-", "-", "yes")]
+        for name, kind, used in scope_datasets:
+            rows.append(DatasetRow(f"{pool}/{name}", "-", kind, used, "-", used, "-", "-", "no"))
+        return rows
+
+    def _get_properties(dataset, props):
+        kind = "volume" if dataset.endswith("disk-0") else "filesystem"
+        values = {prop: "-" for prop in props}
+        values["compression"] = "lz4"
+        values["volblocksize" if kind == "volume" else "recordsize"] = "16K"
+        return values
+
+    def _pump():
+        for _ in range(40):
+            while Gtk.events_pending():
+                Gtk.main_iteration_do(False)
+
+    def _settle(widget, stable_rounds=6, timeout=8.0):
+        """Run frames until widget's allocation stops changing.
+
+        GTK sizes a widget on its toplevel's frame clock, and rows a view
+        has just been given are measured in a later pass; under load that
+        pass lands after the show, so a fixed pump can read an allocation
+        that is still growing.
+        """
+        toplevel = widget.get_toplevel()
+        last = None
+        stable = 0
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            window = toplevel.get_window()
+            if window is not None and window.get_frame_clock() is not None:
+                window.get_frame_clock().request_phase(Gdk.FrameClockPhase.PAINT)
+            for _ in range(40):
+                while Gtk.events_pending():
+                    Gtk.main_iteration_do(False)
+            alloc = widget.get_allocation()
+            vadj = widget.get_vadjustment()
+            state = (alloc.width, alloc.height, vadj.get_upper(), vadj.get_page_size())
+            stable = stable + 1 if state == last else 0
+            if stable >= stable_rounds:
+                return
+            last = state
 
     def _node(name, vdev_type, children=()):
         return TopologyNode(name, vdev_type, "ONLINE", 0, 0, 0, None, list(children))
@@ -165,7 +216,10 @@ def _check_real_migrate_dialog():
     )
 
     app = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)  # real transient parent
-    app.ctx = MagicMock()
+    repo = MagicMock()  # the pool scope's other probes keep their auto-answers
+    repo.list_datasets.side_effect = _list_datasets
+    repo.get_properties.side_effect = _get_properties
+    app.ctx = SimpleNamespace(zfs_repository=repo)
     app.config = {}
 
     captured = {}
@@ -228,6 +282,65 @@ def _check_real_migrate_dialog():
                 f"(upper={outer_vadj.get_upper()} page={outer_vadj.get_page_size()})"
             )
             outcome["picker_px"] = alloc.height
+
+            # --- The scope switch: the Datasets scope hides the pool scope
+            # as a unit, shows the dataset list, and gates Migrate.
+            datasets_radio = _walk(
+                dialog,
+                lambda w: isinstance(w, Gtk.RadioButton) and w.get_label() == "Selected datasets",
+            )
+            assert datasets_radio is not None, "Datasets-scope radio not found"
+            datasets_radio.set_active(True)
+            _pump()
+            assert not view.is_visible(), "pool picker still shown on the Datasets scope"
+            # Six visible columns like the disk picker; its Migrate column
+            # title tells the two apart.
+            ds_view = _walk(
+                dialog,
+                lambda w: (
+                    isinstance(w, Gtk.TreeView)
+                    and isinstance(w.get_model(), Gtk.ListStore)
+                    and w.get_n_columns() == 6
+                    and w.get_column(0).get_title() == "Migrate"
+                ),
+            )
+            assert ds_view is not None, "dataset list treeview not found"
+            assert ds_view.is_visible(), "dataset list not shown on the Datasets scope"
+            n_ds = ds_view.get_model().iter_n_children(None)
+            assert n_ds == len(scope_datasets), f"dataset list shows {n_ds} rows"
+            ds_scroll = ds_view.get_parent()
+            while ds_scroll is not None and not isinstance(ds_scroll, Gtk.ScrolledWindow):
+                ds_scroll = ds_scroll.get_parent()
+            _settle(ds_scroll)
+            ds_row_h = gui_helpers.treeview_row_height(ds_view)
+            ds_alloc = ds_scroll.get_allocation()
+            ds_vadj = ds_scroll.get_vadjustment()
+            # The list hugs its rows: nothing of it hides below an inner scrollbar.
+            assert ds_vadj.get_upper() <= ds_vadj.get_page_size() + 0.5, (
+                f"dataset list scrolls inside with {n_ds} rows: "
+                f"{ds_vadj.get_upper():.0f}px of rows in {ds_vadj.get_page_size():.0f}px"
+            )
+            ds_need = (ds_row_h + 2) + n_ds * ds_row_h
+            assert ds_alloc.height >= ds_need - 2, (
+                f"dataset list collapsed: {ds_alloc.height}px < {ds_need}px"
+            )
+            outcome["dataset_px"] = ds_alloc.height
+            migrate_btn = dialog.get_widget_for_response(pmd._RESPONSE_MIGRATE)
+            assert not migrate_btn.get_sensitive(), "Migrate enabled with nothing ticked"
+            assert "Select at least one dataset" in (migrate_btn.get_tooltip_text() or ""), (
+                "Migrate's disabled tooltip does not name the missing selection: "
+                f"{migrate_btn.get_tooltip_text()!r}"
+            )
+            outcome["dataset_rows"] = n_ds
+            pool_radio = _walk(
+                dialog,
+                lambda w: isinstance(w, Gtk.RadioButton) and w.get_label() == "Whole pool",
+            )
+            assert pool_radio is not None, "pool-scope radio not found"
+            pool_radio.set_active(True)
+            _pump()
+            assert view.is_visible(), "pool picker not back on the pool scope"
+            assert not ds_view.is_visible(), "dataset list still shown on the pool scope"
         finally:
             dialog.response(Gtk.ResponseType.CANCEL)
         return False
@@ -235,12 +348,14 @@ def _check_real_migrate_dialog():
     pmd.create_scrolled_dialog = _capturing_create
     try:
         GLib.timeout_add(600, _measure)
-        pmd.show_migrate_pool_dialog(app, state)
+        pmd.show_migrate_dialog(app, state)
     finally:
         pmd.create_scrolled_dialog = orig_create
     print(
         f"PASS real Migrate dialog: resized-short window scrolls; picker keeps "
-        f"its natural height ({outcome['picker_px']}px)"
+        f"its natural height ({outcome['picker_px']}px); the Datasets scope "
+        f"({outcome['dataset_rows']} rows, {outcome['dataset_px']}px) replaces the "
+        "pool scope and gates Migrate"
     )
 
 
@@ -472,12 +587,13 @@ def main():
     # the repo before anything imports the logging module.
     scratch_root = tempfile.mkdtemp(prefix="disks-dialogs-realized-logs-")
     os.environ.setdefault("ZFSUTILITIES_LOG_DIR", scratch_root)
-    xvfb = _ensure_display()
+    xvfb = None
     try:
+        xvfb = _ensure_display()
         _run_checks()
     finally:
-        if xvfb is not None:
-            xvfb.terminate()
+        _release_display(xvfb)
+        shutil.rmtree(scratch_root, ignore_errors=True)
     print("DISKS-DIALOGS-REALIZED-OK")
     return 0
 

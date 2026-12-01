@@ -969,6 +969,98 @@ def build_migration_send_receive_command(
     return ["bash", "-c", "; ".join(parts)]
 
 
+# The protocol of bin/zfs-migrate-dataset: its ``migrate_action`` and
+# ``old_policy`` values, defined beside the argv builder that validates them.
+# python/dataset_migrate.py imports them from here — it already imports this
+# module (through alignment_stats), so this module cannot import it back.
+DATASET_MIGRATE_ACTIONS = ("build", "swap", "rebuild", "discard", "rollback")
+DATASET_MIGRATE_OLD_POLICIES = ("discard", "keep")
+
+
+def _require_dataset_engine_name(value: str, label: str) -> None:
+    if not value or any(character.isspace() for character in value) or "@" in value:
+        raise ValueError(f"invalid {label}: {value!r}")
+
+
+def build_dataset_migrate_command(
+    action: str,
+    sourcefs: str,
+    destfs: str,
+    snap_name: str,
+    keptfs: str = "",
+    blocksize: str = "",
+    old_policy: str = "discard",
+    holding_pool: str = "",
+    property_sets: Iterable[tuple[str, str]] = (),
+    rate_limit: str = "",
+    discard_kept: bool = False,
+) -> list[str]:
+    """Build the argv for one dataset-migration engine step.
+
+    Pure function: no subprocess. Returns a ``bash -c`` argv that sources
+    ``zfs-migrate-dataset`` (the Migrate dialog's dataset-scope engine) and
+    runs ``zfs_migrate_dataset`` with the engine's variables assigned:
+    *sourcefs* is the dataset to migrate, *destfs* the replacement or
+    staging copy, *keptfs* where the pre-migrate copy ends under
+    ``old_policy="keep"``, *snap_name* the bare migration snapshot name,
+    *blocksize* the target volblocksize/recordsize a build writes,
+    *property_sets* the ``zfs set`` pairs applied to the copy before its
+    data is written, *holding_pool* the holding pool of the holding route
+    (empty = in place), and *rate_limit* an optional pace value such as
+    ``100m``. *action* is one of ``DATASET_MIGRATE_ACTIONS``; ``swap`` and
+    ``rebuild`` are the in-place and holding-pool ways of putting the
+    verified copy under the original name, ``discard`` removes the copy
+    (with the kept copy too when *discard_kept*), and ``rollback`` puts a
+    kept pre-migrate copy back. Raises ValueError on invalid inputs;
+    callers enforce policy (locks, capacity, ordering).
+    """
+    if action not in DATASET_MIGRATE_ACTIONS:
+        raise ValueError(f"unknown dataset migration action: {action!r}")
+    _require_dataset_engine_name(sourcefs, "sourcefs")
+    _require_dataset_engine_name(destfs, "destfs")
+    if not snap_name or "@" in snap_name or "/" in snap_name:
+        raise ValueError(f"invalid snapshot name: {snap_name!r}")
+    if old_policy not in DATASET_MIGRATE_OLD_POLICIES:
+        raise ValueError(f"invalid old_policy: {old_policy!r}")
+    if action == "build" and not blocksize:
+        raise ValueError("blocksize is required for a build")
+    if rate_limit and not valid_rate_limit(rate_limit):
+        raise ValueError(f"invalid rate limit: {rate_limit!r}")
+    for prop, value in property_sets:
+        if not prop or not value or any(part.isspace() for part in f"{prop}={value}"):
+            raise ValueError(f"invalid property setting: {prop}={value!r}")
+
+    script = path_utils.resolve_local_bin(
+        "zfs-migrate-dataset", script_dir=os.path.dirname(os.path.realpath(__file__))
+    )
+    if not script:
+        raise ValueError("zfs-migrate-dataset script could not be located")
+    # The engine bootstraps bashinit itself, so no pre-source is needed here.
+    parts = [f"source {shlex.quote(script)}"]
+    for var, value in (
+        ("sourcefs", sourcefs),
+        ("destfs", destfs),
+        ("snapname", snap_name),
+        ("migrate_action", action),
+        ("old_policy", old_policy),
+        ("discard_kept", "Y" if discard_kept else "N"),
+    ):
+        parts.append(f"{var}={shlex.quote(value)}")
+    for var, value in (
+        ("keptfs", keptfs),
+        ("blocksize", blocksize),
+        ("holding_pool", holding_pool),
+        ("transfer_rate_limit", rate_limit),
+    ):
+        if value:
+            parts.append(f"{var}={shlex.quote(value)}")
+    if property_sets:
+        words = " ".join(f"{prop}={value}" for prop, value in property_sets)
+        parts.append(f"profile_props={shlex.quote(words)}")
+    parts.append("zfs_migrate_dataset")
+    return ["bash", "-c", "; ".join(parts)]
+
+
 def build_pool_export_command(pool_name: str) -> list[str]:
     """Build the exact `zpool export` argv.
 

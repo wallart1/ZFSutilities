@@ -48,9 +48,12 @@ test_lock_patterns() {
         "sever-vm-clone:sever-vm-clone temp namespace.*w:acquires temp namespace write lock"
         "sever-vm-clone:sever-vm-clone cutover source.*x:acquires cutover source destroy lock"
         "sever-vm-clone:sever-vm-clone cutover copy.*x:acquires cutover copy destroy lock"
-        "sever-vm-clone:sever-vm-clone cutover copy-back.*x:acquires holding copy-back destroy lock"
-        "sever-vm-clone:sever-vm-clone origin snapshot destroy.*x:acquires origin-snapshot destroy lock"
-        "sever-vm-clone:sever-vm-clone copy-back namespace.*w:acquires copy-back namespace write lock"
+        "sever-vm-clone:sever-vm-clone cutover copy-back.*x:\
+acquires holding copy-back destroy lock"
+        "sever-vm-clone:sever-vm-clone origin snapshot destroy.*x:\
+acquires origin-snapshot destroy lock"
+        "sever-vm-clone:sever-vm-clone copy-back namespace.*w:\
+acquires copy-back namespace write lock"
         "sever-vm-clone:sever-vm-clone rollback source.*x:acquires rollback source destroy lock"
         "sever-vm-clone:sever-vm-clone rollback copy.*x:acquires rollback copy destroy lock"
         "sever-vm-clone:sever-vm-clone namespace cleanup.*w:acquires cleanup write lock"
@@ -91,6 +94,12 @@ test_lock_patterns() {
         "zfsreapplyholds:source_helper zfslockmanager:sources lock manager"
         "zfsreapplyholds:zfslock_init:initializes lock manager"
         "zfsreapplyholds:reapplyholds.*w:acquires subtree write lock"
+        "zfs-migrate-dataset:source_helper zfslockmanager:sources lock manager"
+        "zfs-migrate-dataset:zfslock_init:initializes lock manager (exit release)"
+        "zfs-migrate-dataset:migrate_dataset_lock w .*sourcefs.*destfs:acquires build write locks"
+        "zfs-migrate-dataset:migrate_dataset_lock x .*sourcefs.*destfs.*keptfs:swap destroy locks"
+        "zfs-migrate-dataset:migrate_dataset_lock x .*destfs.*keptfs:acquires discard destroy locks"
+        "zfs-migrate-dataset:migrate_dataset_lock w .*sourcefs:acquires discard write lock"
     )
 
     local failures=()

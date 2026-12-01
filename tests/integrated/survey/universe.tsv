@@ -134,6 +134,7 @@ cli-zfsshowbigstuff	zfsshowbigstuff	single	storage	deep	zfsshowbigstuff {DS} lar
 cli-zfsunmount	zfsunmount	single	storage	deep	zfsunmount {DS}	-	-	-	-	-
 cli-zfswipe	zfswipe	single	storage	argcheck	zfswipe	invalid	invalid=8	invalid=-	FATAL	-
 cli-zfs-migrate-send	zfs-migrate-send	single	storage	argcheck	zfs-migrate-send	-	-	-	FATAL|Usage|INFO	-
+cli-zfs-migrate-dataset	zfs-migrate-dataset	single	storage	argcheck	zfs-migrate-dataset	-	-	-	FATAL	-
 cli-archive-vm	archive-vm	two	compute	argcheck	archive-vm 999	invalid	invalid=1	invalid=-	FATAL	-
 cli-attach-vm-disk	attach-vm-disk	two	compute	bespoke	-	accept,decline,cancel,invalid	-	-	-	-
 cli-check-vm-disk-paths	check-vm-disk-paths	two	compute	deep	check-vm-disk-paths	-	-	-	INFO|PASS|OK	-

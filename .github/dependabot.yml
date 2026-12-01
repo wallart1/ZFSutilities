@@ -1,0 +1,34 @@
+# Dependabot version updates for the two manifest kinds GitHub can read: the
+# pip manifest (requirements-dev.txt) and the workflow actions. The OS
+# packages the installers require are submitted by
+# .github/workflows/dependency-graph.yml; Dependabot has no ecosystem that
+# updates them. See docs/docs/developer-guide/dependency-graph.md.
+version: 2
+updates:
+  # Python packages for development, testing, and the documentation build.
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+    # Raise each requirement's floor to the newest release. CI already installs
+    # the newest version a requirement allows, so a raised floor changes no
+    # install; the default strategy could leave floors untouched and open no
+    # pull request at all.
+    versioning-strategy: increase
+    # One pull request for all pip updates.
+    groups:
+      pip:
+        patterns: ["*"]
+    ignore:
+      # MkDocs must stay below 2: MkDocs 2.x is incompatible with this
+      # project. requirements-dev.txt pins mkdocs<2; this rule also keeps
+      # Dependabot from proposing any 2.x release, for version updates and
+      # security updates alike.
+      - dependency-name: mkdocs
+        versions: [">=2"]
+
+  # Actions used by the workflow files (actions/checkout, ...).
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

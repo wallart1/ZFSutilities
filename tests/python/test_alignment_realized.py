@@ -14,6 +14,8 @@ fences), skipping when no private display is possible.  The suite is
 listed in tests/requirements.manifest (capability ``gi``).
 """
 
+import contextlib
+import json
 import os
 import re
 import subprocess
@@ -120,6 +122,109 @@ class TestAlignmentScrollRealized(unittest.TestCase):
                 ambient,
                 f"realized check drew on the ambient display ({ambient}) instead of a private Xvfb",
             )
+
+
+# The concurrent-starter probe (below) runs this in one child per starter.
+# Each child claims a private display through the shared starter, reports
+# the server PID and display it got, holds the server until the parent
+# releases it, and then reports whether the server is STILL alive — the
+# property the socket-only starter lost when a borrower outlived the
+# winner that owned "its" display.
+_PROBE_CHILD = r"""
+import json
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from private_xvfb import _display_owner, start_private_xvfb, stop_private_xvfb
+
+# A range of the probe's own: the realized checks draw on 99..90 and the
+# pytest harness on 89..80, so a parallel run can never starve this probe.
+proc, display = start_private_xvfb(range(69, 59, -1))
+if proc is None:
+    print(json.dumps({"failed": True}), flush=True)
+    sys.exit(0)
+number = int(display[1:])
+print(
+    json.dumps(
+        {
+            "pid": proc.pid,
+            "display": display,
+            "owns_lock": _display_owner(number) == proc.pid,
+        }
+    ),
+    flush=True,
+)
+sys.stdin.readline()
+print(json.dumps({"alive": proc.poll() is None}), flush=True)
+stop_private_xvfb(proc)
+"""
+
+
+class TestPrivateXvfbStarter(unittest.TestCase):
+    """The shared private-Xvfb starter hands out a display its caller owns
+    even when several starters run at one instant."""
+
+    _STARTERS = 5
+
+    def test_concurrent_starters_each_own_a_live_server(self):
+        """Five children call the starter at the same moment (the full-run
+        collision between realized-check children). Every child must get a
+        distinct display whose lock names its OWN Xvfb, and every server
+        must still be alive after the parent releases all children at
+        once — nobody adopted a foreign server that a sibling then
+        terminated."""
+        if not os.path.exists("/usr/bin/Xvfb"):
+            self.skipTest("Xvfb not installed")
+        env = dict(os.environ)
+        env.pop("DISPLAY", None)
+        children = [
+            subprocess.Popen(
+                [sys.executable, "-c", _PROBE_CHILD, os.path.dirname(os.path.abspath(__file__))],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+                cwd=REPO_ROOT,
+            )
+            for _ in range(self._STARTERS)
+        ]
+        try:
+            claims = [json.loads(child.stdout.readline()) for child in children]
+            # One starter per display: with ten numbers and five starters
+            # nobody may fail to get one.
+            self.assertFalse(
+                any(claim.get("failed") for claim in claims),
+                f"a starter got no display: {claims}",
+            )
+            displays = [claim["display"] for claim in claims]
+            self.assertEqual(
+                len(set(displays)),
+                len(displays),
+                f"starters adopted one display: {claims}",
+            )
+            for claim in claims:
+                self.assertTrue(
+                    claim["owns_lock"],
+                    f"display {claim['display']} is not locked by the starter's own server: {claim}",
+                )
+            # Release every child at once: each terminates its own server
+            # and then reports whether it was alive just before.
+            for child in children:
+                child.stdin.write("\n")
+                child.stdin.flush()
+            verdicts = [json.loads(child.stdout.readline()) for child in children]
+            for claim, verdict in zip(claims, verdicts):
+                self.assertTrue(
+                    verdict.get("alive"),
+                    f"server {claim['pid']} on {claim['display']} died while its "
+                    f"starter still held it (adopted display): {claims}",
+                )
+        finally:
+            for child in children:
+                with contextlib.suppress(Exception):
+                    child.kill()
+                    child.wait(timeout=5)
 
 
 if __name__ == "__main__":

@@ -361,6 +361,7 @@ and tests easy to mock.
 | `datasets_written_since(pool, snapshot_bare)` | Quiesce oracle behind the Migrate Pool cutover gate: bytes written per dataset since *snapshot_bare*, from one recursive `zfs list -o name,written@<snap>` query; a dataset without the snapshot maps to `None`; a failed query raises and the caller defers |
 | `ZfsRepository.effective_transfer_rate(pools, activity_rate)` | Python seam of per-enclosure rate governance: delegates to the shared resolver `lib/enclosure_rate.py` (min of *activity_rate* and every enclosure cap touched by *pools*; `""` = unlimited; resolver failure fails open to *activity_rate* with a loud WARN)                                                                                      |
 | `build_migration_send_receive_command()` | Pure `bash -c` argv sourcing `zfs-migrate-send` for a resumable, pv-instrumented migration copy (optional `rate_limit` enforced by the pacer `lib/pace_stream.py`; optional `from_snap` switches the send to an incremental catch-up — `-Rw -I`, or plain `-w -I` when the source is a clone, whose streams must not reference the origin) |
+| `build_dataset_migrate_command()` | Pure `bash -c` argv sourcing `zfs-migrate-dataset` for one dataset-migration engine step (`build`, `swap`, `rebuild`, `discard`, `rollback`); validates names, action, policy, and property values; the engine's protocol constants (`DATASET_MIGRATE_ACTIONS`, `DATASET_MIGRATE_OLD_POLICIES`) are defined here, beside the builder, and `dataset_migrate` imports them |
 | `build_pool_export_command()`            | Pure `zpool export` argv builder                                                                                                                       |
 | `build_pool_import_rename_command()`     | Pure `zpool import <temp> <name>` argv builder; the rename is permanent (written to the pool label), so later imports use the plain one-name form     |
 | `build_pool_set_command()`               | Pure `zpool set` argv builder for one pool property (non-default property replay after a migration import-rename)                                      |
@@ -658,8 +659,12 @@ reapply step right after the import-rename that replays them with
 
 ### `pool_migrate_dialogs.py`
 
-GTK dialog and Disks-page execution handler for Migrate Pool, the copy-based
-pool-expansion path (see `pool_migrate.py`). The dialog collects the source
+GTK dialog and execution handler for Migrate (see `pool_migrate.py`). A scope
+choice at the top of the dialog switches between **Whole pool** — Migrate Pool,
+the copy-based pool-expansion path described here — and **Selected datasets**
+(see `dataset_migrate_dialogs.py`). The Datasets page's **Migrate…** button
+opens the dialog on the Datasets scope with the selection ticked. The pool
+scope collects the source
 pool and destination mode (new disks + topology, or an existing holding
 pool), shows the full step plan, and gates the run behind typed confirmation
 of the source pool name. Execution is three runner phases: the copy phase
@@ -736,7 +741,7 @@ refused property is logged and skipped rather than failing the cutover.
 
 | Function                     | Purpose                                                                                  |
 | ---------------------------- | ---------------------------------------------------------------------------------------- |
-| `show_migrate_pool_dialog()` | Run the dialog; returns a `MigrationRequest` or None                                     |
+| `show_migrate_dialog()`     | Run the dialog; returns a `MigrationRequest`, a `DatasetMigrationRequest`, or None |
 | `build_request()`            | Build the execution request from a validated dialog state                                |
 | `build_migration_steps()`    | Build the (copy, catch-up, destructive) `BashStep` lists for a request                    |
 | `_apply_origin_defaults()`   | Derive the Match-origin pseudo-profile, data-vdev topology default, and replayable-property set from the source pool |
@@ -746,13 +751,18 @@ refused property is logged and skipped rather than failing the cutover.
 | `_show_running_vms_warning()` | y/n warning dialog listing running VMs and their disks; declines defer the cutover     |
 | `_show_quiesce_refusal()`    | Quiesce-gate refusal dialog naming each dataset written since the cutover snapshot; Re-check re-queries, Defer preserves the migration state |
 | `_prepare_pool_export()`     | Proactive export preparation: collect blockers, unmount safe filesystems, refuse with a blocker dialog when survivors remain (reuses the Pools-page export machinery) |
-| `on_disks_migrate_pool()`    | Disks-page action: gates, data gathering, three-phase runner execution                    |
+| `on_migrate()`               | Migrate handler (`preselected_datasets` = the Datasets page's selection, the user's pick: then the Disks-page selector is not consulted): gates, data gathering, unfinished-migration recovery, then the pool scope's three-phase runner execution |
+| `on_datasets_migrate()`      | Datasets-page action: the selected dataset rows (one pool, or a refusal naming the pools) open the dialog on the Datasets scope |
+| `on_combo_changed()`         | Combo handler shared with the Datasets scope: stores the active text on a named state attribute and refreshes the review |
+| `_pending_migrations()`      | Migrations of the source pool that did not finish (state file or leftover copy); offered for recovery first and held back from the Datasets scope |
+| `_on_scope_toggled()`        | Scope radio handler: records the scope and refreshes the review                        |
 
 **Called modules / imported helpers:**
 
 | Module                | Purpose in this module                                        |
 | --------------------- | ------------------------------------------------------------- |
 | `pool_migrate`        | Step planning, capacity checks, snapshot/temp-name generation |
+| `dataset_migrate_dialogs` | The Datasets scope's widgets and the dataset-migration executor |
 | `pool_growth_dialogs` | Shared disk picker and typed-entry handlers                   |
 | `pool_profiles`       | Origin-derived defaults, blocksize labels, option builders    |
 | `zfs_repository`      | Migration argv builders                                       |
@@ -1440,6 +1450,85 @@ under the dataset runner.
 | `gui_helpers`       | `create_scrolled_dialog`, `configure_treeview_column` |
 
 ---
+
+---
+
+### `dataset_migrate.py`
+
+Pure-logic helpers for the Migrate dialog's Datasets scope. No GTK and no
+subprocess calls. The scope rewrites datasets with a dataset profile applied
+to the data itself: `zfs set` governs future writes only and no send stream
+or rewrite changes a block size, so a new block size means a freshly created
+dataset plus a copy (`bin/zfs-migrate-dataset`). This module names the
+datasets involved, decides what happens to each ticked dataset, and judges
+whether the copies fit on the pools. The engine's protocol (its actions and
+pre-migrate-copy policies) comes from `zfs_repository`, beside the argv
+builder.
+
+**Key functions:**
+
+| Function                           | Purpose                                                                                                                    |
+| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `replacement_name()` / `kept_name()` | In-place names: `<dataset>-migrating` (the replacement) and `<dataset>-replaced` (the kept copy)                          |
+| `staging_name()` / `replica_name()` | Holding-pool names under `<holding>/migrate_<pool>_datasets/<dataset path>` (the staging copy and the kept replica)     |
+| `copy_names()`                     | `(copy, kept)` names for a dataset on a route                                                                             |
+| `dataset_migrate_state_path()`     | The engine's state file for a dataset                                                                                     |
+| `decide_method()`                  | `rewrite` or `properties` for one dataset under the dialog's Automatic / forced choice                                   |
+| `target_blocksize()`               | The block size a rewrite writes: the profile's, else the source's current value                                         |
+| `plan_dataset_migrations()`        | Per-dataset entries, plan lines, warnings, and blocking problems (children, stale selection, space) for the review     |
+| `find_interrupted_migrations()`    | Migrations that did not finish, from the state file or a leftover copy; a finished migration leaves neither. Each is an `InterruptedMigration`: `can_finish` is true only from the verified phase on, `can_rollback` only with a kept copy, and `describe()` names the state in plain language |
+| `PHASE_*` / `FINISHABLE_PHASES`    | The engine's state-file phases in order (`building`, `staged`, `tearing_down`, `source_removed`, `swapped`) and the ones the finish actions resume from |
+| `recovery_action()`                | Engine action for a recovery choice (finish → `swap` or `rebuild`, discard, rollback)                                   |
+
+**Called modules / imported helpers:**
+
+| Module            | Purpose in this module                                      |
+| ----------------- | ----------------------------------------------------------- |
+| `alignment_stats` | `parse_zfs_size` for zfs block-size strings                 |
+| `disk_repository` | `format_bytes` for the space messages                       |
+| `paths`           | FHS state directory for the engine's state files            |
+| `workload_profiles` | `build_apply_plan` for the properties a profile changes   |
+
+---
+
+### `dataset_migrate_dialogs.py`
+
+GTK controls, execution, and recovery for the Migrate dialog's Datasets
+scope (see `dataset_migrate.py` for the logic). The scope lists the source
+pool's datasets in a checkbox picker and offers the dataset profile, the
+transfer method (Automatic, Rewrite data, Properties only), the route (in
+this pool, or via a holding pool), and the fate of the pre-migrate copy
+(discard, or keep). Its review shows what happens to each ticked dataset
+and blocks the run on any problem; a run that rewrites data needs the pool
+name typed. Execution sets the profile's properties first under one write
+lock per dataset, then takes each rewritten dataset in turn: a build step,
+a gate on the verified copy (swap it in, keep it for later, or discard it),
+and the swap. The engine does the safety checking and reports an
+interruption with rc 2. Before the dialog opens, the handler offers a
+migration of the pool that did not finish for recovery: finish it, discard
+the copy (optionally with the kept copy), or roll back to the kept copy.
+
+**Key functions:**
+
+| Function                  | Purpose                                                                                                   |
+| ------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `load_dataset_facts()`    | Read a pool's migratable datasets with their live properties for the scope's list                        |
+| `DatasetScope`            | The scope's widgets; `refresh()` recomputes the review and gates the Migrate button, `build_request()` returns the confirmed request |
+| `on_dataset_migrate()`    | Run a confirmed request: properties, then build → gate → swap per rewritten dataset                       |
+| `show_swap_gate()`        | Ask what to do with a built, verified copy: swap in, later, or discard                                   |
+| `show_recovery_dialog()`  | Ask how to continue an interrupted migration; finish, discard, or roll back                              |
+| `run_recovery()`          | Run one recovery step and report the outcome                                                              |
+| `on_combo_changed()`      | Combo handler (profile, holding pool): stores the active text on a named state attribute and refreshes the review |
+
+**Called modules / imported helpers:**
+
+| Module               | Purpose in this module                                            |
+| -------------------- | ----------------------------------------------------------------- |
+| `dataset_migrate`    | Names, method decision, planning, interrupted-migration detection |
+| `zfs_repository`     | `build_dataset_migrate_command` engine argv                       |
+| `zfs_lock_manager`   | One write lock per dataset for the `zfs set` work                 |
+| `workload_profiles`  | `ZFS_GET_PROPERTIES` for the datasets' live values                |
+| `runner_factory`     | The dataset-action runner                                         |
 
 ### `pool_growth_dialogs.py`
 
@@ -2782,6 +2871,7 @@ Reusable GTK helpers and utility functions used by nearly every page.
 | `create_menu_bar()`                                                  | Build the application menu bar (includes the View-menu log font submenus)                                                     |
 | `restore_log_font_scale()` / `get_log_font_controller()`             | Apply the saved relative font size to a log widget on creation; return the app's per-widget controller                        |
 | `confirm_and_minimize_width()`                                       | Reset column widths and shrink window                                                                                         |
+| `combo_text()` | A combo box's active text as a `str` (`''` when it is not one); every change handler reads the text through it |                                                                     |
 
 **Called modules / imported helpers:**
 

@@ -31,6 +31,7 @@ from gi.repository import Gtk
 from gui_helpers import (
     attach_cell_tooltips,
     capped_treeview_scroll,
+    combo_text,
     configure_treeview_column,
     create_scrolled_dialog,
     run_dialog,
@@ -367,11 +368,6 @@ def _widget_text(widget, fallback: str = "") -> str:
     return text if isinstance(text, str) else fallback
 
 
-def _combo_text(combo) -> str:
-    text = combo.get_active_text()
-    return text if isinstance(text, str) else ""
-
-
 def _probe_label_ashift(repository, device_path: str):
     """Prior-pool ashift recorded on *device_path*, or None.
 
@@ -415,7 +411,7 @@ def _on_name_changed(entry, state: _WizardState, on_change) -> None:
 
 
 def _on_ashift_changed(combo, state: _WizardState, on_change) -> None:
-    text = _combo_text(combo)
+    text = combo_text(combo)
     if not text:
         return
     if not state.blocksize_syncing:
@@ -426,7 +422,7 @@ def _on_ashift_changed(combo, state: _WizardState, on_change) -> None:
 
 
 def _on_profile_changed(combo, state: _WizardState, on_change) -> None:
-    text = _combo_text(combo)
+    text = combo_text(combo)
     if text:
         state.profile_name = text
     # A fresh profile re-applies its own blocksize choice; only an explicit

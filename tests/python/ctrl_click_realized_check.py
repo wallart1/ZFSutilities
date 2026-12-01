@@ -45,7 +45,7 @@ for path in (PYTHON_SRC, TESTS_SRC):
 # guarded).  All gi/GTK/gui_helpers imports stay INSIDE _run_checks, after
 # _ensure_display has bound GTK to the private display — a top-level GTK
 # import would run before the env scrub and load the wrong Gdk version.
-from alignment_realized_check import _ensure_display
+from alignment_realized_check import _ensure_display, _release_display
 
 ROWS = 12
 TARGET = 3  # the row being deselected in every view
@@ -201,7 +201,7 @@ def main():
     try:
         return _run_checks()
     finally:
-        xvfb.terminate()
+        _release_display(xvfb)
 
 
 if __name__ == "__main__":

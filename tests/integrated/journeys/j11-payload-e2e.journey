@@ -10,7 +10,8 @@
 # real root.  This is the full-matrix context: unprivileged containers see
 # the pools read-only and run only the dry-run layer.
 #
-# Guest state required: post-install baseline template (itf template build).
+# Guest state required: the selected baseline profile's post-install template
+# (--template; storage by default).
 # Snapshots produced: as-cloned (post-install checkpoint), pools-created.
 
 # shellcheck source=common.sh
@@ -19,15 +20,35 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 journey_main() {
     local gname="j11"
 
+    # The baseline is a profile choice (--template), as in j21; the shared
+    # resolver names the template, the host that runs it (which also takes
+    # the pool disk), and whether the template carries a ZFSutilities
+    # install.  Every payload step reads the installed product's
+    # node.conf, so a bare baseline cannot carry this journey: refuse it
+    # by name, before anything is cloned.
+    local profile="${ITF_JOURNEY_TEMPLATE:-storage}"
+    local placement template base product
+    placement="$(itf_journey_profile_placement "$profile")" || return 1
+    read -r template base product <<< "$placement"
+
     itf_step info "journey start" \
-        "j11 payload e2e; sw-source=$ITF_SW_SOURCE repo=$ITF_GITHUB_REPO"
+        "j11 payload e2e; profile=$profile template=$template base=$base;" \
+        "sw-source=$ITF_SW_SOURCE repo=$ITF_GITHUB_REPO"
+    if [[ "$product" != installed ]]; then
+        itf_step fail "baseline for the payload matrix" \
+            "template $template carries no ZFSutilities install, and every" \
+            "payload step reads the installed node.conf — j11 runs on the" \
+            "storage baseline"
+        return 1
+    fi
 
     # ------------------------------------------------------------------
     # Stages T + D: the single-node lab (clone, installed-state verify,
     # test pools — shared builder in common.sh)
     # ------------------------------------------------------------------
 
-    itf_single_node_lab_main "$gname" || return 1
+    itf_single_node_lab_main "$gname" --template "$template" --base "$base" \
+        || return 1
     local guest_ip="$J_GUEST_IP"
 
     # ------------------------------------------------------------------

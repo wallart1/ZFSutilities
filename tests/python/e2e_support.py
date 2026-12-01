@@ -25,6 +25,8 @@ untouched, and each scenario verifies it left nothing behind.
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import os
 import pty
 import re
@@ -34,6 +36,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import termios
 import time
 import uuid as uuidlib
@@ -1646,3 +1649,390 @@ def holds_roundtrip(h):
     assert_hold(f"{ds}{snap}", tag)
     zfs("release", tag, f"{ds}{snap}")
     assert_no_hold(f"{ds}{snap}", tag)
+
+
+# ===========================================================================
+# Scenarios — Migrate dialog, Datasets scope (bin/zfs-migrate-dataset)
+# ===========================================================================
+# The engine rewrites one dataset with a profile applied to the data.
+# Each scenario builds the exact step the dialog builds (the real argv
+# builder) and runs it through the same executor as the other payloads,
+# on real pools: the block size, the bytes, and the leftovers are
+# asserted, per route.  Dataset names avoid the vm-<id>-disk-<n> shape:
+# a storage guest without Proxmox tools cannot vouch for a VM disk.)
+
+
+def _migrate_step(action, source, dest, snap, **kwargs):
+    """The exact step object the Datasets scope builds for one engine action."""
+    from zfs_repository import build_dataset_migrate_command
+
+    return BashStep(
+        build_dataset_migrate_command(action, source, dest, snap, **kwargs),
+        f"{action} {source}",
+        is_rsync=False,
+        fatal=True,
+    )
+
+
+def _wait_block(device, tries=80):
+    for _ in range(tries):
+        if os.path.exists(device):
+            return
+        time.sleep(0.25)
+    raise E2EError(f"block device never appeared: {device}")
+
+
+def _digest(path):
+    """sha256 of a file or block device, read in 1 MiB chunks."""
+    digest = hashlib.sha256()
+    with open(path, "rb", buffering=0) as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _volume_fixture(h, pool, blocksize, size="16M", leaf="datavol", extra=()):
+    """A written zvol below the run's prefix; returns (dataset, device)."""
+    parent = h.registry.create(pool, "migrate")
+    source = f"{parent}/{leaf}"
+    zfs("create", "-s", "-V", size, "-o", f"volblocksize={blocksize}", *extra, source)
+    h.registry.register(source)
+    device = f"/dev/zvol/{source}"
+    _wait_block(device)
+    _run(
+        [
+            "dd",
+            "if=/dev/urandom",
+            f"of={device}",
+            "bs=1M",
+            "count=8",
+            "status=none",
+        ]
+    )
+    return source, device
+
+
+def _zfs_value(dataset, prop):
+    return zfs("get", "-H", "-o", "value", prop, dataset).stdout.strip()
+
+
+def _assert_gone(dataset):
+    if dataset_exists(dataset):
+        raise E2EError(f"dataset still exists: {dataset}")
+
+
+@scenario("migrate-volume-discard")
+def migrate_volume_discard(h):
+    """In place, volume, pre-migrate copy discarded: 16K → 64K, bytes kept."""
+    import dataset_migrate as dm
+
+    source, device = _volume_fixture(h, "zfstest1", "16K")
+    before = _digest(device)
+    snap = f"migrate-{h.registry.run_id}"
+    dest, kept = dm.copy_names(source, dm.ROUTE_IN_PLACE)
+    common = {"keptfs": kept, "old_policy": dm.OLD_DISCARD}
+
+    result = h.run(
+        _migrate_step("build", source, dest, snap, blocksize="64K", **common), timeout=300
+    )
+    h.require_output(result, "Copy built and verified")
+    if _zfs_value(dest, "volblocksize") != "64K":
+        raise E2EError(f"replacement volblocksize={_zfs_value(dest, 'volblocksize')}")
+    _wait_block(f"/dev/zvol/{dest}")
+    if _digest(f"/dev/zvol/{dest}") != before:
+        raise E2EError("replacement bytes differ from the source")
+
+    h.run(_migrate_step("swap", source, dest, snap, **common), timeout=300)
+    if _zfs_value(source, "volblocksize") != "64K":
+        raise E2EError(f"swapped-in volblocksize={_zfs_value(source, 'volblocksize')}")
+    if _digest(device) != before:
+        raise E2EError("swapped-in bytes differ from the original")
+    _assert_gone(dest)
+    assert_no_snapshot(f"{source}@{snap}")
+    _assert_gone(kept)
+
+
+@scenario("migrate-volume-keep-rollback")
+def migrate_volume_keep_rollback(h):
+    """In place, volume, kept: the original is renamed; rollback restores it."""
+    import dataset_migrate as dm
+
+    source, device = _volume_fixture(h, "zfstest1", "16K")
+    before = _digest(device)
+    snap = f"migrate-{h.registry.run_id}"
+    dest, kept = dm.copy_names(source, dm.ROUTE_IN_PLACE)
+    common = {"keptfs": kept, "old_policy": dm.OLD_KEEP}
+
+    h.run(_migrate_step("build", source, dest, snap, blocksize="64K", **common), timeout=300)
+    h.run(_migrate_step("swap", source, dest, snap, **common), timeout=300)
+    if _zfs_value(kept, "volblocksize") != "16K":
+        raise E2EError("the kept copy does not keep the original block size")
+    assert_snapshot(f"{kept}@{snap}")  # the kept copy keeps its snapshots
+    if _zfs_value(source, "volblocksize") != "64K":
+        raise E2EError("the swapped-in copy is not the rewrite")
+
+    h.run(_migrate_step("rollback", source, dest, snap, **common), timeout=300)
+    if _zfs_value(source, "volblocksize") != "16K":
+        raise E2EError("rollback did not restore the original block size")
+    if _digest(device) != before:
+        raise E2EError("rollback did not restore the original bytes")
+    _assert_gone(kept)
+    assert_no_snapshot(f"{source}@{snap}")
+
+
+@scenario("migrate-volume-discard-copy")
+def migrate_volume_discard_copy(h):
+    """A built copy can be discarded: the original is untouched, no snapshot stays."""
+    import dataset_migrate as dm
+
+    source, device = _volume_fixture(h, "zfstest1", "16K")
+    before = _digest(device)
+    snap = f"migrate-{h.registry.run_id}"
+    dest, kept = dm.copy_names(source, dm.ROUTE_IN_PLACE)
+
+    h.run(
+        _migrate_step("build", source, dest, snap, blocksize="64K", keptfs=kept),
+        timeout=300,
+    )
+    assert_snapshot(f"{source}@{snap}")
+    h.run(_migrate_step("discard", source, dest, snap, keptfs=kept), timeout=120)
+    _assert_gone(dest)
+    assert_no_snapshot(f"{source}@{snap}")
+    if _zfs_value(source, "volblocksize") != "16K" or _digest(device) != before:
+        raise E2EError("discard changed the original")
+
+
+@scenario("migrate-volume-holding")
+def migrate_volume_holding(h):
+    """Via a holding pool: the copy is built there and sent back after the
+    original is removed."""
+    import dataset_migrate as dm
+
+    source, device = _volume_fixture(h, "zfstest1", "16K")
+    before = _digest(device)
+    snap = f"migrate-{h.registry.run_id}"
+    # The staging namespace carries no run prefix: register it for cleanup.
+    h.registry.register("zfstest2/migrate_zfstest1_datasets")
+    dest, kept = dm.copy_names(source, dm.ROUTE_HOLDING, "zfstest2")
+    common = {"keptfs": kept, "old_policy": dm.OLD_DISCARD, "holding_pool": "zfstest2"}
+
+    h.run(_migrate_step("build", source, dest, snap, blocksize="64K", **common), timeout=600)
+    if _zfs_value(dest, "volblocksize") != "64K":
+        raise E2EError("the staging copy does not carry the target block size")
+    h.run(_migrate_step("rebuild", source, dest, snap, **common), timeout=600)
+    if _zfs_value(source, "volblocksize") != "64K":
+        raise E2EError(f"copied-back volblocksize={_zfs_value(source, 'volblocksize')}")
+    if _digest(device) != before:
+        raise E2EError("copied-back bytes differ from the original")
+    _assert_gone(dest)
+    assert_no_snapshot(f"{source}@{snap}")
+
+
+@scenario("migrate-volume-holding-resume")
+def migrate_volume_holding_resume(h):
+    """Via a holding pool: a copy-back that was interrupted leaves an
+    incomplete dataset carrying a receive resume token, and the next rebuild
+    resumes it — it neither refuses nor sends everything again."""
+    import dataset_migrate as dm
+
+    source, device = _volume_fixture(h, "zfstest1", "16K")
+    before = _digest(device)
+    snap = f"migrate-{h.registry.run_id}"
+    h.registry.register("zfstest2/migrate_zfstest1_datasets")
+    dest, kept = dm.copy_names(source, dm.ROUTE_HOLDING, "zfstest2")
+    common = {"keptfs": kept, "old_policy": dm.OLD_DISCARD, "holding_pool": "zfstest2"}
+    h.run(_migrate_step("build", source, dest, snap, blocksize="64K", **common), timeout=600)
+
+    # The state a rebuild leaves when its copy-back is interrupted: the
+    # original removed, phase source_removed, and the partial receive of the
+    # staging copy's completion snapshot under the original's name. A
+    # truncated stream prefix into a resumable receive (-s) builds that
+    # partial dataset (the offsite-resume-token technique); 64 KiB is
+    # mid-data for the 8 MiB the fixture wrote.
+    zfs("destroy", "-r", source)
+    state_path = dm.dataset_migrate_state_path(source)
+    with open(state_path, encoding="utf-8") as handle:
+        lines = handle.read().splitlines(keepends=True)
+    with open(state_path, "w", encoding="utf-8") as handle:
+        handle.writelines(
+            "phase=source_removed\n" if line.startswith("phase=") else line for line in lines
+        )
+    staged = f"{dest}@{snap}-staged"
+    _run(
+        [
+            "bash",
+            "-c",
+            (
+                f"zfs send {shlex.quote(staged)} | head -c 65536 | "
+                f"zfs receive -s -u {shlex.quote(source)}"
+            ),
+        ],
+        check=False,
+    )
+    token = _zfs_value(source, "receive_resume_token")
+    if not token or token == "-":
+        raise E2EError("no resume token after the interrupted copy-back")
+
+    result = h.run(_migrate_step("rebuild", source, dest, snap, **common), timeout=600)
+    h.require_output(result, "resume token")
+    if _zfs_value(source, "volblocksize") != "64K":
+        raise E2EError(f"resumed volblocksize={_zfs_value(source, 'volblocksize')}")
+    if _zfs_value(source, "receive_resume_token") != "-":
+        raise E2EError("the resumed dataset still carries its resume token")
+    _wait_block(device)
+    if _digest(device) != before:
+        raise E2EError("resumed bytes differ from the original")
+    _assert_gone(dest)
+    assert_no_snapshot(f"{source}@{snap}")
+    if os.path.exists(state_path):
+        raise E2EError("the engine's state file survived the finished migration")
+
+
+@scenario("migrate-filesystem-discard")
+def migrate_filesystem_discard(h):
+    """In place, filesystem: a file copy from .zfs/snapshot, mountpoint kept."""
+    import dataset_migrate as dm
+
+    parent = h.registry.create("zfstest1", "migrate")
+    source = f"{parent}/datafs"
+    mountpoint = f"/tmp/e2e-migrate-{h.registry.run_id}"
+    zfs(
+        "create",
+        "-o",
+        "recordsize=16K",
+        "-o",
+        f"mountpoint={mountpoint}",
+        "-o",
+        "canmount=on",
+        source,
+    )
+    h.registry.register(source)
+    os.makedirs(f"{mountpoint}/sub", exist_ok=True)
+    with open(f"{mountpoint}/sub/f", "wb") as handle:
+        handle.write(os.urandom(3 * 1024 * 1024))
+    expected = _digest(f"{mountpoint}/sub/f")
+    snap = f"migrate-{h.registry.run_id}"
+    dest, kept = dm.copy_names(source, dm.ROUTE_IN_PLACE)
+    common = {"keptfs": kept, "old_policy": dm.OLD_DISCARD}
+
+    result = h.run(
+        _migrate_step("build", source, dest, snap, blocksize="64K", **common), timeout=300
+    )
+    h.require_output(result, "Copy built and verified")
+    h.run(_migrate_step("swap", source, dest, snap, **common), timeout=300)
+    if _zfs_value(source, "recordsize") != "64K":
+        raise E2EError(f"recordsize={_zfs_value(source, 'recordsize')}")
+    if _zfs_value(source, "mountpoint") != mountpoint:
+        raise E2EError("the mountpoint was not restored")
+    if _zfs_value(source, "mounted") != "yes" or _digest(f"{mountpoint}/sub/f") != expected:
+        raise E2EError("the rewritten filesystem is not mounted with its files")
+    _assert_gone(dest)
+    # The files live inside the dataset, so they go before the unmount; ZFS itself
+    # removes an empty mountpoint directory when it unmounts.
+    os.remove(f"{mountpoint}/sub/f")
+    os.rmdir(f"{mountpoint}/sub")
+    zfs("unmount", source, check=False)
+    if os.path.isdir(mountpoint):
+        os.rmdir(mountpoint)
+
+
+@contextlib.contextmanager
+def _migrate_key(h):
+    """Yield the path of a fresh raw key file; remove it on every exit."""
+    key_dir = tempfile.mkdtemp(prefix="e2e-migrate-key-")
+    key = os.path.join(key_dir, "key")
+    try:
+        with open(key, "wb") as handle:
+            handle.write(os.urandom(32))
+        os.chmod(key, 0o600)
+        yield key
+    finally:
+        shutil.rmtree(key_dir, ignore_errors=True)
+
+
+@scenario("migrate-volume-encrypted")
+def migrate_volume_encrypted(h):
+    """An own-root encrypted zvol is rewritten encrypted with the same key."""
+    import dataset_migrate as dm
+
+    with _migrate_key(h) as key:
+        source, device = _volume_fixture(
+            h,
+            "zfstest1",
+            "16K",
+            extra=(
+                "-o",
+                "encryption=aes-256-gcm",
+                "-o",
+                "keyformat=raw",
+                "-o",
+                f"keylocation=file://{key}",
+            ),
+        )
+        before = _digest(device)
+        snap = f"migrate-{h.registry.run_id}"
+        dest, kept = dm.copy_names(source, dm.ROUTE_IN_PLACE)
+        common = {"keptfs": kept, "old_policy": dm.OLD_DISCARD}
+
+        h.run(_migrate_step("build", source, dest, snap, blocksize="64K", **common), timeout=300)
+        if _zfs_value(dest, "keystatus") != "available":
+            raise E2EError("the encrypted replacement's key did not load")
+        h.run(_migrate_step("swap", source, dest, snap, **common), timeout=300)
+        for prop, want in (
+            ("volblocksize", "64K"),
+            ("encryption", "aes-256-gcm"),
+            ("keystatus", "available"),
+            ("keylocation", f"file://{key}"),
+        ):
+            got = _zfs_value(source, prop)
+            if got != want:
+                raise E2EError(f"{prop}={got} after the swap (wanted {want})")
+        if _digest(device) != before:
+            raise E2EError("the rewritten encrypted zvol reads differently")
+
+
+@scenario("migrate-volume-encrypted-holding")
+def migrate_volume_encrypted_holding(h):
+    """Encrypted own-root zvol via a holding pool: the raw copy-back arrives
+    locked, the key is restored, and the block size and bytes survive."""
+    import dataset_migrate as dm
+
+    with _migrate_key(h) as key:
+        source, device = _volume_fixture(
+            h,
+            "zfstest1",
+            "16K",
+            extra=(
+                "-o",
+                "encryption=aes-256-gcm",
+                "-o",
+                "keyformat=raw",
+                "-o",
+                f"keylocation=file://{key}",
+            ),
+        )
+        before = _digest(device)
+        snap = f"migrate-{h.registry.run_id}"
+        h.registry.register("zfstest2/migrate_zfstest1_datasets")
+        dest, kept = dm.copy_names(source, dm.ROUTE_HOLDING, "zfstest2")
+        common = {"keptfs": kept, "old_policy": dm.OLD_DISCARD, "holding_pool": "zfstest2"}
+
+        h.run(_migrate_step("build", source, dest, snap, blocksize="64K", **common), timeout=600)
+        for prop, want in (("volblocksize", "64K"), ("keystatus", "available")):
+            got = _zfs_value(dest, prop)
+            if got != want:
+                raise E2EError(f"staging copy {prop}={got} (wanted {want})")
+        h.run(_migrate_step("rebuild", source, dest, snap, **common), timeout=600)
+        for prop, want in (
+            ("volblocksize", "64K"),
+            ("encryption", "aes-256-gcm"),
+            ("keystatus", "available"),
+            ("keylocation", f"file://{key}"),
+        ):
+            got = _zfs_value(source, prop)
+            if got != want:
+                raise E2EError(f"{prop}={got} after the copy-back (wanted {want})")
+        if _digest(device) != before:
+            raise E2EError("the copied-back encrypted zvol reads differently")
+        _assert_gone(dest)
+        assert_no_snapshot(f"{source}@{snap}")

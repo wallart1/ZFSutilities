@@ -373,6 +373,34 @@ function _run_exit_traps {
     return 0
 }
 
+# --- checkagainst print-once markers --------------------------------------
+# bin/zfscheckagainst logs some notes once per run and remembers that in a
+# marker file keyed on the caller's $PPID, under
+# ZFSUTILITIES_CHECKAGAINST_MARKER_DIR (lib/paths.sh). Every script that runs
+# checkagainst registers the sweeper as its exit cleanup:
+#     append_exit_trap 'checkagainst_sweep_print_once_markers'
+# A new marker is one entry in the list below and one _ca_marker call.
+CHECKAGAINST_PRINT_ONCE_MARKERS=(
+    fssalreadyprinted
+    caabsentprinted
+    canoentryprinted
+    caallabsentprinted
+)
+
+# Remove every print-once marker of this run. checkagainst keys a marker on
+# its own $PPID — the parent of this process when it runs in this shell or in
+# a subshell of it ($$ and $PPID do not change in a subshell), or this process
+# itself when it runs in a child process. Remove both keys.
+function checkagainst_sweep_print_once_markers {
+    local _name _pid
+    [[ -n "${ZFSUTILITIES_CHECKAGAINST_MARKER_DIR:-}" ]] || return 0
+    for _name in "${CHECKAGAINST_PRINT_ONCE_MARKERS[@]}"; do
+        for _pid in "$PPID" "$$"; do
+            rm -f "${ZFSUTILITIES_CHECKAGAINST_MARKER_DIR}/${_name}.${_pid}"
+        done
+    done
+}
+
 # --- Snapshot-name timestamps (UTC canonical) ----------------------------
 # Snapshot names embed the capture time so they sort and compare identically
 # on every host regardless of its timezone. The canonical rendering is UTC

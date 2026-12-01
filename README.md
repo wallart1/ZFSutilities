@@ -80,7 +80,7 @@ cron syntax:
   equivalent `.sources` file) if `apt` reports no installation candidate.
   Debian also builds the ZFS kernel module via `zfs-dkms`, which needs the
   matching kernel headers — the prerequisite checker remediates this with
-  `linux-headers-$(uname -r)`
+  `linux-headers-<architecture>` meta package, which tracks every new kernel
 
 - `pv` (progress visualization)
 

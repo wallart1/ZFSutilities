@@ -1,0 +1,1669 @@
+#!/usr/bin/bash
+# zfs-migrate-dataset
+#
+# Dataset-scope engine for the Migrate dialog (Datasets scope): rewrites ONE
+# dataset — a volume or a filesystem — with a dataset profile applied to the
+# data itself. `zfs send | zfs receive` never reblocks and `zfs receive -o
+# volblocksize=` is refused by current userland, so the only way to put
+# existing data into new blocks is a freshly created dataset plus a copy:
+#   volume      device copy from the migration snapshot, sha256-verified
+#   filesystem  file-level copy from the read-only snapshot, rsync-verified
+#
+# Two routes, chosen by the caller:
+#   in place       the replacement is built beside the original in the same
+#                  pool (needs room for both) and swapped in under its name.
+#   holding pool   the reblock happens INTO the holding pool (space reuse):
+#                  once the staging copy is verified, the original is removed
+#                  from the source pool and the staging copy is sent back by
+#                  zfs-migrate-send (resumable; blocks arrive unchanged).
+#
+# The pre-migrate copy (old_policy) is discarded after the swap, or kept: in
+# place it is renamed to the kept name; via a holding pool the original is
+# first replicated (snapshots included) to the kept name on the holding pool.
+#
+# A rewrite carries no snapshot history: snapshots survive only on a kept
+# pre-migrate copy. Encrypted datasets are supported — the copy is created
+# encrypted, so a device copy writes ciphertext as it lands and plaintext
+# exists only inside the copy pipe.
+#
+# State file: one per source dataset under the FHS state directory, written
+# before any teardown so an interrupted swap can be finished, rolled back, or
+# discarded on the next run. It records the phase (building, staged,
+# tearing_down, source_removed, swapped), the iSCSI export torn down, the
+# filesystem's original mount settings, and the key location to restore.
+#
+# Usage: not intended for direct CLI use; the Migrate dialog executes this
+# script with the variables below assigned.
+# Variables assigned by the caller before sourcing/executing:
+#   $sourcefs          dataset to migrate (volume or filesystem, no children)
+#   $migrate_action    build | swap | rebuild | discard | rollback
+#                        build    create the replacement (or staging copy) and
+#                                 copy + verify the data; nothing destructive
+#                        swap     in place: replace the original with the
+#                                 verified replacement
+#                        rebuild  holding pool: remove the original, send the
+#                                 staging copy back, clean up
+#                        discard  remove the copy and the migration snapshot;
+#                                 the original is untouched
+#                        rollback put a kept pre-migrate copy back under the
+#                                 original name
+#   $destfs            replacement (in place: <sourcefs>-migrating) or staging
+#                      copy (<holding>/migrate_<pool>_datasets/<path>-migrating)
+#   $keptfs            where the pre-migrate copy ends under old_policy=keep
+#   $snapname          bare migration snapshot name (no leading @)
+#   $blocksize         target volblocksize (volume) or recordsize (filesystem)
+#   $profile_props     space-separated prop=value words applied to the copy
+#                      before its data is written
+#   $old_policy        discard | keep (default discard)
+#   $holding_pool      '' = in place; otherwise the holding pool name
+#   $transfer_rate_limit  optional rate limit (e.g. 100m); empty = unlimited
+#   $restart_hint      operation named in remediation text (default: Migrate)
+#   $discard_kept      discard only: 'Y' also removes the kept copy/replica
+#
+# Returns: 0 on success; 1 refused or failed (nothing destructive ran);
+#          2 stopped mid-swap — the state file is kept; re-run to finish.
+
+set -euo pipefail
+
+_local_bashinit=$(dirname "$(realpath "${BASH_SOURCE[0]}")")/bashinit
+if [[ -f "$_local_bashinit" ]]; then
+    source "$_local_bashinit"
+else
+    source ~/bashinit
+fi
+bashinit
+unset _local_bashinit
+
+NODE_LIB="${NODE_LIB:-$(find_zfsutility_script node-lib.sh)}"
+source "$NODE_LIB"
+
+source_helper rootcheck
+rootcheck
+
+source_helper zfslockmanager
+source_helper transfer-lib.sh
+source_helper archive-engine.sh
+source_helper property-manifest-lib.sh
+source_helper iscsi-lib.sh
+source_helper zfsreapplyholds
+
+# The swap's state directory (tests redirect it), under the state directory
+# lib/paths.sh resolves through bashinit.
+if [[ -z "${ZFSUTILITIES_STATE_DIR:-}" ]]; then
+    log_msg "FATAL: lib/paths.sh did not load; the state directory is unknown."
+    source "$(find_zfsutility_script bashreturn)" 8
+fi
+migrate_dataset_state_dir="${ZFSUTILITIES_MIGRATE_STATE_DIR:-${ZFSUTILITIES_STATE_DIR%/}}"
+migrate_dataset_state_dir="${migrate_dataset_state_dir%/}/migrate-dataset"
+
+# Device-node wait after a rename: the node reappears through udev. Tests
+# shrink the poll interval; the default gives udev twenty seconds.
+MIGRATE_DATASET_DEV_POLL_INTERVAL="${MIGRATE_DATASET_DEV_POLL_INTERVAL:-0.5}"
+MIGRATE_DATASET_DEV_POLLS="${MIGRATE_DATASET_DEV_POLLS:-40}"
+
+# Free-space headroom a copy is judged by, in percent of its data: the same
+# margin the Migrate dialog judges by (python/pool_migrate.py,
+# _HEADROOM_FRACTION).
+migrate_dataset_headroom_percent=10
+
+# Progress display for the copy and verify stages (the archive-engine law):
+# forced under the GUI runner, natural on a terminal, none otherwise.
+archive_progress_mode=""
+# shellcheck disable=SC2034  # read by lib/archive-engine.sh (archive_pv_args)
+if [[ "${ZFSUTILITIES_LOG_INHERIT:-}" == "Y" ]]; then
+    archive_progress_mode="force"
+elif [[ -t 2 ]]; then
+    archive_progress_mode="tty"
+fi
+
+# Set by the pre-flight read of an encrypted source: the algorithm, key
+# format, and key location the copy is created with ('' when the source is
+# not encrypted or inherits its encryption in place).
+migrate_dataset_encryption=""
+migrate_dataset_keyformat=""
+migrate_dataset_keylocation=""
+
+# ---------------------------------------------------------------------------
+# Property and name helpers
+# ---------------------------------------------------------------------------
+
+# Value of property $2 of dataset or snapshot $1: '' when unset, '-', or the
+# read fails.
+migrate_dataset_prop() {
+    local value
+    value=$(zfs get -H -o value "$2" "$1" 2>/dev/null) || value=""
+    [[ "$value" == "-" ]] && value=""
+    printf '%s' "$value"
+    return 0
+}
+
+# Like migrate_dataset_prop with zfs's parsable (-p) output: digits only, or
+# '' when the value is not a plain non-negative byte count.
+migrate_dataset_bytes() {
+    local value
+    value=$(zfs get -Hp -o value "$2" "$1" 2>/dev/null) || value=""
+    # Regex: ^[0-9]+$
+    # Purpose: accept only a plain non-negative integer.
+    [[ "$value" =~ ^[0-9]+$ ]] || value=""
+    printf '%s' "$value"
+    return 0
+}
+
+# True when dataset or snapshot $1 exists (the coding-policies probe).
+migrate_dataset_exists() {
+    zfs list -H -o name "$1" >/dev/null 2>&1
+}
+
+# True when $1 is an interrupted receive: the dataset exists and carries a
+# receive resume token (zfs receive -s leaves one on the destination).
+migrate_dataset_incomplete() {
+    local token
+    migrate_dataset_exists "$1" || return 1
+    token=$(migrate_dataset_prop "$1" receive_resume_token)
+    [[ -n "$token" && "$token" != "-" ]]
+}
+
+# Datasets directly under $1, one per line; empty when it has none.
+migrate_dataset_children() {
+    local child
+    while IFS= read -r child; do
+        [[ -n "$child" && "$child" != "$1" ]] && printf '%s\n' "$child"
+    done < <(zfs list -H -o name -r -d 1 -t filesystem,volume "$1" 2>/dev/null)
+    return 0
+}
+
+# Snapshots of $1 itself (not of descendants), one per line.
+migrate_dataset_snapshots() {
+    zfs list -H -t snapshot -o name -d 1 "$1" 2>/dev/null || true
+}
+
+# Number of holds on the snapshots of $1.
+migrate_dataset_hold_count() {
+    local snaps
+    snaps=$(migrate_dataset_snapshots "$1")
+    [[ -n "$snaps" ]] || { printf '0'; return 0; }
+    # shellcheck disable=SC2086
+    zfs holds -H $snaps 2>/dev/null | grep -c . || true
+}
+
+# Number of snapshots of $1 that have dependent clones (zfs prints one
+# `clones` line per snapshot, '-' when none).
+migrate_dataset_clone_count() {
+    local lines
+    lines=$(zfs list -H -t snapshot -o clones -d 1 "$1" 2>/dev/null || true)
+    [[ -n "$lines" ]] || { printf '0'; return 0; }
+    printf '%s\n' "$lines" | grep -vc '^-$' || true
+}
+
+# Parse a size such as 64K, 1M, or 512 into bytes; prints '' when $1 is not
+# a number with an optional binary unit.
+migrate_dataset_size_bytes() {
+    local size="${1^^}" number unit
+    # Regex: ^([0-9]+)([KMGTPE]?)(IB|B)?$
+    # Purpose: split a zfs-style size into its number, unit letter, and an
+    # optional B/IB suffix. Examples: "64K" -> 64 K ""; "1M" -> 1 M "";
+    # "512" -> 512 "" ""; "1MiB" -> 1 M IB.
+    [[ "$size" =~ ^([0-9]+)([KMGTPE]?)(IB|B)?$ ]] || return 0
+    number="${BASH_REMATCH[1]}"
+    unit="${BASH_REMATCH[2]}"
+    case "$unit" in
+        '') ;;
+        K) number=$((number * 1024)) ;;
+        M) number=$((number * 1024 * 1024)) ;;
+        G) number=$((number * 1024 * 1024 * 1024)) ;;
+        T) number=$((number * 1024 * 1024 * 1024 * 1024)) ;;
+        P) number=$((number * 1024 * 1024 * 1024 * 1024 * 1024)) ;;
+        E) number=$((number * 1024 * 1024 * 1024 * 1024 * 1024 * 1024)) ;;
+    esac
+    printf '%s' "$number"
+    return 0
+}
+
+# Block device of dataset or snapshot $1.
+migrate_dataset_dev() {
+    printf '%s/%s' "$ZFSUTILITIES_ZVOL_DEV_PREFIX" "$1"
+}
+
+# True when $1 cannot be a dataset or snapshot name: empty, or whitespace.
+migrate_dataset_bad_name() {
+    [[ -z "$1" ]] && return 0
+    [[ "$1" == *[[:space:]]* ]] && return 0
+    return 1
+}
+
+# ---------------------------------------------------------------------------
+# In-use checks
+# ---------------------------------------------------------------------------
+
+# Prints "qemu:<vmid>" or "lxc:<vmid>" when $1 follows the Proxmox disk
+# naming convention (vm-<id>-disk-<n>, subvol-<id>-disk-<n>); else nothing.
+migrate_dataset_vm_of() {
+    local base="${1##*/}" vmid tail
+    case "$base" in
+        vm-*-disk-*)
+            vmid="${base#vm-}"
+            vmid="${vmid%-disk-*}"
+            tail="${base##*-disk-}"
+            [[ "$vmid" =~ ^[0-9]+$ && "$tail" =~ ^[0-9]+$ ]] || return 0
+            printf 'qemu:%s' "$vmid"
+            ;;
+        subvol-*-disk-*)
+            vmid="${base#subvol-}"
+            vmid="${vmid%-disk-*}"
+            tail="${base##*-disk-}"
+            [[ "$vmid" =~ ^[0-9]+$ && "$tail" =~ ^[0-9]+$ ]] || return 0
+            printf 'lxc:%s' "$vmid"
+            ;;
+    esac
+    return 0
+}
+
+# 0 when the LXC container $1 is stopped or absent, 1 when it runs, 2 when
+# that cannot be determined.
+migrate_dataset_lxc_running() {
+    local status
+    command -v pct >/dev/null 2>&1 || return 2
+    status=$(pct status "$1" 2>/dev/null) || status=""
+    [[ -n "$status" ]] || return 2
+    [[ "$status" == *"status: running"* ]] && return 1
+    return 0
+}
+
+# 0 when no VM or container uses $1, 1 when one is running, 2 when that
+# cannot be determined (its owner is qemu:<id> or lxc:<id>, from
+# migrate_dataset_vm_of). Datasets without a Proxmox disk name are never VM
+# disks.
+migrate_dataset_vm_running() {
+    local who vmid rc=0
+    who=$(migrate_dataset_vm_of "$1")
+    [[ -n "$who" ]] || return 0
+    vmid="${who#*:}"
+    if [[ "$who" == "qemu:"* ]]; then
+        iscsi_check_vm_running "$vmid" || rc=$?
+    else
+        migrate_dataset_lxc_running "$vmid" || rc=$?
+    fi
+    case "$rc" in
+        0) return 0 ;;
+        1) return 1 ;;
+    esac
+    return 2
+}
+
+# Refuse (FATAL) when $1 is in use and a swap could pull it out from under
+# a user: a running VM or container, a VM status that cannot be verified, or
+# a loop device attached to the volume. Returns 1 after the refusal.
+migrate_dataset_refuse_in_use() {
+    local rc=0 vm
+    migrate_dataset_vm_running "$1" || rc=$?
+    vm=$(migrate_dataset_vm_of "$1")
+    if [[ "$rc" -eq 1 ]]; then
+        log_msg "FATAL: ${vm#*:} is running on $1 — stop it first, then re-run."
+        return 1
+    fi
+    if [[ "$rc" -eq 2 ]]; then
+        log_msg "FATAL: Cannot tell whether ${vm#*:} is running on" \
+            "${compute_host:-this host} (unreachable?) — $1 cannot be migrated."
+        return 1
+    fi
+    if [[ "$(migrate_dataset_prop "$1" type)" == "volume" ]] \
+            && [[ -n "$(losetup -j "$(migrate_dataset_dev "$1")" 2>/dev/null)" ]]; then
+        log_msg "FATAL: $1 is attached to a loop device — unmount it on" \
+            "the Datasets page first."
+        return 1
+    fi
+    return 0
+}
+
+# Refuse (FATAL) when $1 changed since its migration snapshot $2: a device
+# or file copy has no incremental catch-up, so a stale copy must never be
+# swapped in. Returns 1 after the refusal.
+migrate_dataset_refuse_stale() {
+    local written
+    migrate_dataset_exists "$1@$2" || {
+        log_msg "FATAL: $1@$2 is gone — the copy can no longer be proven" \
+            "current; discard it and build again."
+        return 1
+    }
+    written=$(zfs get -Hp -o value "written@$2" "$1" 2>/dev/null) || written=""
+    # Regex: ^[0-9]+$
+    # Purpose: the quiesce oracle must be a plain byte count.
+    if [[ ! "$written" =~ ^[0-9]+$ ]]; then
+        log_msg "FATAL: Cannot tell whether $1 was written since @$2 —" \
+            "nothing was changed."
+        return 1
+    fi
+    if [[ "$written" -ne 0 ]]; then
+        log_msg "FATAL: $1 was written since @$2 ($written bytes) — the copy" \
+            "is stale: quiesce the dataset, then discard the copy and build again."
+        return 1
+    fi
+    return 0
+}
+
+# Refuse (FATAL) what `zfs destroy -r` cannot do while discarding $1: held
+# snapshots and snapshots with dependent clones. Returns 1 after a refusal.
+migrate_dataset_refuse_undiscardable() {
+    local holds clones
+    holds=$(migrate_dataset_hold_count "$1")
+    if [[ "$holds" -gt 0 ]]; then
+        log_msg "FATAL: $1 has $holds snapshot hold(s) — keep the pre-migrate" \
+            "copy, or release the holds first."
+        return 1
+    fi
+    clones=$(migrate_dataset_clone_count "$1")
+    if [[ "$clones" -gt 0 ]]; then
+        log_msg "FATAL: $1 has $clones snapshot(s) with dependent clones —" \
+            "keep the pre-migrate copy, or sever the clones first."
+        return 1
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Locks and state file
+# ---------------------------------------------------------------------------
+
+# Acquire a $1 lock (r, w, or x) on each dataset $2… in the order given. A
+# conflict refuses: the lock manager has already logged the holders.
+migrate_dataset_lock() {
+    local type="$1"
+    shift
+    local ds
+    for ds in "$@"; do
+        [[ -n "$ds" ]] || continue
+        zfslock_wait_or_resolve "$ds" "$type" "dataset migration" || return 1
+    done
+    return 0
+}
+
+# Path of $1's state file.
+migrate_dataset_state_file() {
+    printf '%s/%s.state' "$migrate_dataset_state_dir" "${1//\//%2F}"
+}
+
+# Write or replace one KEY=VALUE line of the state file of $sourcefs.
+migrate_dataset_state_set() {
+    local file
+    file=$(migrate_dataset_state_file "$sourcefs")
+    mkdir -p "$migrate_dataset_state_dir"
+    if [[ -f "$file" ]]; then
+        grep -v "^$1=" "$file" > "$file.tmp.$$" || true
+        mv -f "$file.tmp.$$" "$file"
+    fi
+    printf '%s=%s\n' "$1" "$2" >> "$file"
+}
+
+# Print the value of key $1 in the state file of $sourcefs ('' when absent).
+migrate_dataset_state_get() {
+    local file line
+    file=$(migrate_dataset_state_file "$sourcefs")
+    [[ -f "$file" ]] || return 0
+    while IFS= read -r line; do
+        if [[ "$line" == "$1="* ]]; then
+            printf '%s' "${line#*=}"
+            return 0
+        fi
+    done < "$file"
+    return 0
+}
+
+migrate_dataset_state_remove() {
+    rm -f "$(migrate_dataset_state_file "$sourcefs")"
+}
+
+# ---------------------------------------------------------------------------
+# iSCSI (two-node volumes)
+# ---------------------------------------------------------------------------
+
+# Prints target:lun:backstore:encrypted for the LIO export of volume $1, or
+# nothing when it has none. The backstore must point at exactly this zvol,
+# so a backup-pool dataset with the same basename never matches.
+migrate_dataset_iscsi_of() {
+    is_two_node || return 0
+    local base="${1##*/}" iqn
+    is_vm_backstore_name "$base" || return 0
+    parse_backstores
+    [[ -n "${_bs_devs[$base]+x}" ]] || return 0
+    [[ "${_bs_devs[$base]}" == "$(migrate_dataset_dev "$1")" ]] || return 0
+    iqn=$(pool_to_target "${1%%/*}" 2>/dev/null) || return 0
+    parse_target_luns "$iqn"
+    [[ -n "${_lun_indexes[$base]+x}" ]] || return 0
+    printf '%s:%s:%s:%s' "$iqn" "${_lun_indexes[$base]}" "$base" \
+        "$(_encrypted_conf_has_prefix "$base" && printf Y || printf N)"
+    return 0
+}
+
+# Record $1's export in the state file, then tear the LUN and backstore down
+# (the library records the removal for iscsi_rebuild_torn_down). An earlier
+# interrupted attempt may already have unplugged it: the record is seeded
+# first, so the rebuild restores the LUN either way.
+migrate_dataset_iscsi_detach() {
+    local record rc=0
+    record=$(migrate_dataset_iscsi_of "$1")
+    [[ -n "$record" ]] || record="$(migrate_dataset_state_get iscsi)"
+    migrate_dataset_state_set iscsi "$record"
+    if [[ -z "${iscsi_teardown[$1]+x}" && -n "$record" ]]; then
+        iscsi_teardown["$1"]="$record"
+    fi
+    iscsi_teardown_zvol "$1" || rc=$?
+    return "$rc"
+}
+
+# Re-export what migrate_dataset_iscsi_detach tore down, at the same LUN.
+# A fresh process (the resume path) has no in-memory record: seed it from
+# the state file first.
+migrate_dataset_iscsi_reattach() {
+    local record
+    record="$(migrate_dataset_state_get iscsi)"
+    if [[ -z "${iscsi_teardown[$1]+x}" && -n "$record" ]]; then
+        iscsi_teardown["$1"]="$record"
+    fi
+    iscsi_rebuild_torn_down
+}
+
+# Wait for the device node of volume $1 to (re)appear after a rename.
+migrate_dataset_wait_dev() {
+    local dev i
+    dev=$(migrate_dataset_dev "$1")
+    if command -v udevadm >/dev/null 2>&1; then
+        udevadm settle --timeout=10 >/dev/null 2>&1 || true
+    fi
+    for ((i = 0; i < MIGRATE_DATASET_DEV_POLLS; i++)); do
+        [[ -b "$dev" ]] && return 0
+        sleep "$MIGRATE_DATASET_DEV_POLL_INTERVAL"
+    done
+    [[ -b "$dev" ]]
+}
+
+# ---------------------------------------------------------------------------
+# Caller variables and pre-flight
+# ---------------------------------------------------------------------------
+
+# Refuse caller variables that could aim a destroy or a rename at the wrong
+# dataset. Returns 1 after a FATAL naming the problem.
+migrate_dataset_validate() {
+    local policy="${old_policy:-discard}"
+    if migrate_dataset_bad_name "$sourcefs"; then
+        log_msg "FATAL: sourcefs is required."
+        return 1
+    fi
+    if migrate_dataset_bad_name "$destfs" || migrate_dataset_bad_name "$snapname"; then
+        log_msg "FATAL: destfs and snapname are required."
+        return 1
+    fi
+    if [[ "$sourcefs" == *@* ]]; then
+        log_msg "FATAL: sourcefs must name a dataset, not a snapshot."
+        return 1
+    fi
+    if [[ ! "$sourcefs" == */* ]]; then
+        log_msg "FATAL: sourcefs must name a dataset below a pool root."
+        return 1
+    fi
+    if [[ "$snapname" == *@* || "$snapname" == */* ]]; then
+        log_msg "FATAL: snapname must be a bare snapshot name."
+        return 1
+    fi
+    if [[ "$destfs" == *@* || "$destfs" == "$sourcefs" ]]; then
+        log_msg "FATAL: destfs must be a dataset other than sourcefs."
+        return 1
+    fi
+    case "$policy" in
+        discard|keep) ;;
+        *)
+            log_msg "FATAL: old_policy must be discard or keep (got '$policy')."
+            return 1
+            ;;
+    esac
+    if [[ "$policy" == "keep" ]]; then
+        if migrate_dataset_bad_name "$keptfs"; then
+            log_msg "FATAL: keptfs is required when the pre-migrate copy is kept."
+            return 1
+        fi
+        if [[ "$keptfs" == *@* || "$keptfs" == "$sourcefs" || "$keptfs" == "$destfs" ]]; then
+            log_msg "FATAL: keptfs must be a dataset other than sourcefs and destfs."
+            return 1
+        fi
+    fi
+    if [[ -z "${holding_pool:-}" ]]; then
+        if [[ "${destfs%/*}" != "${sourcefs%/*}" ]]; then
+            log_msg "FATAL: In place, destfs must sit beside sourcefs."
+            return 1
+        fi
+    elif [[ "$destfs" != "$holding_pool/"* || "$sourcefs" == "$holding_pool/"* ]]; then
+        log_msg "FATAL: destfs must lie in a holding pool other than the source pool."
+        return 1
+    fi
+    if [[ "${migrate_action:-}" == "build" ]] && migrate_dataset_bad_name "$blocksize"; then
+        log_msg "FATAL: blocksize is required for a build."
+        return 1
+    fi
+    return 0
+}
+
+# Refuse a source the engine must not touch: missing, neither a volume nor a
+# filesystem, or a parent of other datasets. Returns 1 after the FATAL.
+migrate_dataset_check_source() {
+    local kind child
+    if ! migrate_dataset_exists "$sourcefs"; then
+        log_msg "FATAL: $sourcefs does not exist."
+        return 1
+    fi
+    kind=$(migrate_dataset_prop "$sourcefs" type)
+    case "$kind" in
+        volume|filesystem) ;;
+        *)
+            log_msg "FATAL: $sourcefs is a $kind, not a volume or filesystem."
+            return 1
+            ;;
+    esac
+    child=$(migrate_dataset_children "$sourcefs")
+    if [[ -n "$child" ]]; then
+        log_msg "FATAL: $sourcefs has child datasets — migrate them first" \
+            "(deepest first), then this one:"
+        printf '%s\n' "$child" | while IFS= read -r line; do
+            log_msg "INFO:     $line"
+        done
+        return 1
+    fi
+    return 0
+}
+
+# Refuse an encrypted source whose key the copy cannot be given without a
+# prompt, and remember the encryption settings the copy is created with.
+# $2 is 'staging' when the copy lands in another pool: then even an
+# inherited encryption needs the encryption root's key location.
+migrate_dataset_read_encryption() {
+    migrate_dataset_encryption=""
+    migrate_dataset_keyformat=""
+    migrate_dataset_keylocation=""
+    local enc root keylocation keyformat
+    enc=$(migrate_dataset_prop "$1" encryption)
+    # zfs reports "off" for a dataset without encryption.
+    [[ -n "$enc" && "$enc" != "off" ]] || return 0
+    root=$(migrate_dataset_prop "$1" encryptionroot)
+    [[ -n "$root" ]] || root="$1"
+    if [[ "$2" != "staging" && "$root" != "$1" ]]; then
+        # Inherited in place: the copy is created under the same parent and
+        # inherits the same key.
+        return 0
+    fi
+    if [[ "$(migrate_dataset_prop "$root" keystatus)" != "available" ]]; then
+        log_msg "FATAL: The key for $1 is not loaded — load it first (zfs load-key)."
+        return 1
+    fi
+    keylocation=$(migrate_dataset_prop "$root" keylocation)
+    keyformat=$(migrate_dataset_prop "$root" keyformat)
+    if [[ "$keylocation" != file:///* ]]; then
+        log_msg "FATAL: The key for $1 is at '${keylocation:-prompt}' — only a" \
+            "file:// key loads without a prompt; set keylocation first."
+        return 1
+    fi
+    if [[ -z "$keyformat" ]]; then
+        log_msg "FATAL: Could not read the key format of $root."
+        return 1
+    fi
+    migrate_dataset_encryption="$enc"
+    migrate_dataset_keyformat="$keyformat"
+    migrate_dataset_keylocation="$keylocation"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Building the copy
+# ---------------------------------------------------------------------------
+
+# Create the copy: a thin volume at the target volblocksize, or a
+# filesystem at the target recordsize mounted at $4; encrypted as its own
+# root (key loaded from the key file) when the pre-flight read said so.
+zfs_migrate_dataset_create() {
+    local kind="$1" dest="$2" size="$3" mount="$4"
+    local -a opts=()
+    if [[ "$kind" == "volume" ]]; then
+        opts=(create -s -V "$size" -o "volblocksize=$blocksize")
+    else
+        opts=(create -o "recordsize=$blocksize" -o "mountpoint=$mount" -o canmount=on)
+    fi
+    if [[ -n "$migrate_dataset_encryption" ]]; then
+        opts+=(-o "encryption=$migrate_dataset_encryption"
+            -o "keyformat=$migrate_dataset_keyformat"
+            -o "keylocation=$migrate_dataset_keylocation")
+    fi
+    if ! zfs "${opts[@]}" "$dest"; then
+        log_msg "FATAL: Could not create $dest — check the block size and free space."
+        return 1
+    fi
+    if [[ -n "$migrate_dataset_encryption" ]] \
+            && [[ "$(migrate_dataset_prop "$dest" keystatus)" != "available" ]]; then
+        log_msg "FATAL: The key for $dest did not load from $migrate_dataset_keylocation."
+        return 1
+    fi
+    return 0
+}
+
+# True when property $1 must not be replayed onto the copy before its data
+# is written: the engine sets it at creation or at the swap, or it would
+# collide with the still-mounted original. $2 is the kind.
+migrate_dataset_replay_skip() {
+    case "$1" in
+        volsize|recordsize) return 0 ;;
+        keylocation) return 0 ;;
+    esac
+    if [[ "$2" == "filesystem" ]]; then
+        case "$1" in
+            mountpoint|canmount) return 0 ;;
+        esac
+    fi
+    return 1
+}
+
+# Give the copy ($2) the source's ($1) local properties, then — when it
+# lives in another pool — pin the inherited ones that shape data blocks so
+# the staging copy is written as the source's policy dictates, and finally
+# the profile's properties. $3 is the kind, $4 'staging' or ''.
+zfs_migrate_dataset_apply_props() {
+    local src="$1" dest="$2" kind="$3" staging="$4"
+    local body line prop filtered="" word
+    body=$(propmanifest_props "$src") || body=""
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        prop="${line%%=*}"
+        migrate_dataset_replay_skip "$prop" "$kind" && continue
+        filtered+="$line"$'\n'
+    done <<< "$body"
+    propmanifest_apply_body "$filtered" "$dest"
+    if [[ "$staging" == "staging" ]]; then
+        zfs_migrate_dataset_pin "$src" "$dest" "$kind" || return 1
+    fi
+    for word in ${profile_props:-}; do
+        # A filesystem copy must stay mounted until the swap, so a profile's
+        # canmount lands with the swap instead.
+        [[ "$kind" == "filesystem" && "${word%%=*}" == "canmount" ]] && continue
+        if ! zfs set "$word" "$dest"; then
+            log_msg "FATAL: Could not apply $word to $dest."
+            return 1
+        fi
+    done
+    return 0
+}
+
+# Inherited properties that shape data blocks would otherwise come from the
+# holding pool's root. Pin the source's effective values locally on the
+# staging copy ($2) and remember which ones were inherited (state key
+# inherit_back), so the copy-back can release them again. A property this
+# host refuses for the kind of dataset ("does not apply to datasets of this
+# type" — special_small_blocks on a zvol before OpenZFS 2.4) has no effect
+# on the copy either way and is not carried; every other refusal is fatal,
+# because a copy written under the holding pool's settings would not be the
+# dataset the profile asked for.
+zfs_migrate_dataset_pin() {
+    local src="$1" dest="$2" kind="$3"
+    local -a props=(compression checksum copies dedup special_small_blocks)
+    local pin_recorded rows prop value source outcome
+    props+=(primarycache secondarycache logbias sync)
+    [[ "$kind" == "filesystem" ]] && props+=(atime relatime)
+    pin_recorded="$(migrate_dataset_state_get inherit_back)"
+    # zfs get takes several properties as ONE comma-separated word; any
+    # further word names a dataset (measured on 2.3.9: space-separated
+    # properties answer "cannot open '<property>': dataset does not exist").
+    rows=$(zfs get -H -o property,value,source "$(IFS=,; echo "${props[*]}")" "$src") || {
+        log_msg "FATAL: Could not read the properties of $src to carry onto $dest."
+        return 1
+    }
+    while IFS=$'\t' read -r prop value source; do
+        [[ -n "$prop" ]] || continue
+        [[ "$value" == "-" || "$source" == "local" ]] && continue
+        if ! outcome=$(zfs set "$prop=$value" "$dest" 2>&1); then
+            if [[ "$outcome" == *"does not apply to datasets of this type"* ]]; then
+                log_msg "VERB: $prop does not apply to $dest; not carried."
+                continue
+            fi
+            log_msg "FATAL: Could not carry $prop=$value onto $dest — $outcome"
+            return 1
+        fi
+        # zfs prints "inherited from <parent>" for an inherited value.
+        if [[ "$source" == inherited* || "$source" == "default" ]]; then
+            pin_recorded+=" $prop"
+            migrate_dataset_state_set inherit_back "${pin_recorded# }"
+        fi
+    done <<< "$rows"
+    return 0
+}
+
+# Device-copy the migration snapshot of volume $1 onto volume $2 and verify
+# it by reading $2 back. $3 is the bare snapshot name, $4 the byte size.
+zfs_migrate_dataset_copy_volume() {
+    local src="$1" dest="$2" snap="$3" size="$4"
+    local snapdev_prev src_dev dest_dev _activity_rate
+    local transfer_rate_limit
+    snapdev_prev=$(migrate_dataset_prop "$src" snapdev)
+    [[ -n "$snapdev_prev" ]] || snapdev_prev="hidden"
+    migrate_dataset_state_set snapdev_prev "$snapdev_prev"
+    if [[ "$snapdev_prev" != "visible" ]]; then
+        if ! zfs set snapdev=visible "$src"; then
+            log_msg "FATAL: Could not expose the snapshot device on $src."
+            return 1
+        fi
+        # A visible snapdev must not outlive this run, even when killed.
+        append_exit_trap "zfs set snapdev=${snapdev_prev} ${src} 2>/dev/null || true"
+    fi
+    src_dev=$(migrate_dataset_dev "$src@$snap")
+    dest_dev=$(migrate_dataset_dev "$dest")
+    if ! archive_dev_wait "$src_dev"; then
+        log_msg "FATAL: Snapshot device did not appear: $src_dev"
+        return 1
+    fi
+    if ! archive_dev_wait "$dest_dev"; then
+        log_msg "FATAL: Device did not appear: $dest_dev"
+        return 1
+    fi
+    # The copy reads the source pool and writes the copy's pool, so both
+    # enclosures' caps apply (the archive-engine rate resolver).
+    _activity_rate="${transfer_rate_limit:-}"
+    transfer_rate_limit=$(archive_resolve_rate "$src" "$dest" "$_activity_rate")
+    if ! archive_copy_devices "$src_dev" "$dest_dev" migrate_dataset_copy_hash "$size"; then
+        log_msg "FATAL: The copy of $src onto $dest failed."
+        return 1
+    fi
+    sync
+    if ! archive_hash_verify "$src_dev" "$dest_dev" "$migrate_dataset_copy_hash" "$size"; then
+        log_msg "FATAL: $dest does not match $src — nothing was changed on the" \
+            "original; discard the copy and build again."
+        return 1
+    fi
+    if [[ "$snapdev_prev" != "visible" ]]; then
+        zfs set snapdev="$snapdev_prev" "$src" || true
+    fi
+    return 0
+}
+
+# rsync's --bwlimit takes a bare number (KiB/s) or one with a K/M/G suffix.
+# Prints the engine's rate in that grammar, or nothing when unparsable.
+migrate_dataset_rsync_rate() {
+    local rate="${1:-}"
+    # Regex: ^[0-9]+[KMGTkmgt]?$
+    # Purpose: the pace_stream suffix set rsync also understands.
+    [[ "$rate" =~ ^[0-9]+[KMGTkmgt]?$ ]] || return 0
+    printf '%s' "$rate"
+    return 0
+}
+
+# Unmount a source filesystem this run mounted only to read its snapshot.
+migrate_dataset_release_source_mount() {
+    if [[ "$2" == "yes" ]]; then
+        zfs unmount "$1" 2>/dev/null || true
+    fi
+    return 0
+}
+
+# File-copy the migration snapshot $3 of filesystem $1 onto filesystem $2
+# ($4 is the copy's mountpoint). A snapshot cannot be mounted by name: it is
+# read through the dataset's on-demand, read-only .zfs/snapshot/<snap>
+# directory (the Datasets page's mechanism), so the source has to be mounted
+# — mounted here when it is not, and unmounted afterwards in that case. The
+# copy carries hard links, ACLs, and xattrs and is verified by a checksum
+# dry-run that must list nothing, plus equal entry counts.
+zfs_migrate_dataset_copy_filesystem() {
+    local src="$1" dest="$2" snap="$3" dest_mnt="$4"
+    local mountpoint mounted snap_dir we_mounted="no" rate out entry
+    local count_src count_dest rc=0
+    local -a bwlimit=() lines=()
+    mountpoint=$(migrate_dataset_prop "$src" mountpoint)
+    mounted=$(migrate_dataset_prop "$src" mounted)
+    if [[ -z "$mountpoint" || "$mountpoint" == "legacy" || "$mountpoint" == "none" ]]; then
+        log_msg "FATAL: $src has no mountpoint to read its snapshot from" \
+            "(mountpoint='${mountpoint:-none}')."
+        return 1
+    fi
+    if [[ "$mounted" != "yes" ]]; then
+        if ! zfs mount "$src"; then
+            log_msg "FATAL: Could not mount $src to read its snapshot."
+            return 1
+        fi
+        we_mounted="yes"
+        append_exit_trap "zfs unmount '$src' 2>/dev/null || true"
+    fi
+    snap_dir="$mountpoint/.zfs/snapshot/$snap"
+    if [[ ! -d "$snap_dir" ]]; then
+        log_msg "FATAL: Snapshot directory not found: $snap_dir"
+        migrate_dataset_release_source_mount "$src" "$we_mounted"
+        return 1
+    fi
+    rate=$(migrate_dataset_rsync_rate "${transfer_rate_limit:-}")
+    [[ -z "$rate" ]] || bwlimit=(--bwlimit="$rate")
+    if ! rsync -aHAX --numeric-ids "${bwlimit[@]}" "$snap_dir/" "$dest_mnt/"; then
+        log_msg "FATAL: The file copy of $src onto $dest failed."
+        migrate_dataset_release_source_mount "$src" "$we_mounted"
+        return 1
+    fi
+    out=$(rsync -aHAXnc --numeric-ids --itemize-changes --delete \
+        "$snap_dir/" "$dest_mnt/" 2>&1) || rc=$?
+    count_src=$(find "$snap_dir" -xdev | grep -c . || true)
+    count_dest=$(find "$dest_mnt" -xdev | grep -c . || true)
+    migrate_dataset_release_source_mount "$src" "$we_mounted"
+    if [[ "$rc" -ne 0 || -n "$out" || "$count_src" != "$count_dest" ]]; then
+        log_msg "FATAL: $dest does not match $src (entries $count_src vs" \
+            "$count_dest) — nothing was changed on the original."
+        mapfile -t lines <<< "$out"
+        for entry in "${lines[@]:0:5}"; do
+            [[ -n "$entry" ]] && log_msg "INFO:     $entry"
+        done
+        return 1
+    fi
+    return 0
+}
+
+# Verify that $1 (kind $2) now holds the target block size $3.
+zfs_migrate_dataset_verify_blocksize() {
+    local prop live target
+    if [[ "$2" == "volume" ]]; then prop="volblocksize"; else prop="recordsize"; fi
+    live=$(migrate_dataset_prop "$1" "$prop")
+    target=$(migrate_dataset_size_bytes "$3")
+    if [[ -n "$target" && -n "$(migrate_dataset_bytes "$1" "$prop")" ]]; then
+        [[ "$(migrate_dataset_bytes "$1" "$prop")" -eq "$target" ]] && return 0
+    elif [[ -n "$live" ]]; then
+        [[ "${live^^}" == "${3^^}" ]] && return 0
+    fi
+    log_msg "FATAL: $1 reports $prop=$live, expected $3."
+    return 1
+}
+
+# Replicate $1 (snapshots included) to $2 through zfs-migrate-send, in a
+# child shell: its file-level bootstrap must not re-run bashinit here (the
+# sever-vm-clone pattern). $3 is the snapshot to send. Returns the engine's
+# status (8 = interrupted; a re-run resumes from the receive resume token).
+migrate_dataset_replicate() {
+    local engine rc=0
+    engine=$(find_zfsutility_script zfs-migrate-send) || engine=""
+    if [[ -z "$engine" ]]; then
+        log_msg "FATAL: zfs-migrate-send could not be located."
+        return 1
+    fi
+    # shellcheck disable=SC2086
+    bash -c "source $(printf '%q' "$engine")
+sourcefs=$(printf '%q' "$1")
+destfs=$(printf '%q' "$2")
+snapname=$(printf '%q' "$3")
+transfer_rate_limit=$(printf '%q' "${transfer_rate_limit:-}")
+restart_hint=$(printf '%q' "${restart_hint:-Migrate}")
+zfs_migrate_send" || rc=$?
+    return "$rc"
+}
+
+# Capture the source's snapshot holds for the kept replica on a holding
+# pool: hold tags never travel in a stream, and the replica carries the
+# snapshots under its own name, so each snapshot name is re-pointed.
+migrate_dataset_capture_holds() {
+    local raw
+    migrate_dataset_holds_file="$(migrate_dataset_state_file "$sourcefs")"
+    migrate_dataset_holds_file="${migrate_dataset_holds_file%.state}.holds"
+    raw="${migrate_dataset_holds_file}.raw"
+    reapplyholds_capture "$1" "$raw" Y
+    awk -v from="$1@" -v to="$2@" 'index($0, from) == 1 {
+        print to substr($0, length(from) + 1); next
+    } { print }' "$raw" > "$migrate_dataset_holds_file"
+    rm -f "$raw"
+    migrate_dataset_state_set holds_file "$migrate_dataset_holds_file"
+}
+
+# Remove what a failed build created; the original keeps its data.
+zfs_migrate_dataset_build_failed() {
+    local copy_mount
+    local snapdev_prev
+    log_msg "WARN: Removing the failed copy and the migration snapshot."
+    zfs unmount "$destfs" 2>/dev/null || true
+    zfs destroy -r "$destfs" 2>/dev/null || true
+    migrate_dataset_cleanup_parents
+    snapdev_prev=$(migrate_dataset_state_get snapdev_prev)
+    if [[ -n "$snapdev_prev" ]] && migrate_dataset_exists "$sourcefs" \
+            && [[ "$(migrate_dataset_prop "$sourcefs" snapdev)" == "visible" ]]; then
+        zfs set "snapdev=$snapdev_prev" "$sourcefs" 2>/dev/null || true
+    fi
+    copy_mount=$(migrate_dataset_state_get copy_mount)
+    rm -f "$(migrate_dataset_state_get holds_file)" 2>/dev/null || true
+    migrate_dataset_state_remove
+    rm -rf "${copy_mount:-}" 2>/dev/null || true
+    zfs destroy "$sourcefs@$snapname" 2>/dev/null || true
+}
+
+# A staging copy lives under a namespace this run may have created. Roll the
+# created levels back, bottom-up, while they are empty: a kept replica lives
+# in the same namespace and must survive (plain zfs destroy refuses a level
+# that still holds it).
+migrate_dataset_cleanup_parents() {
+    local root level
+    root=$(migrate_dataset_state_get created_root)
+    [[ -n "$root" ]] || return 0
+    level="$(dirname "$destfs")"
+    while [[ "$level" == "$root" || "$level" == "$root/"* ]]; do
+        zfs destroy "$level" 2>/dev/null || break
+        level="$(dirname "$level")"
+    done
+    migrate_dataset_state_set created_root ""
+}
+
+# Build the copy: snapshot the source, create the copy with the profile
+# applied, copy, verify. Nothing here touches the original's data. Via a
+# holding pool a kept pre-migrate copy is replicated first (it needs the
+# same snapshot) and the staging copy's @<snap>-staged marks it complete.
+zfs_migrate_dataset_build() {
+    local kind dest_pool snap="$snapname" need used reserved available where
+    local volsize blocksize_before created_root="" copy_mount
+    local policy="${old_policy:-discard}"
+    migrate_dataset_validate || return 1
+    migrate_dataset_check_source || return 1
+    kind=$(migrate_dataset_prop "$sourcefs" type)
+    dest_pool="${destfs%%/*}"
+    if [[ -n "${holding_pool:-}" ]]; then
+        where="via holding pool $holding_pool"
+    else
+        where="in place"
+    fi
+    if migrate_dataset_exists "$destfs"; then
+        log_msg "FATAL: $destfs already exists — swap or rebuild it in, or" \
+            "discard it first."
+        return 1
+    fi
+    if migrate_dataset_exists "$sourcefs@$snap"; then
+        log_msg "FATAL: $sourcefs@$snap already exists — an earlier build" \
+            "left it; discard it first."
+        return 1
+    fi
+    if [[ "$policy" == "keep" && -z "${holding_pool:-}" ]] \
+            && migrate_dataset_exists "$keptfs"; then
+        log_msg "FATAL: $keptfs already exists — delete or rename it first."
+        return 1
+    fi
+    migrate_dataset_lock w "$sourcefs" "$destfs" || return 1
+    migrate_dataset_refuse_in_use "$sourcefs" || return 1
+    migrate_dataset_read_encryption "$sourcefs" "${holding_pool:+staging}" || return 1
+    # Room for the copy: its data, or its reservation when that is larger,
+    # plus the headroom.
+    used=$(migrate_dataset_bytes "$sourcefs" used)
+    if [[ -z "$used" ]]; then
+        log_msg "FATAL: Could not measure how much space a copy of $sourcefs needs."
+        return 1
+    fi
+    reserved=$(migrate_dataset_bytes "$sourcefs" refreservation)
+    need="$used"
+    if [[ -n "$reserved" && "$reserved" -gt "$need" ]]; then need="$reserved"; fi
+    available=$(migrate_dataset_bytes "$dest_pool" available)
+    if [[ -z "$available" ]]; then
+        log_msg "FATAL: Could not read the free space of $dest_pool."
+        return 1
+    fi
+    if (( available < need + need * migrate_dataset_headroom_percent / 100 )); then
+        log_msg "FATAL: Not enough free space on $dest_pool for a copy of" \
+            "$sourcefs ($(numfmt --to=iec-i "$need") needed," \
+            "$(numfmt --to=iec-i "$available") free) — choose the" \
+            "holding-pool route, or free space."
+        return 1
+    fi
+    if [[ "$kind" == "volume" ]]; then
+        blocksize_before=$(migrate_dataset_prop "$sourcefs" volblocksize)
+    else
+        blocksize_before=$(migrate_dataset_prop "$sourcefs" recordsize)
+    fi
+    log_msg "INFO: Migrating $sourcefs ($kind): $blocksize_before → $blocksize, $where."
+    if ! zfs snapshot "$sourcefs@$snap"; then
+        log_msg "FATAL: Could not snapshot $sourcefs."
+        return 1
+    fi
+    migrate_dataset_state_set source "$sourcefs"
+    migrate_dataset_state_set dest "$destfs"
+    migrate_dataset_state_set kept "${keptfs:-}"
+    migrate_dataset_state_set policy "$policy"
+    migrate_dataset_state_set holding "${holding_pool:-}"
+    migrate_dataset_state_set snapname "$snap"
+    migrate_dataset_state_set kind "$kind"
+    migrate_dataset_state_set blocksize "$blocksize"
+    migrate_dataset_state_set blocksize_before "$blocksize_before"
+    migrate_dataset_state_set phase building
+    migrate_dataset_state_set inherit_back ""
+    migrate_dataset_state_set iscsi ""
+    migrate_dataset_state_set keylocation "$migrate_dataset_keylocation"
+    migrate_dataset_state_set created_root ""
+    if [[ "$policy" == "keep" && -n "${holding_pool:-}" ]]; then
+        if ! zfs_migrate_dataset_build_replica; then
+            zfs_migrate_dataset_build_failed
+            return 1
+        fi
+    fi
+    if [[ -n "${holding_pool:-}" ]]; then
+        archive_create_parents "$(dirname "$destfs")" created_root || {
+            zfs_migrate_dataset_build_failed
+            return 1
+        }
+        migrate_dataset_state_set created_root "$created_root"
+    fi
+    if [[ "$kind" == "volume" ]]; then
+        volsize=$(migrate_dataset_bytes "$sourcefs" volsize)
+        if [[ -z "$volsize" ]]; then
+            log_msg "FATAL: Could not read volsize of $sourcefs."
+            zfs_migrate_dataset_build_failed
+            return 1
+        fi
+        zfs_migrate_dataset_create volume "$destfs" "$volsize" "" || {
+            zfs_migrate_dataset_build_failed
+            return 1
+        }
+    else
+        copy_mount=$(mktemp -d "${TMPDIR:-/tmp}/zfsutilities-migrate-copy.XXXXXX")
+        migrate_dataset_state_set copy_mount "$copy_mount"
+        append_exit_trap "rm -rf '$copy_mount'"
+        zfs_migrate_dataset_create filesystem "$destfs" "" "$copy_mount" || {
+            zfs_migrate_dataset_build_failed
+            return 1
+        }
+    fi
+    zfs_migrate_dataset_apply_props "$sourcefs" "$destfs" "$kind" "${holding_pool:+staging}" \
+        || { zfs_migrate_dataset_build_failed; return 1; }
+    if [[ "$kind" == "volume" ]]; then
+        zfs_migrate_dataset_copy_volume "$sourcefs" "$destfs" "$snap" "$volsize" \
+            || { zfs_migrate_dataset_build_failed; return 1; }
+    else
+        zfs_migrate_dataset_copy_filesystem "$sourcefs" "$destfs" "$snap" "$copy_mount" \
+            || { zfs_migrate_dataset_build_failed; return 1; }
+    fi
+    if [[ -n "${holding_pool:-}" ]]; then
+        # The completion marker, and the snapshot the copy-back sends.
+        if ! zfs snapshot "$destfs@$snap-staged"; then
+            log_msg "FATAL: Could not snapshot $destfs."
+            zfs_migrate_dataset_build_failed
+            return 1
+        fi
+    fi
+    if [[ "$kind" == "filesystem" ]]; then
+        zfs unmount "$destfs" 2>/dev/null || true
+        rm -rf "${copy_mount:-}" 2>/dev/null || true
+    fi
+    migrate_dataset_state_set phase staged
+    migrate_dataset_state_set staged_used "$(migrate_dataset_bytes "$destfs" used)"
+    log_msg "INFO: ✓ Copy built and verified: $destfs"
+    return 0
+}
+
+# Holding pool, pre-migrate copy kept: replicate the original (snapshots
+# included) to the kept name, give the replica the holds and the key
+# location, so it stays usable after the original is gone.
+zfs_migrate_dataset_build_replica() {
+    local rc=0 token
+    if migrate_dataset_exists "$keptfs@$snapname"; then
+        log_msg "INFO: The kept copy $keptfs already holds @$snapname — keeping it."
+    else
+        # An interrupted receive leaves a resume token; anything else that
+        # is incomplete has to go before the full stream is received.
+        token=$(migrate_dataset_prop "$keptfs" receive_resume_token)
+        if migrate_dataset_exists "$keptfs" && [[ -z "$token" ]]; then
+            log_msg "WARN: Removing the incomplete kept copy $keptfs."
+            zfs destroy -r "$keptfs" || return 1
+        fi
+        migrate_dataset_replicate "$sourcefs" "$keptfs" "$snapname" || rc=$?
+        if [[ "$rc" -ne 0 ]]; then
+            migrate_dataset_replicate_failed "The kept copy $keptfs" "$rc"
+            return 1
+        fi
+    fi
+    if [[ -n "$migrate_dataset_keylocation" ]]; then
+        if ! migrate_dataset_load_key "$keptfs" "$migrate_dataset_keylocation"; then
+            log_msg "FATAL: Could not load the key for $keptfs from" \
+                "$migrate_dataset_keylocation — fix the key location, then" \
+                "run again."
+            return 1
+        fi
+    fi
+    migrate_dataset_capture_holds "$sourcefs" "$keptfs"
+    reapplyholds_apply "$keptfs" "$(migrate_dataset_state_get holds_file)" N Y
+    return 0
+}
+
+# A raw receive arrives locked, as its own encryption root. A plain raw
+# stream lands on keylocation=prompt; the replication form keeps the
+# source's (measured on 2.2.2 through 2.4.4) — set, then load.
+migrate_dataset_load_key() {
+    zfs set "keylocation=$2" "$1" || return 1
+    zfs load-key "$1"
+}
+
+# Log why a replication by migrate_dataset_replicate stopped: only status 8
+# (interrupted) resumes from the receive resume token. Any other status is a
+# failure the engine already logged; the next run starts that copy over.
+migrate_dataset_replicate_failed() {
+    if [[ "$2" -eq 8 ]]; then
+        log_msg "FATAL: $1 was interrupted — re-run to resume it."
+    else
+        log_msg "FATAL: $1 failed — fix the cause named above, then run again."
+    fi
+}
+
+# Log a finished migration and drop its state file. $1 names the route.
+zfs_migrate_dataset_conclude() {
+    local policy before target copy_mount
+    policy=$(migrate_dataset_state_get policy)
+    before=$(migrate_dataset_state_get blocksize_before)
+    target=$(migrate_dataset_state_get blocksize)
+    copy_mount=$(migrate_dataset_state_get copy_mount)
+    migrate_dataset_state_remove
+    rm -rf "${copy_mount:-}" 2>/dev/null || true
+    log_msg "INFO: ✓ $sourcefs rewritten ($1; block size $before → $target)."
+    if [[ "$policy" == "keep" ]]; then
+        log_msg "INFO: The pre-migrate copy is kept as $keptfs — delete it on the" \
+            "Datasets page when it is no longer needed."
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Swapping the copy in (in place)
+# ---------------------------------------------------------------------------
+
+# Put the verified replacement under the original's name and finish the
+# swap. The caller has made sure the name is (about to be) free.
+zfs_migrate_dataset_finish_swap() {
+    local kind
+    kind=$(migrate_dataset_state_get kind)
+    if ! zfs rename "$destfs" "$sourcefs"; then
+        log_msg "FATAL: Could not rename $destfs to $sourcefs — re-run to finish."
+        return 2
+    fi
+    migrate_dataset_state_set phase swapped
+    zfs_migrate_dataset_resume_tail "$kind"
+}
+
+# Filesystem tail of a swap: restore the original mount settings (state
+# keys mountpoint, canmount, was_mounted), apply a profile's canmount now,
+# and remount when the original was mounted.
+zfs_migrate_dataset_finish_mount() {
+    local name value word
+    [[ "$1" == "filesystem" ]] || return 0
+    for name in mountpoint canmount; do
+        value=$(migrate_dataset_state_get "$name")
+        if [[ -n "$value" ]] && ! zfs set "$name=$value" "$sourcefs"; then
+            log_msg "FATAL: Could not restore $name on $sourcefs — re-run to" \
+                "finish."
+            return 2
+        fi
+    done
+    for word in ${profile_props:-}; do
+        if [[ "${word%%=*}" == "canmount" ]]; then
+            zfs set "$word" "$sourcefs" || true
+        fi
+    done
+    if [[ "$(migrate_dataset_state_get was_mounted)" == "yes" ]]; then
+        zfs mount "$sourcefs" || log_msg "WARN: Could not remount $sourcefs."
+    fi
+}
+
+# Volume tail of a swap: wait for the device node, re-export the LUN.
+zfs_migrate_dataset_finish_volume() {
+    if ! migrate_dataset_wait_dev "$sourcefs"; then
+        log_msg "FATAL: Device did not reappear: $(migrate_dataset_dev "$sourcefs")"
+        return 2
+    fi
+    migrate_dataset_iscsi_reattach "$sourcefs"
+}
+
+# Remember a filesystem's mount settings before its name changes.
+migrate_dataset_remember_mount() {
+    local mounted
+    migrate_dataset_state_set mountpoint "$(migrate_dataset_prop "$sourcefs" mountpoint)"
+    migrate_dataset_state_set canmount "$(migrate_dataset_prop "$sourcefs" canmount)"
+    mounted=$(migrate_dataset_prop "$sourcefs" mounted)
+    if [[ "$mounted" == "yes" ]]; then
+        migrate_dataset_state_set was_mounted yes
+    else
+        migrate_dataset_state_set was_mounted no
+    fi
+}
+
+# Unmount a mounted filesystem before its name is taken. On failure the LUN
+# export torn down ahead of it is put back and 1 is returned: nothing was
+# swapped.
+migrate_dataset_unmount_source() {
+    [[ "$1" == "filesystem" ]] || return 0
+    [[ "$(migrate_dataset_prop "$sourcefs" mounted)" == "yes" ]] || return 0
+    if zfs unmount "$sourcefs"; then
+        return 0
+    fi
+    log_msg "FATAL: Could not unmount $sourcefs — processes are using it;" \
+        "unmount it on the Datasets page and re-run."
+    migrate_dataset_iscsi_reattach "$sourcefs"
+    return 1
+}
+
+# In place: replace the original with the verified replacement. The
+# original is destroyed (discard) or renamed to the kept name (keep).
+zfs_migrate_dataset_swap() {
+    local kind phase policy="${old_policy:-discard}"
+    migrate_dataset_validate || return 1
+    if [[ -n "${holding_pool:-}" ]]; then
+        log_msg "FATAL: swap is the in-place action; use rebuild via a holding pool."
+        return 1
+    fi
+    migrate_dataset_lock x "$sourcefs" "$destfs" "$keptfs" || return 1
+    phase=$(migrate_dataset_state_get phase)
+    if [[ -z "$phase" ]]; then
+        log_msg "FATAL: No migration of $sourcefs is in progress — build the copy first."
+        return 1
+    fi
+    kind=$(migrate_dataset_state_get kind)
+    if ! migrate_dataset_exists "$destfs"; then
+        if [[ "$phase" == "swapped" ]]; then
+            zfs_migrate_dataset_resume_tail "$kind"
+            return $?
+        fi
+        log_msg "FATAL: The copy $destfs is gone — nothing to swap in."
+        return 1
+    fi
+    if ! migrate_dataset_exists "$sourcefs"; then
+        if [[ "$phase" == "source_removed" ]]; then
+            zfs_migrate_dataset_finish_swap
+            return $?
+        fi
+        log_msg "FATAL: $sourcefs is gone and the swap never recorded removing" \
+            "it — nothing was touched."
+        return 1
+    fi
+    if [[ "$phase" != "staged" && "$phase" != "tearing_down" ]]; then
+        log_msg "FATAL: The copy of $sourcefs is not verified (phase: $phase) —" \
+            "discard it and build again."
+        return 1
+    fi
+    migrate_dataset_refuse_stale "$sourcefs" "$snapname" || return 1
+    migrate_dataset_refuse_in_use "$sourcefs" || return 1
+    if [[ "$policy" == "discard" ]]; then
+        migrate_dataset_refuse_undiscardable "$sourcefs" || return 1
+    elif migrate_dataset_exists "$keptfs"; then
+        log_msg "FATAL: $keptfs already exists — delete or rename it first."
+        return 1
+    fi
+    log_msg "INFO: Swapping the verified copy in: $destfs → $sourcefs."
+    migrate_dataset_remember_mount "$kind"
+    migrate_dataset_iscsi_detach "$sourcefs" || return 1
+    migrate_dataset_state_set phase tearing_down
+    migrate_dataset_unmount_source "$kind" || return 1
+    if [[ "$policy" == "discard" ]]; then
+        if ! zfs destroy -r "$sourcefs"; then
+            log_msg "FATAL: Could not remove $sourcefs — nothing was swapped."
+            zfs mount "$sourcefs" 2>/dev/null || true
+            migrate_dataset_iscsi_reattach "$sourcefs"
+            return 1
+        fi
+    elif ! zfs rename "$sourcefs" "$keptfs"; then
+        log_msg "FATAL: Could not rename $sourcefs to $keptfs — nothing was swapped."
+        zfs mount "$sourcefs" 2>/dev/null || true
+        migrate_dataset_iscsi_reattach "$sourcefs"
+        return 1
+    fi
+    migrate_dataset_state_set phase source_removed
+    zfs_migrate_dataset_finish_swap
+}
+
+# Tail of a swap, run once the replacement holds the original's name (phase
+# swapped): the mount restore, the volume re-export, the verification, and
+# the conclusion. Each step is idempotent, so an interrupted swap re-runs it.
+zfs_migrate_dataset_resume_tail() {
+    local kind="$1"
+    if [[ "$kind" == "volume" ]]; then
+        zfs_migrate_dataset_finish_volume || return 2
+    fi
+    zfs_migrate_dataset_finish_mount "$kind" || return 2
+    zfs_migrate_dataset_verify_blocksize "$sourcefs" "$kind" \
+        "$(migrate_dataset_state_get blocksize)" || return 2
+    zfs_migrate_dataset_conclude "in place"
+}
+
+# ---------------------------------------------------------------------------
+# Holding pool: removing the original, sending the data back
+# ---------------------------------------------------------------------------
+
+# The original is gone; bring the staging copy back under its name and
+# finish. Every step is idempotent, so a re-run resumes after a failure: a
+# copy-back that was interrupted leaves an incomplete dataset, and the
+# replication resumes it from its receive resume token.
+zfs_migrate_dataset_finish_rebuild() {
+    local kind snap="$snapname"
+    kind=$(migrate_dataset_state_get kind)
+    if ! migrate_dataset_exists "$sourcefs" || ! migrate_dataset_exists "$sourcefs@$snap-staged"; then
+        migrate_dataset_replicate "$destfs" "$sourcefs" "$snap-staged" || {
+            migrate_dataset_replicate_failed "The copy-back of $sourcefs" "$?"
+            log_msg "WARN: The staging copy $destfs is intact; re-run to continue."
+            return 2
+        }
+    fi
+    zfs destroy "$sourcefs@$snap-staged" 2>/dev/null || true
+    migrate_dataset_state_set phase swapped
+    zfs_migrate_dataset_finish_rebuild_tail "$kind"
+}
+
+# Tail of the holding-pool route once the copy-back is complete (phase
+# swapped): the key, the inherited properties, the mount, the LUN, the
+# verification, the holds, and the staging copy's removal. A re-run after a
+# failure here starts at this tail and never sends the data again.
+zfs_migrate_dataset_finish_rebuild_tail() {
+    local kind="$1" keylocation prop policy="${old_policy:-discard}"
+    local -a pinned=()
+    keylocation=$(migrate_dataset_state_get keylocation)
+    if [[ -n "$keylocation" ]]; then
+        if ! migrate_dataset_load_key "$sourcefs" "$keylocation"; then
+            log_msg "FATAL: Could not load the key for $sourcefs from $keylocation —" \
+                "re-run after fixing the key location."
+            return 2
+        fi
+    fi
+    # Pinned properties rode the stream as local settings; release the ones
+    # the original only inherited (the profile's stay).
+    read -r -a pinned <<< "$(migrate_dataset_state_get inherit_back)"
+    for prop in "${pinned[@]}"; do
+        [[ " ${profile_props:-} " == *" ${prop}="* ]] && continue
+        zfs inherit "$prop" "$sourcefs" 2>/dev/null || true
+    done
+    zfs_migrate_dataset_finish_mount "$kind" || return 2
+    if [[ "$kind" == "volume" ]]; then
+        zfs_migrate_dataset_finish_volume || return 2
+    fi
+    if ! zfs_migrate_dataset_verify_blocksize "$sourcefs" "$kind" \
+            "$(migrate_dataset_state_get blocksize)"; then
+        return 2
+    fi
+    if [[ "$policy" == "keep" ]]; then
+        reapplyholds_apply "$keptfs" "$(migrate_dataset_state_get holds_file)" N Y
+    fi
+    rm -f "$(migrate_dataset_state_get holds_file)" 2>/dev/null || true
+    # The staging copy is redundant now; the namespace levels go when empty.
+    if migrate_dataset_exists "$destfs"; then
+        zfs destroy -r "$destfs" \
+            || log_msg "WARN: Could not remove the staging copy $destfs."
+    fi
+    migrate_dataset_cleanup_parents
+    zfs_migrate_dataset_conclude "via holding pool $holding_pool"
+}
+
+# Holding pool: once the staging copy is verified, remove the original
+# (frees its space), send the staging copy back, and clean up.
+zfs_migrate_dataset_rebuild() {
+    local phase kind policy="${old_policy:-discard}" avail used staged need
+    migrate_dataset_validate || return 1
+    if [[ -z "${holding_pool:-}" ]]; then
+        log_msg "FATAL: rebuild is the holding-pool action; use swap in place."
+        return 1
+    fi
+    migrate_dataset_lock x "$sourcefs" "$destfs" "$keptfs" || return 1
+    phase=$(migrate_dataset_state_get phase)
+    kind=$(migrate_dataset_state_get kind)
+    if ! migrate_dataset_exists "$sourcefs" || migrate_dataset_incomplete "$sourcefs"; then
+        # Gone, or the incomplete dataset of a copy-back that was interrupted.
+        if [[ -z "$phase" ]]; then
+            log_msg "FATAL: $sourcefs is gone or incomplete and no migration state" \
+                "exists — nothing was touched."
+            return 1
+        fi
+        zfs_migrate_dataset_finish_rebuild
+        return $?
+    fi
+    if [[ "$phase" == "swapped" ]]; then
+        # The copy-back completed on an earlier run; only its tail is open.
+        zfs_migrate_dataset_finish_rebuild_tail "$kind"
+        return $?
+    fi
+    if [[ "$phase" != "staged" && "$phase" != "tearing_down" ]]; then
+        log_msg "FATAL: The staging copy of $sourcefs is not verified (phase:" \
+            "${phase:-none}) — discard it and build again."
+        return 1
+    fi
+    if ! migrate_dataset_exists "$destfs@$snapname-staged"; then
+        log_msg "FATAL: The staging copy $destfs is not marked complete — discard" \
+            "it and build again."
+        return 1
+    fi
+    migrate_dataset_refuse_stale "$sourcefs" "$snapname" || return 1
+    migrate_dataset_refuse_in_use "$sourcefs" || return 1
+    # Exact space check: the staging copy's footprint is known.
+    avail=$(migrate_dataset_bytes "${sourcefs%%/*}" available)
+    used=$(migrate_dataset_bytes "$sourcefs" used)
+    staged=$(migrate_dataset_state_get staged_used)
+    [[ -n "$staged" ]] || staged=$(migrate_dataset_bytes "$destfs" used)
+    if [[ -z "$avail" || -z "$used" || -z "$staged" ]]; then
+        log_msg "FATAL: Could not measure the space the rewritten $sourcefs needs."
+        return 1
+    fi
+    need=$((staged + staged * migrate_dataset_headroom_percent / 100))
+    if (( avail + used < need )); then
+        log_msg "FATAL: The rewritten $sourcefs ($(numfmt --to=iec-i "$staged")) will" \
+            "not fit back on ${sourcefs%%/*} once the original is removed" \
+            "($(numfmt --to=iec-i "$((avail + used))") free) — nothing was removed."
+        return 1
+    fi
+    if [[ "$policy" == "discard" ]]; then
+        migrate_dataset_refuse_undiscardable "$sourcefs" || return 1
+    fi
+    log_msg "INFO: Removing $sourcefs and sending the staging copy back."
+    migrate_dataset_remember_mount "$kind"
+    migrate_dataset_iscsi_detach "$sourcefs" || return 1
+    migrate_dataset_state_set phase tearing_down
+    migrate_dataset_unmount_source "$kind" || return 1
+    if [[ "$policy" == "keep" ]]; then
+        # The replica carries the holds; the original must let its
+        # snapshots go.
+        reapplyholds_release "$sourcefs" N Y
+    fi
+    if ! zfs destroy -r "$sourcefs"; then
+        log_msg "FATAL: Could not remove $sourcefs — nothing was changed."
+        if [[ "$policy" == "keep" ]]; then
+            reapplyholds_apply "$sourcefs" "$(migrate_dataset_state_get holds_file)" N Y
+        fi
+        zfs mount "$sourcefs" 2>/dev/null || true
+        migrate_dataset_iscsi_reattach "$sourcefs"
+        return 1
+    fi
+    migrate_dataset_state_set phase source_removed
+    zfs_migrate_dataset_finish_rebuild
+}
+
+# ---------------------------------------------------------------------------
+# Discard and rollback
+# ---------------------------------------------------------------------------
+
+# Remove the copy, the migration snapshot, and — when $discard_kept is Y —
+# the kept copy. The original is untouched, and a swap or rebuild that
+# stopped after it took the original out of service (LUN unplugged,
+# filesystem unmounted) is undone. Refused once the original was removed —
+# the copy is then the data — and when no complete copy would remain.
+zfs_migrate_dataset_discard() {
+    local snapdev_prev holds_file copy_mount phase kept_remains=0
+    migrate_dataset_validate || return 1
+    phase=$(migrate_dataset_state_get phase)
+    if [[ "$phase" == "source_removed" || "$phase" == "swapped" ]]; then
+        log_msg "FATAL: The original $sourcefs was already removed — finish the" \
+            "migration or roll back instead of discarding."
+        return 1
+    fi
+    if migrate_dataset_exists "$keptfs" && ! migrate_dataset_incomplete "$keptfs" \
+            && [[ "${discard_kept:-N}" != "Y" ]]; then
+        kept_remains=1
+    fi
+    if ! migrate_dataset_exists "$sourcefs" && (( ! kept_remains )); then
+        log_msg "FATAL: $sourcefs is gone and $destfs is the only copy of the data" \
+            "— finish or roll back instead of discarding."
+        return 1
+    fi
+    migrate_dataset_lock x "$destfs" "$keptfs" || return 1
+    migrate_dataset_lock w "$sourcefs" || return 1
+    log_msg "INFO: Discarding the copy $destfs and $sourcefs@$snapname."
+    zfs unmount "$destfs" 2>/dev/null || true
+    if migrate_dataset_exists "$destfs"; then
+        zfs destroy -r "$destfs" || { log_msg "FATAL: Could not remove $destfs."; return 1; }
+    fi
+    if [[ "${discard_kept:-N}" == "Y" && -n "${keptfs:-}" ]] \
+            && migrate_dataset_exists "$keptfs"; then
+        log_msg "INFO: Discarding the kept copy $keptfs."
+        zfs destroy -r "$keptfs" || { log_msg "FATAL: Could not remove $keptfs."; return 1; }
+    fi
+    migrate_dataset_cleanup_parents
+    if migrate_dataset_exists "$sourcefs@$snapname"; then
+        zfs destroy "$sourcefs@$snapname" \
+            || log_msg "WARN: Could not remove $sourcefs@$snapname (held?)."
+    fi
+    snapdev_prev=$(migrate_dataset_state_get snapdev_prev)
+    holds_file=$(migrate_dataset_state_get holds_file)
+    copy_mount=$(migrate_dataset_state_get copy_mount)
+    if [[ -n "$snapdev_prev" ]] && migrate_dataset_exists "$sourcefs" \
+            && [[ "$(migrate_dataset_prop "$sourcefs" snapdev)" == "visible" ]]; then
+        zfs set "snapdev=$snapdev_prev" "$sourcefs" 2>/dev/null || true
+    fi
+    # The LUN's record lives in the state file: re-export before it goes.
+    if migrate_dataset_exists "$sourcefs"; then
+        if [[ "$(migrate_dataset_state_get was_mounted)" == "yes" ]]; then
+            zfs mount "$sourcefs" 2>/dev/null || true
+        fi
+        migrate_dataset_iscsi_reattach "$sourcefs"
+    fi
+    rm -f "${holds_file:-}" 2>/dev/null || true
+    rm -rf "${copy_mount:-}" 2>/dev/null || true
+    migrate_dataset_state_remove
+    log_msg "INFO: ✓ Discarded; $sourcefs is unchanged."
+    return 0
+}
+
+# Put a kept pre-migrate copy back under the original name, then remove
+# the rewritten copy. In place the kept copy is the renamed original; via a
+# holding pool it is the replica, sent back by zfs-migrate-send.
+zfs_migrate_dataset_rollback() {
+    local kind
+    migrate_dataset_validate || return 1
+    if [[ "${old_policy:-discard}" != "keep" ]]; then
+        log_msg "FATAL: Only a kept pre-migrate copy can be rolled back."
+        return 1
+    fi
+    if ! migrate_dataset_exists "$keptfs"; then
+        log_msg "FATAL: $keptfs does not exist — nothing to roll back to."
+        return 1
+    fi
+    migrate_dataset_lock x "$sourcefs" "$destfs" "$keptfs" || return 1
+    kind=$(migrate_dataset_state_get kind)
+    [[ -n "$kind" ]] || kind=$(migrate_dataset_prop "$keptfs" type)
+    log_msg "INFO: Rolling back: the pre-migrate copy $keptfs returns as $sourcefs."
+    if [[ -z "${holding_pool:-}" ]]; then
+        zfs_migrate_dataset_rollback_in_place "$kind" || return $?
+    else
+        zfs_migrate_dataset_rollback_holding "$kind" || return $?
+    fi
+    rm -f "$(migrate_dataset_state_get holds_file)" 2>/dev/null || true
+    migrate_dataset_state_remove
+    return 0
+}
+
+# Roll back in place: the rewritten copy (in place or still beside the
+# original) goes, the renamed original returns to its name.
+zfs_migrate_dataset_rollback_in_place() {
+    local kind="$1"
+    if migrate_dataset_exists "$sourcefs"; then
+        migrate_dataset_iscsi_detach "$sourcefs" || return 1
+        if [[ "$kind" == "filesystem" ]] \
+                && [[ "$(migrate_dataset_prop "$sourcefs" mounted)" == "yes" ]]; then
+            zfs unmount "$sourcefs" \
+                || { migrate_dataset_iscsi_reattach "$sourcefs"; return 1; }
+        fi
+        zfs destroy -r "$sourcefs" \
+            || { migrate_dataset_iscsi_reattach "$sourcefs"; return 1; }
+    fi
+    zfs rename "$keptfs" "$sourcefs" || {
+        log_msg "FATAL: Could not rename $keptfs back to $sourcefs."
+        return 2
+    }
+    if [[ "$kind" == "filesystem" ]] \
+            && [[ "$(migrate_dataset_prop "$sourcefs" canmount)" == "on" ]]; then
+        zfs mount "$sourcefs" 2>/dev/null || true
+    fi
+    if [[ "$kind" == "volume" ]]; then
+        migrate_dataset_wait_dev "$sourcefs" || true
+        migrate_dataset_iscsi_reattach "$sourcefs"
+    fi
+    if migrate_dataset_exists "$destfs"; then
+        zfs destroy -r "$destfs" || true
+    fi
+    if migrate_dataset_exists "$sourcefs@$snapname"; then
+        zfs destroy "$sourcefs@$snapname" 2>/dev/null || true
+    fi
+    log_msg "INFO: ✓ $sourcefs is back to its pre-migration state."
+    return 0
+}
+
+# Roll back via a holding pool: the replica is sent back under the
+# original name; the staging copy goes, the replica stays.
+zfs_migrate_dataset_rollback_holding() {
+    local kind="$1" keylocation
+    if migrate_dataset_exists "$sourcefs"; then
+        migrate_dataset_iscsi_detach "$sourcefs" || return 1
+        if [[ "$kind" == "filesystem" ]] \
+                && [[ "$(migrate_dataset_prop "$sourcefs" mounted)" == "yes" ]]; then
+            zfs unmount "$sourcefs" \
+                || { migrate_dataset_iscsi_reattach "$sourcefs"; return 1; }
+        fi
+        zfs destroy -r "$sourcefs" \
+            || { migrate_dataset_iscsi_reattach "$sourcefs"; return 1; }
+    fi
+    migrate_dataset_replicate "$keptfs" "$sourcefs" "$snapname" || {
+        migrate_dataset_replicate_failed "Sending $keptfs back to $sourcefs" "$?"
+        log_msg "WARN: $keptfs is intact; re-run to continue."
+        return 2
+    }
+    keylocation=$(migrate_dataset_prop "$keptfs" keylocation)
+    if [[ -n "$keylocation" && "$keylocation" != prompt ]]; then
+        zfs set "keylocation=$keylocation" "$sourcefs" || true
+        zfs load-key "$sourcefs" 2>/dev/null \
+            || log_msg "WARN: Could not load the key for $sourcefs."
+    fi
+    if [[ "$kind" == "filesystem" ]] \
+            && [[ "$(migrate_dataset_prop "$sourcefs" canmount)" == "on" ]]; then
+        zfs mount "$sourcefs" 2>/dev/null || true
+    fi
+    if [[ "$kind" == "volume" ]]; then
+        migrate_dataset_wait_dev "$sourcefs" || true
+        migrate_dataset_iscsi_reattach "$sourcefs"
+    fi
+    if migrate_dataset_exists "$destfs"; then
+        zfs destroy -r "$destfs" || true
+        migrate_dataset_cleanup_parents
+    fi
+    log_msg "INFO: ✓ $sourcefs is back to its pre-migration state."
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+zfs_migrate_dataset() {
+    sourcefs="${sourcefs:-}"
+    destfs="${destfs:-}"
+    keptfs="${keptfs:-}"
+    snapname="${snapname:-}"
+    blocksize="${blocksize:-}"
+    profile_props="${profile_props:-}"
+    holding_pool="${holding_pool:-}"
+    discard_kept="${discard_kept:-N}"
+    # Explicit init: the lock manager releases this process's locks at exit
+    # only when its cleanup trap was registered, and zfslock_acquire runs
+    # the init by itself only when the lock directory is missing.
+    if ! zfslock_init; then
+        log_msg "FATAL: The dataset lock manager is unavailable — nothing was done."
+        return 1
+    fi
+    case "${migrate_action:-}" in
+        build) zfs_migrate_dataset_build ;;
+        swap) zfs_migrate_dataset_swap ;;
+        rebuild) zfs_migrate_dataset_rebuild ;;
+        discard) zfs_migrate_dataset_discard ;;
+        rollback) zfs_migrate_dataset_rollback ;;
+        *)
+            log_msg "FATAL: migrate_action must be build, swap, rebuild, discard, or" \
+                "rollback (got '${migrate_action:-}')."
+            return 1
+            ;;
+    esac
+}
+
+if calledbybash; then
+    zfs_migrate_dataset
+fi

@@ -9,7 +9,7 @@
 # guest from a selected baseline profile (--template
 # storage|compute|ubuntu — Debian ≈ 2.3, PVE ≈ 2.4-pve, Ubuntu LTS ≈
 # 2.2), creates the documented test pools, reads the guest's zfs
-# version, and runs seven probes with version-keyed expectations:
+# version, and runs twelve probes with version-keyed expectations:
 #
 #   p1  receive -o volblocksize (zvol)   MEASURED refused through
 #       2.4.4 on every profile (the recv_o_volblocksize pin in
@@ -33,6 +33,27 @@
 #   p7  encryptionroot self              after a raw receive the copy is
 #       its own encryption root; its keylocation is NOT the source's
 #       (prompt on 2.2.2) — the manifest replay's set+load converges it
+#
+# The Migrate dialog's dataset-scope engine (bin/zfs-migrate-dataset)
+# rests on four more behaviors, measured the same way (added
+# 2026-11-30):
+#
+#   p8  zvol snapshot device               hidden by default; visible
+#       under snapdev=visible with the snapshot's bytes; hidden again
+#       after the property is restored (the volume copy's source)
+#   p9  written@snap quiesce oracle         0 right after the snapshot,
+#       non-zero after one write (the stale-copy gate)
+#   p10 rename with clone dependents       a dataset whose snapshot has
+#       a clone renames freely (the keep route); destroy -r of it is
+#       refused while the clone exists (the discard refusal)
+#   p11 .zfs/snapshot as a copy source      a filesystem's snapshot is
+#       readable through <mountpoint>/.zfs/snapshot/<snap> once the
+#       filesystem is mounted — also when it is encrypted (the
+#       filesystem copy's source)
+#   p12 raw receive keeps volblocksize     an encrypted zvol's raw copy
+#       keeps its volblocksize (the holding-pool copy-back), arrives
+#       locked, and loads after the keylocation is set; the arrival
+#       keylocation of both raw forms is recorded
 #
 # Each probe writes its own log artifact and one pass/fail step; a
 # probe disagreeing with its expectation FAILS the journey — this is a
@@ -81,28 +102,10 @@ _j21_probe() {
 journey_main() {
     local gname="j21"
     local profile="${ITF_JOURNEY_TEMPLATE:-storage}"
-    local template="" base=""
-
-    case "$profile" in
-        compute)
-            template="${ITF_COMPUTE_TEMPLATE_NAME:-}"
-            base="${ITF_COMPUTE_BASE:-}"
-            ;;
-        ubuntu)
-            template="${ITF_UBUNTU_TEMPLATE_NAME:-}"
-            base="${ITF_STORAGE_BASE:-${ITF_BASE_HOSTS[0]:-}}"
-            ;;
-        *)
-            template="${ITF_TEMPLATE_NAME:-}"
-            base="${ITF_STORAGE_BASE:-${ITF_BASE_HOSTS[0]:-}}"
-            ;;
-    esac
-    if [[ -z "$template" || -z "$base" ]]; then
-        itf_step fail "site config: profile placement" \
-            "profile=$profile resolves no template name / base host —" \
-            "check the site config keys for the profile"
-        return 1
-    fi
+    # The resolver's third field (installed|bare) is not this journey's concern.
+    local placement template base
+    placement="$(itf_journey_profile_placement "$profile")" || return 1
+    read -r template base _ <<< "$placement"
     itf_step info "journey start" \
         "j21 ZFS probes; profile=$profile template=$template base=$base"
 
@@ -497,9 +500,262 @@ EOF
     _j21_probe "$guest_ip" 7 "encryptionroot self after raw receive" \
         expect-pass || return 1
 
+
+    # ------------------------------------------------------------------
+    # Probe p8: the zvol snapshot device under snapdev=visible
+    # ------------------------------------------------------------------
+
+    cat > "$ITF_RUN_DIR/guest-p8.sh" <<'EOF'
+#!/bin/bash
+# p8: a zvol's snapshot has no block device until snapdev=visible; the
+# device then carries the snapshot's bytes and disappears again when
+# the property is restored (zfs-migrate-dataset's volume copy source).
+vol=zfstest1/p8vol
+zfs create -V 8M -o volblocksize=16K "$vol"
+dev="/dev/zvol/$vol"
+udevadm settle --timeout=20 > /dev/null 2>&1 || true
+for i in $(seq 1 40); do [[ -b "$dev" ]] && break; sleep 0.25; done
+[[ -b "$dev" ]] || { echo "summary: live zvol device never appeared"; exit 1; }
+dd if=/dev/urandom of="$dev" bs=64K count=8 status=none
+zfs snapshot "$vol@s1"
+snapdev="/dev/zvol/$vol@s1"
+if [[ -e "$snapdev" ]]; then
+    echo "p8: snapshot device exists with snapdev=hidden"
+    fail=1
+fi
+live="$(sha256sum "$dev" | awk '{print $1}')"
+zfs set snapdev=visible "$vol"
+udevadm settle --timeout=20 > /dev/null 2>&1 || true
+for i in $(seq 1 40); do [[ -b "$snapdev" ]] && break; sleep 0.25; done
+[[ -b "$snapdev" ]] || { echo "summary: snapshot device never appeared"; exit 1; }
+got="$(sha256sum "$snapdev" | awk '{print $1}')"
+if [[ "$got" != "$live" ]]; then
+    echo "p8: snapshot device bytes differ from the live device"
+    fail=1
+fi
+zfs set snapdev=hidden "$vol"
+udevadm settle --timeout=20 > /dev/null 2>&1 || true
+for i in $(seq 1 20); do [[ -e "$snapdev" ]] || break; sleep 0.25; done
+if [[ -e "$snapdev" ]]; then
+    echo "p8: snapshot device still exists after snapdev=hidden"
+    fail=1
+fi
+zfs destroy "$vol@s1"
+zfs destroy "$vol"
+if (( fail )); then
+    echo "summary: zvol snapshot device behavior differs"
+    exit 1
+fi
+echo "summary: snapshot device hidden → visible with matching bytes → hidden"
+exit 0
+EOF
+    _j21_probe "$guest_ip" 8 "zvol snapshot device (snapdev)" expect-pass \
+        || return 1
+
+    # ------------------------------------------------------------------
+    # Probe p9: written@<snap> is the quiesce oracle
+    # ------------------------------------------------------------------
+
+    cat > "$ITF_RUN_DIR/guest-p9.sh" <<'EOF'
+#!/bin/bash
+# p9: written@<snap> is 0 until the dataset is written after the
+# snapshot, then non-zero (zfs-migrate-dataset refuses a stale copy on
+# it; Migrate Pool's quiesce gate reads the same property).
+fs=zfstest1/p9fs
+zfs create "$fs"
+mp="$(zfs get -H -o value mountpoint "$fs")"
+echo one > "$mp/f"
+zfs snapshot "$fs@s1"
+before="$(zfs get -Hp -o value written@s1 "$fs")"
+echo two >> "$mp/f"
+sync
+after="$(zfs get -Hp -o value written@s1 "$fs")"
+zfs destroy "$fs@s1"
+zfs destroy "$fs"
+if [[ "$before" != 0 ]]; then
+    echo "summary: written@s1=$before right after the snapshot (wanted 0)"
+    exit 1
+fi
+if [[ ! "$after" =~ ^[0-9]+$ || "$after" -eq 0 ]]; then
+    echo "summary: written@s1=$after after a write (wanted non-zero)"
+    exit 1
+fi
+echo "summary: written@snap 0 after the snapshot, $after after one write"
+exit 0
+EOF
+    _j21_probe "$guest_ip" 9 "written@snap quiesce oracle" expect-pass \
+        || return 1
+
+    # ------------------------------------------------------------------
+    # Probe p10: rename with clone dependents; destroy -r refused
+    # ------------------------------------------------------------------
+
+    cat > "$ITF_RUN_DIR/guest-p10.sh" <<'EOF'
+#!/bin/bash
+# p10: a dataset whose snapshot has a clone renames freely (the clone's
+# origin follows), while destroy -r of it is refused until the clone
+# is gone — the keep route renames, the discard route refuses.  The
+# clone lives on the origin snapshot's pool: a clone on another pool
+# is refused ("source and target pools differ", measured on 2.3.9 in
+# run 20261130-145111).
+fs=zfstest1/p10fs
+clone=zfstest1/p10clone
+fail=0 far="not measured"
+zfs create "$fs"
+echo data > "$(zfs get -H -o value mountpoint "$fs")/f"
+zfs snapshot "$fs@s1"
+rc=0
+zfs clone "$fs@s1" zfstest3/p10far 2> /dev/null || rc=$?
+if (( rc == 0 )); then
+    echo "p10: a clone on another pool was accepted"
+    fail=1
+else
+    far="refused"
+fi
+zfs clone "$fs@s1" "$clone" || { echo "summary: clone create failed"; exit 1; }
+zfs rename "$fs" "${fs}renamed" || { echo "p10: rename refused"; fail=1; }
+if [[ "$(zfs get -H -o value origin "$clone")" != "${fs}renamed@s1" ]]; then
+    echo "p10: clone origin did not follow the rename"
+    fail=1
+fi
+rc=0
+zfs destroy -r "${fs}renamed" 2> /dev/null || rc=$?
+if (( rc == 0 )); then
+    echo "p10: destroy -r succeeded with a dependent clone"
+    fail=1
+elif ! zfs list "${fs}renamed" > /dev/null 2>&1; then
+    echo "p10: destroy -r refused but removed the dataset"
+    fail=1
+fi
+# A held snapshot blocks destroy -r the same way.
+zfs hold keep "${fs}renamed@s1"
+rc=0
+zfs destroy "${fs}renamed@s1" 2> /dev/null || rc=$?
+if (( rc == 0 )); then
+    echo "p10: a held snapshot was destroyed"
+    fail=1
+fi
+zfs release keep "${fs}renamed@s1"
+zfs destroy "$clone"
+zfs destroy -r "${fs}renamed" || { echo "p10: destroy -r refused after the clone went"; fail=1; }
+if (( fail )); then
+    echo "summary: rename/destroy semantics with dependents differ"
+    exit 1
+fi
+echo "summary: rename with a dependent clone succeeds; destroy -r is refused until it is gone" \
+     "(clone on another pool: $far)"
+exit 0
+EOF
+    _j21_probe "$guest_ip" 10 "rename with dependents; destroy refusal" \
+        expect-pass || return 1
+
+    # ------------------------------------------------------------------
+    # Probe p11: a filesystem's .zfs/snapshot as a copy source
+    # ------------------------------------------------------------------
+
+    cat > "$ITF_RUN_DIR/guest-p11.sh" <<'EOF'
+#!/bin/bash
+# p11: a filesystem snapshot is readable through
+# <mountpoint>/.zfs/snapshot/<snap> (snapdir hidden by default) once
+# the filesystem is mounted — the filesystem copy's source.  The
+# engine mounts an unmounted source for the copy and unmounts it
+# afterwards, so the path must follow the mount state.
+head -c 32 /dev/urandom > /root/j21-p11.key
+zfs create -o encryption=aes-256-gcm -o keyformat=raw \
+    -o keylocation=file:///root/j21-p11.key zfstest1/p11enc || {
+    echo "summary: encrypted filesystem create failed"
+    exit 1
+}
+fs=zfstest1/p11enc/sub
+zfs create "$fs"
+mp="$(zfs get -H -o value mountpoint "$fs")"
+mkdir -p "$mp/d"
+echo payload > "$mp/d/f"
+zfs snapshot "$fs@s1"
+snapdir="$mp/.zfs/snapshot/s1"
+[[ "$(cat "$snapdir/d/f")" == payload ]] || {
+    echo "summary: snapshot content unreadable through .zfs/snapshot"
+    exit 1
+}
+zfs unmount "$fs"
+if [[ -d "$snapdir" ]]; then
+    echo "summary: snapshot path still present with the filesystem unmounted"
+    exit 1
+fi
+zfs mount "$fs"
+[[ "$(cat "$snapdir/d/f")" == payload ]] || {
+    echo "summary: snapshot content unreadable after remount"
+    exit 1
+}
+zfs destroy "$fs@s1"
+zfs destroy "$fs"
+zfs destroy zfstest1/p11enc
+rm -f /root/j21-p11.key
+echo "summary: .zfs/snapshot readable mounted (encrypted), gone unmounted, back after remount"
+exit 0
+EOF
+    _j21_probe "$guest_ip" 11 ".zfs/snapshot copy source" expect-pass \
+        || return 1
+
+    # ------------------------------------------------------------------
+    # Probe p12: a raw receive keeps volblocksize; key restore
+    # ------------------------------------------------------------------
+
+    cat > "$ITF_RUN_DIR/guest-p12.sh" <<'EOF'
+#!/bin/bash
+# p12: the holding-pool copy-back sends the staging zvol raw; the copy
+# must keep the staging copy's volblocksize, arrive locked, and load once
+# keylocation points at the key file.  The keylocation a raw copy arrives
+# with depends on the stream form: the replication stream (-Rw, the
+# copy-back's) keeps the source's, a plain one (-w, the kept replica's)
+# lands on prompt (measured on 2.2.2, 2.3.9 and 2.4.4) — the engine sets
+# keylocation before load-key, so either arrival converges.
+head -c 32 /dev/urandom > /root/j21-p12.key
+zfs create -V 8M -o volblocksize=64K -o encryption=aes-256-gcm \
+    -o keyformat=raw -o keylocation=file:///root/j21-p12.key \
+    zfstest1/p12vol || { echo "summary: encrypted zvol create failed"; exit 1; }
+zfs snapshot zfstest1/p12vol@s1
+zfs send -Rw zfstest1/p12vol@s1 | zfs receive -u -F -s -v zfstest3/p12copy \
+    || { echo "summary: raw receive failed"; exit 1; }
+fail=0
+v="$(zfs get -H -o value volblocksize zfstest3/p12copy)"
+if [[ "$v" != 64K ]]; then
+    echo "p12: volblocksize=$v after the raw receive (wanted 64K)"
+    fail=1
+fi
+ks="$(zfs get -H -o value keystatus zfstest3/p12copy)"
+loc="$(zfs get -H -o value keylocation zfstest3/p12copy)"
+zfs set keylocation=file:///root/j21-p12.key zfstest3/p12copy \
+    || { echo "p12: setting keylocation refused"; fail=1; }
+zfs load-key zfstest3/p12copy < /dev/null > /dev/null 2>&1 \
+    || { echo "p12: load-key after the keylocation restore failed"; fail=1; }
+ks2="$(zfs get -H -o value keystatus zfstest3/p12copy)"
+[[ "$ks2" == available ]] || { echo "p12: keystatus=$ks2 after load-key"; fail=1; }
+zfs destroy -r zfstest3/p12copy
+# The plain raw form of the same zvol: arrival keylocation recorded only.
+loc_plain="not measured"
+if zfs send -w zfstest1/p12vol@s1 2> /dev/null \
+        | zfs receive -u -F zfstest3/p12plain 2> /dev/null; then
+    loc_plain="$(zfs get -H -o value keylocation zfstest3/p12plain)"
+    zfs destroy -r zfstest3/p12plain
+fi
+zfs destroy zfstest1/p12vol@s1
+zfs destroy zfstest1/p12vol
+rm -f /root/j21-p12.key
+if (( fail )); then
+    echo "summary: raw copy of an encrypted zvol differs"
+    exit 1
+fi
+echo "summary: volblocksize kept through the raw receive; arrived" \
+     "$ks/$loc, available after set+load (plain -w arrives $loc_plain)"
+exit 0
+EOF
+    _j21_probe "$guest_ip" 12 "raw receive keeps volblocksize" \
+        expect-pass || return 1
+
     itf_artifact "probes" "$ITF_RUN_DIR/probes.tsv"
     itf_step info "journey stage reached" \
-        "seven probes green on profile=$profile (userland=$ul kmod=$km);" \
+        "twelve probes green on profile=$profile (userland=$ul kmod=$km);" \
         "probes.tsv is the measured-truths record"
     return 0
 }

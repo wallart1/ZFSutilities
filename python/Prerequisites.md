@@ -28,7 +28,7 @@ The GUI requires any GTK3-capable desktop environment or window manager. Cinnamo
 | Package | Install Command | Purpose | Date Added |
 |---------|-----------------|---------|------------|
 | python3-pip | `apt install python3-pip` | Required before pip packages can be used | 2026-01-29 |
-| mkdocs | `pip3 install mkdocs mkdocs-material` | Documentation site generator | 2026-02-21 |
+| mkdocs | `pip3 install "mkdocs<2" mkdocs-material` | Documentation site generator. MkDocs 2.x is incompatible with this project, so the pin is required. Both packages are declared in `requirements-dev.txt` | 2026-02-21 |
 | mkdocs-material | *(installed with mkdocs above)* | Material theme for MkDocs | 2026-02-21 |
 
 ## Development-Only Tools

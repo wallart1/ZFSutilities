@@ -237,7 +237,7 @@ Diagnostic/repair tool for receive resume tokens; it never performs the resume s
 
 ### [zfs-migrate-send](../commands-and-modules/commands.md#zfs-migrate-send)
 
-Executed by the GUI Migrate Pool wizard, not for direct CLI use. On failure it keeps the receive resume token so the migration can resume.
+Executed by the GUI Migrate dialog's Whole pool scope, not for direct CLI use. On failure it keeps the receive resume token so the migration can resume.
 
 | Message prefix | Meaning | Response |
 | -------------- | ------- | -------- |
@@ -256,6 +256,38 @@ Executed by the GUI Migrate Pool wizard, not for direct CLI use. On failure it k
 | `INFO: Enclosure rate cap applied: ...` | Per-enclosure rate governance: the shared resolver tightened this migration copy below its own rate limit (or imposed one where none was set); the printed rate is what the pacer enforces | Informational |
 | `WARN: Enclosure rate resolution failed; ignoring enclosure caps for this transfer` | The shared resolver (`lib/enclosure_rate.py`) exited nonzero (its own error line precedes); the fail-open policy runs the migration copy at its own rate limit only (or unlimited) rather than blocking | Informational; investigate the resolver error above when enclosure caps are configured |
 | `WARN: Enclosure rate resolution failed (enclosure_rate.py not found); ignoring enclosure caps for this transfer` | The resolver helper cannot be resolved beside the library (broken or partial deployment); fail-open applies | Transfer proceeds uncapped — restore `lib/enclosure_rate.py` |
+
+### [zfs-migrate-dataset](../commands-and-modules/commands.md#zfs-migrate-dataset)
+
+Executed by the Migrate dialog's Datasets scope, not for direct CLI use. Each action returns `0` (done), `1` (refused or failed; nothing destructive ran), or `2` (stopped mid-swap; the state file is kept and the dialog offers recovery).
+
+| Message prefix | Meaning | Response |
+| -------------- | ------- | -------- |
+| `FATAL: migrate_action must be build, swap, rebuild, discard, or rollback (got '...').` | The caller named no valid action | Script aborts; nothing ran |
+| `FATAL: ... is running on ... — stop it first, then re-run.` | A VM or container uses the dataset | Stop the VM, then migrate again |
+| `FATAL: Cannot tell whether ... is running on ... (unreachable?) — ... cannot be migrated.` | The compute host did not answer the VM status query | Check the compute host, then re-run; an unverifiable dataset is never migrated |
+| `FATAL: ... is attached to a loop device — unmount it on the Datasets page first.` | The volume is mounted through the Datasets page | Unmount the volume and re-run |
+| `FATAL: ... has child datasets — migrate them first (deepest first), then this one:` | The dataset is a parent of other datasets | Migrate the listed children first |
+| `FATAL: The key for ... is not loaded — load it first (zfs load-key).` / `FATAL: The key for ... is at '...' — only a file:// key loads without a prompt; set keylocation first.` | An encrypted dataset whose key the copy cannot be given | Load the key or point `keylocation` at a key file |
+| `FATAL: Not enough free space on ... for a copy of ... — choose the holding-pool route, or free space.` | The pool cannot hold a copy beside the original | Use the holding-pool route or free space |
+| `FATAL: ... was written since @... (... bytes) — the copy is stale: quiesce the dataset, then discard the copy and build again.` | Data changed after the migration snapshot | Stop the writers; discard the copy and migrate again |
+| `FATAL: ... has ... snapshot hold(s) — keep the pre-migrate copy, or release the holds first.` / `FATAL: ... has ... snapshot(s) with dependent clones — keep the pre-migrate copy, or sever the clones first.` | Held snapshots or dependent clones prevent discarding the original | Keep the pre-migrate copy, or release the holds / sever the clones |
+| `FATAL: ... does not match ... — nothing was changed on the original; discard the copy and build again.` | The copy failed its checksum verification | The original is untouched; discard the copy and re-run |
+| `FATAL: The rewritten ... (...) will not fit back on ... once the original is removed (... free) — nothing was removed.` | The staging copy's measured size exceeds the space the source pool regains | Nothing was removed; free space on the source pool |
+| `FATAL: The copy-back of ... was interrupted — re-run to resume it.` / `FATAL: The kept copy ... was interrupted — re-run to resume it.` / `FATAL: Sending ... back to ... was interrupted — re-run to resume it.` | A replication stopped with status 8; the destination keeps its receive resume token | Re-run the dialog's Migrate action; the receive resumes from its token |
+| `FATAL: The copy-back of ... failed — fix the cause named above, then run again.` (same form for the kept copy and for a rollback's copy-back) | A replication failed for another reason; the engine logged the cause | Fix the cause, then run again; the next run starts that copy over |
+| `WARN: The staging copy ... is intact; re-run to continue.` / `WARN: ... is intact; re-run to continue.` | The copy that holds the data survived a stopped copy-back | Informational; re-run to continue |
+| `FATAL: Could not restore mountpoint on ... — re-run to finish.` / `FATAL: Could not restore canmount on ... — re-run to finish.` | The swapped-in copy did not take a recorded mount setting | Re-run the dialog's Migrate action; the tail resumes without sending data again |
+| `FATAL: The original ... was already removed — finish the migration or roll back instead of discarding.` | Discard was asked for a migration whose original is gone: the copy is the data | Finish or roll back |
+| `FATAL: ... is gone and ... is the only copy of the data — finish or roll back instead of discarding.` | Discard would leave no complete copy | Finish or roll back |
+| `FATAL: ... is gone or incomplete and no migration state exists — nothing was touched.` | The original is gone or an interrupted receive, and no state file names the way on | Nothing ran; inspect the dataset on the Datasets tab |
+| `FATAL: The copy of ... is not verified (phase: ...)` / `FATAL: The staging copy of ... is not verified (phase: ...) — discard it and build again.` | Finish was asked for before the copy was verified | Discard the copy and build again |
+| `FATAL: Could not unmount ... — processes are using it; unmount it on the Datasets page and re-run.` | A mounted filesystem in use cannot be swapped; the LUN is put back | Unmount it on the Datasets page and re-run |
+| `FATAL: Could not load the key for ... from ...` | The copy-back's key did not load from the recorded location | Fix the key location, then re-run |
+| `FATAL: lib/paths.sh did not load; the state directory is unknown.` | The engine's bootstrap found no path layout | The install is incomplete; reinstall |
+| `FATAL: Could not rename ... to ... — re-run to finish.` | The swap stopped between two renames | Re-run the dialog's Migrate action to finish |
+| `WARN: Could not remove the staging copy ...` | The staging copy survived the cleanup | Remove it on the Datasets tab |
+| `INFO: ✓ ... rewritten (...; block size ... → ...).` | The migration completed | Informational |
 
 ### [backup_page](../commands-and-modules/python-modules.md#backup_pagepy)
 
@@ -2173,6 +2205,26 @@ GUI Migrate Pool wizard (storage host only): copy, catch-up, and destructive pha
 | `WARN: iSCSI LUN re-registration for '...' failed (rc=...)` | The repair step exited non-zero | Refresh; the Proxmox offer still follows |
 | `INFO: iSCSI LUNs re-registered for '...'` | The repair step succeeded for an iSCSI-managed pool | Refresh; the Proxmox offer follows |
 | `INFO: Pool '...' is not enrolled in two-node iSCSI, so VM disks on it are not available over iSCSI. Manual enrollment steps:` | Two-node mode but the pool is not iSCSI-managed | Manual enrollment instructions follow |
+
+### [dataset_migrate_dialogs](../commands-and-modules/python-modules.md#dataset_migrate_dialogspy)
+
+The Migrate dialog's Datasets scope and its executor (storage host only).
+
+| Message prefix | Meaning | Response |
+| -------------- | ------- | -------- |
+| `WARN: Dataset migration is available only on the storage host` | The action was started on the compute host | Start it on the storage host |
+| `WARN: Pool '...' has no datasets to migrate` | The Datasets page's selection belongs to a pool that is not a migration source | Nothing ran |
+| `INFO: Dataset migration starting on ...: ... to rewrite, ... for properties only` | The confirmed plan's shape | Informational |
+| `WARN: cannot migrate the selected datasets: ...` | Another operation holds a dataset lock (the holders are named) | Wait for it to finish, then re-run |
+| `WARN: The copy of ... could not be built (rc=...); nothing was changed on the original` | The build step failed or was refused (the engine's reason precedes) | The original is untouched; fix the cause and re-run |
+| `INFO: The verified copy of ... is left as ...; open Migrate on the dataset to swap it in or discard it` | **Later** was chosen at the swap gate | The copy stays until the next Migrate on the pool offers to finish or discard it |
+| `WARN: The swap of ... stopped mid-way — open Migrate on it to finish, discard, or roll back` | The swap was interrupted; the engine kept its state file | Open Migrate… on the pool to finish, discard, or roll back |
+| `WARN: The discard of ... stopped mid-way — open Migrate on it to finish, discard, or roll back` | A discard was interrupted | Open Migrate… on the pool to retry |
+| `WARN: The swap of ... failed (rc=...); the copy is kept — open Migrate on it to retry or discard it` | The swap was refused (the engine's reason precedes) | Fix the cause, then retry or discard the copy |
+| `INFO: ✓ ... rewritten (... → ...)` | A rewritten dataset was swapped in | Informational |
+| `INFO: Dataset migration finished` | Every dataset had its turn | Informational |
+| `WARN: Select one or more datasets to migrate` | The Datasets page's **Migrate…** was pressed without a dataset selected | Select dataset rows first |
+| `WARN: Select datasets of one pool; Migrate… works per pool — pools selected: ...` | The Datasets page's **Migrate…** was pressed with datasets of more than one pool selected | Select the datasets of one pool |
 
 ### [pool_profile_dialogs](../commands-and-modules/python-modules.md#pool_profile_dialogspy)
 

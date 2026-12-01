@@ -106,14 +106,11 @@ function retain {
     # minimum age), so "Would: Remove" matches what a real run deletes.
     # Not modeled here: lock contention at deletion time, destroy failures,
     # and the interactive confirm for snapshots with no checkagainst
-    # entries. checkagainst's print-once markers (rc-5 table dump,
-    # no-entry, absent-counterpart, and all-counterparts-absent lists) are
-    # cleaned up at exit, like zfsdelsnap's own trap.
+    # entries. checkagainst's print-once markers are cleaned up at exit by
+    # the sweeper zfsdelsnap registers (checkagainst_sweep_print_once_markers
+    # in bin/bashinit), like zfsdelsnap's own.
     if [[ $dryrun != "N" ]]; then
-        append_exit_trap 'rm -f "/tmp/fssalreadyprinted.$PPID" "/tmp/fssalreadyprinted.$$"'
-        append_exit_trap 'rm -f "/tmp/caabsentprinted.$PPID" "/tmp/caabsentprinted.$$"'
-        append_exit_trap 'rm -f "/tmp/canoentryprinted.$PPID" "/tmp/canoentryprinted.$$"'
-        append_exit_trap 'rm -f "/tmp/caallabsentprinted.$PPID" "/tmp/caallabsentprinted.$$"'
+        append_exit_trap 'checkagainst_sweep_print_once_markers'
     fi
 
     local set_save=$-

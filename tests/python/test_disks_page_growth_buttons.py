@@ -84,7 +84,7 @@ def _make_app():
 
 _GROWTH_TOOLTIP = "Pool growth is available only on the storage host"
 _MAINT_TOOLTIP = "Pool maintenance is available only on the storage host"
-_MIGRATE_TOOLTIP = "Pool migration is available only on the storage host"
+_MIGRATE_TOOLTIP = "Migrate is available only on the storage host"
 
 _GROWTH_ATTRS = (
     "_disks_add_vdev_btn",

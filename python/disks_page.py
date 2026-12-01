@@ -1161,7 +1161,7 @@ def update_disks_button_sensitivity(app):
         ("_disks_add_vdev_btn", "Pool growth is available only on the storage host"),
         ("_disks_attach_btn", "Pool growth is available only on the storage host"),
         ("_disks_add_infra_vdev_btn", "Pool growth is available only on the storage host"),
-        ("_disks_migrate_pool_btn", "Pool migration is available only on the storage host"),
+        ("_disks_migrate_pool_btn", "Migrate is available only on the storage host"),
         ("_disks_replace_btn", "Pool maintenance is available only on the storage host"),
     )
     for attr, host_tooltip in growth_attrs:

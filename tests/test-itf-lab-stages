@@ -102,7 +102,9 @@ test_test_pools_recipe_content() {
     ) > /dev/null 2>&1
     local script="$work/guest-pools.sh"
     assert_contains "$(cat "$script")" "parted -s /dev/sdb mklabel gpt"
-    assert_contains "$(cat "$script")" "apt-get install -y parted"
+    # The index is refreshed first: a stale index fails the install.
+    assert_contains "$(cat "$script")" \
+        "apt-get update -qq && apt-get install -y parted zfsutils-linux"
     assert_contains "$(cat "$script")" "udevadm settle --timeout=30"
     assert_contains "$(cat "$script")" \
         "zpool create -f zfstest1 raidz1 /dev/sdb1 /dev/sdb2 /dev/sdb3 /dev/sdb4 /dev/sdb5"
@@ -1322,12 +1324,15 @@ test_single_node_lab_template_and_bare_flags() {
             return 0
         }
         itf_journey_verify_installed() { _calls+="verify; "; return 0; }
-        itf_journey_stage_test_pools() { _calls+="pools; "; return 0; }
+        itf_journey_stage_test_pools() { _calls+="pools:$*; "; return 0; }
         itf_single_node_lab_main j99 --template itf-template-mint \
             --bare-baseline > /dev/null 2>&1
         _calls+="bare-rc=$?; "
         itf_single_node_lab_main j99 > /dev/null 2>&1
         _calls+="default-rc=$?; "
+        itf_single_node_lab_main j99 --template tpl-pve --base cb.invalid \
+            > /dev/null 2>&1
+        _calls+="base-rc=$?; "
         itf_single_node_lab_main j99 --bogus > /dev/null 2>&1
         _calls+="bogus-rc=$?"
         printf '%s' "$_calls" > "$work/calls"
@@ -1338,13 +1343,109 @@ test_single_node_lab_template_and_bare_flags() {
     # Bare baseline: an info step stands in for the installed-state
     # verify (the template carries no product).
     assert_contains "$calls" "info:installed state verified"
-    # The default run keeps the real verify; exactly one verify total.
+    # Every run but the bare one keeps the real verify: two here (the
+    # default and the --base run).
     local n_verify
     n_verify="$(printf '%s' "$calls" | grep -o 'verify;' | wc -l)"
-    assert_equals 1 "$n_verify"
+    assert_equals 2 "$n_verify"
     assert_contains "$calls" "bare-rc=0"
     assert_contains "$calls" "default-rc=0"
+    # --base reaches the clone and the pool disk alike: the disk attaches
+    # on the host that runs the clone; the default stays the first base.
+    assert_contains "$calls" "clone:j99 --template tpl-pve --base cb.invalid; "
+    assert_contains "$calls" "pools:j99 base.invalid 8006 10.0.0.9; "
+    assert_contains "$calls" "pools:j99 cb.invalid 8006 10.0.0.9; "
+    assert_contains "$calls" "base-rc=0"
     assert_contains "$calls" "bogus-rc=2"
+}
+
+test_single_node_lab_option_needs_a_value() {
+    test_start "single-node lab: --template or --base without a value is a usage error, not a clone"
+    local work="$tmp_dir/sn-novalue"
+    mkdir -p "$work"
+    (
+        # shellcheck disable=SC1090
+        source "$ITF_COMMON"
+        ITF_RUN_DIR="$work"
+        _calls=""
+        itf_step() { _calls+="step:$1:$2 "; return 0; }
+        itf_step_start() { _calls+="started; "; }
+        itf_journey_stage_from_template() { _calls+="clone; "; return 0; }
+        itf_single_node_lab_main j99 --template 2> "$work/template.err"
+        _calls+="template-rc=$?; "
+        itf_single_node_lab_main j99 --base "" 2> "$work/base-empty.err"
+        _calls+="base-empty-rc=$?; "
+        itf_single_node_lab_main j99 --bare-baseline --base 2> "$work/base.err"
+        _calls+="base-rc=$?; "
+        printf '%s' "$_calls" > "$work/calls"
+    ) > /dev/null 2>&1
+    assert_equals "template-rc=2; base-empty-rc=2; base-rc=2; " "$(cat "$work/calls")"
+    assert_contains "$(cat "$work/template.err")" \
+        "itf: itf_single_node_lab_main --template needs a value"
+    assert_contains "$(cat "$work/base-empty.err")" \
+        "itf: itf_single_node_lab_main --base needs a value"
+    assert_contains "$(cat "$work/base.err")" \
+        "itf: itf_single_node_lab_main --base needs a value"
+}
+
+test_profile_placement() {
+    test_start "profile placement: one resolver names template, base, and product of every profile"
+    local work="$tmp_dir/profile-placement"
+    mkdir -p "$work"
+    (
+        # shellcheck disable=SC1090
+        source "$ITF_COMMON"
+        ITF_RUN_DIR="$work"
+        unset ITF_STORAGE_BASE
+        # shellcheck disable=SC2034  # site keys the resolver reads
+        ITF_BASE_HOSTS=(sb.invalid cb.invalid)
+        # Each name is a site key the resolver reads; the later re-assignments
+        # exercise its unset-profile branches.
+        # shellcheck disable=SC2034
+        ITF_TEMPLATE_NAME=tpl-storage
+        # shellcheck disable=SC2034
+        ITF_COMPUTE_TEMPLATE_NAME=tpl-pve
+        # shellcheck disable=SC2034
+        ITF_UBUNTU_TEMPLATE_NAME=tpl-ubuntu
+        # shellcheck disable=SC2034
+        ITF_MINT_TEMPLATE_NAME=tpl-mint
+        # shellcheck disable=SC2034
+        ITF_COMPUTE_BASE=cb.other
+        _fails=""
+        itf_step() { [[ "$1" == fail ]] && _fails+="$2|$3 "; return 0; }
+        local profile
+        for profile in storage compute ubuntu mint; do
+            itf_journey_profile_placement "$profile" > "$work/$profile"
+        done
+        itf_journey_profile_placement > "$work/default"
+        # An unknown profile: no output, rc 1, one failed step naming it.
+        itf_journey_profile_placement plan9 > "$work/plan9" 2>&1
+        echo "$?" > "$work/plan9.rc"
+        # shellcheck disable=SC2034
+        ITF_COMPUTE_TEMPLATE_NAME=""
+        itf_journey_profile_placement compute > "$work/compute-unset" 2>&1
+        echo "$?" > "$work/compute-unset.rc"
+        # shellcheck disable=SC2034
+        ITF_COMPUTE_TEMPLATE_NAME=tpl-pve
+        # shellcheck disable=SC2034
+        ITF_COMPUTE_BASE=""
+        itf_journey_profile_placement compute > "$work/compute-nobase" 2>&1
+        echo "$?" > "$work/compute-nobase.rc"
+        printf '%s' "$_fails" > "$work/fails"
+    ) > /dev/null 2>&1
+    assert_equals "tpl-storage sb.invalid installed" "$(cat "$work/storage")"
+    assert_equals "tpl-pve cb.other bare" "$(cat "$work/compute")"
+    assert_equals "tpl-ubuntu sb.invalid bare" "$(cat "$work/ubuntu")"
+    assert_equals "tpl-mint sb.invalid bare" "$(cat "$work/mint")"
+    assert_equals "tpl-storage sb.invalid installed" "$(cat "$work/default")"
+    assert_equals 1 "$(cat "$work/plan9.rc")"
+    assert_equals "" "$(cat "$work/plan9")"
+    assert_equals 1 "$(cat "$work/compute-unset.rc")"
+    assert_equals 1 "$(cat "$work/compute-nobase.rc")"
+    local fails
+    fails="$(cat "$work/fails")"
+    assert_contains "$fails" "unknown profile 'plan9'"
+    assert_equals 3 "$(printf '%s' "$fails" | grep -o 'profile placement' | wc -l)"
 }
 
 test_j05_same_ip_collision_convergence() {
@@ -2386,6 +2487,8 @@ test_encrypted_key_lun_gates_on_config
 test_j05_encrypted_flag_contract
 test_j05_storage_template_routing
 test_single_node_lab_template_and_bare_flags
+test_single_node_lab_option_needs_a_value
+test_profile_placement
 test_j05_same_ip_collision_convergence
 test_two_node_journeys_read_four_field_records
 test_upgrade_relabel_stage_rewrites_release

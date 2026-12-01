@@ -3,12 +3,29 @@
 # Validate that the host environment meets ZFSutilities requirements.
 #
 # Run from the repository root before installation, or from any directory
-# after installation. Must be run as root.
+# after installation. Must be run as root; --help and --list-prerequisites
+# are the exceptions.
 #
 # Modes:
 #   --single-node      Check only prerequisites needed for single-node operation
 #   --two-node         Check prerequisites for two-node (storage+compute) operation
 #   --list-failures    Print machine-readable failures and exit
+#   --list-prerequisites
+#                      Print every prerequisite the installers look for and
+#                      exit without probing the host (see below); cannot be
+#                      combined with --list-failures
+#
+# --list-prerequisites prints one line per prerequisite in check order:
+#
+#     <category>|<kind>|<name>|<package>
+#
+# category is core, gui, or docs, plus two-node when --two-node is given.
+# kind is command, apt-package, python-module, systemd-service,
+# kernel-module, or pip-package. name and package are the fields
+# --list-failures reports for the same check. The listing probes no
+# root-only state; one name follows the host — the kernel-headers package
+# carries its dpkg architecture. The listing feeds GitHub's dependency
+# graph (share/dev/dependency-graph-snapshot.py).
 #
 # Categories checked:
 #   core     — bash, zfs, zpool, pv, python3 (transfer pacing via
@@ -31,14 +48,13 @@
 
 set -euo pipefail
 
-[[ $EUID -eq 0 ]] || { echo "✗ ERROR: Must run as root (use sudo)" >&2; exit 1; }
-
 # ------------------------------------------------------------------
 # Argument parsing
 # ------------------------------------------------------------------
 
 check_mode=""
 list_failures=""
+list_prerequisites=""
 
 for arg in "$@"; do
     case "$arg" in
@@ -51,17 +67,31 @@ for arg in "$@"; do
         --list-failures)
             list_failures="Y"
             ;;
+        --list-prerequisites)
+            list_prerequisites="Y"
+            ;;
         --help|-h)
-            echo "Usage: $0 [--single-node|--two-node] [--list-failures]"
+            echo "Usage: $0 [--single-node|--two-node] [--list-failures|--list-prerequisites]"
             exit 0
             ;;
         *)
             echo "✗ ERROR: Unknown argument: $arg" >&2
-            echo "Usage: $0 [--single-node|--two-node] [--list-failures]" >&2
+            echo "Usage: $0 [--single-node|--two-node] [--list-failures|--list-prerequisites]" >&2
             exit 1
             ;;
     esac
 done
+
+# The two machine-readable listings answer different questions and are
+# never combined.
+if [[ -n "$list_prerequisites" && -n "$list_failures" ]]; then
+    echo "✗ ERROR: --list-prerequisites cannot be combined with --list-failures" >&2
+    exit 1
+fi
+
+# Every mode except the static listing probes root-only state.
+[[ -n "$list_prerequisites" || $EUID -eq 0 ]] \
+    || { echo "✗ ERROR: Must run as root (use sudo)" >&2; exit 1; }
 
 # ------------------------------------------------------------------
 # Helpers
@@ -77,8 +107,31 @@ fail_names=()
 fail_pkgs=()
 fail_msgs=()
 
+# --list-prerequisites collects one category|kind|name|package line per
+# prerequisite here, in check order.
+prereq_rows=()
+
+record_prereq() {
+    prereq_rows+=("$1|$2|$3|$4")
+}
+
+# True when neither machine-readable listing is on, so section headers and
+# informational notes may print.
+output_allowed() {
+    [[ -z "$list_failures" && -z "$list_prerequisites" ]]
+}
+
+# The Debian remediation for a missing ZFS kernel module: the architecture
+# meta package (see the kernel-module check below). When dpkg cannot name
+# the architecture, the name is left for the operator to complete.
+zfs_headers_pkg() {
+    local arch
+    arch=$(dpkg --print-architecture 2>/dev/null) || arch=""
+    echo "linux-headers-${arch:-<architecture>}"
+}
+
 pass() {
-    if [[ -z "$list_failures" ]]; then
+    if output_allowed; then
         echo "  ✓ $1"
     fi
     ((++pass_count))
@@ -95,7 +148,7 @@ fail() {
     fail_pkgs+=("$package")
     fail_msgs+=("$message")
 
-    if [[ -z "$list_failures" ]]; then
+    if output_allowed; then
         if [[ -n "$package" ]]; then
             echo "  ✗ $name — $message (install: $package)"
         else
@@ -106,7 +159,7 @@ fail() {
 }
 
 warn() {
-    if [[ -z "$list_failures" ]]; then
+    if output_allowed; then
         # Multi-argument calls join with single spaces, like log_msg.
         echo "  ⚠ $*"
     fi
@@ -117,6 +170,10 @@ check_cmd() {
     local category="$1"
     local name="$2"
     local package="${3:-$name}"
+    if [[ -n "$list_prerequisites" ]]; then
+        record_prereq "$category" "command" "$name" "$package"
+        return 0
+    fi
     if command -v "$name" >/dev/null 2>&1; then
         pass "$name"
     else
@@ -126,6 +183,10 @@ check_cmd() {
 
 check_python_module() {
     local mod="$1"
+    if [[ -n "$list_prerequisites" ]]; then
+        record_prereq "gui" "python-module" "python3 module: $mod" "python3-$mod"
+        return 0
+    fi
     if python3 -c "import ${mod}" >/dev/null 2>&1; then
         pass "python3 module: $mod"
     else
@@ -136,6 +197,10 @@ check_python_module() {
 check_apt_pkg() {
     local category="$1"
     local pkg="$2"
+    if [[ -n "$list_prerequisites" ]]; then
+        record_prereq "$category" "apt-package" "$pkg" "$pkg"
+        return 0
+    fi
     if dpkg -l "$pkg" 2>/dev/null | grep -q "^ii"; then
         pass "$pkg"
     else
@@ -147,6 +212,10 @@ check_systemd_service() {
     local category="$1"
     local name="$2"
     local package="${3:-$name}"
+    if [[ -n "$list_prerequisites" ]]; then
+        record_prereq "$category" "systemd-service" "$name" "$package"
+        return 0
+    fi
     if systemctl cat "$name" >/dev/null 2>&1; then
         pass "$name"
     else
@@ -170,7 +239,7 @@ check_mkdocs_version() {
 # Core ZFS utilities
 # ------------------------------------------------------------------
 
-if [[ -z "$list_failures" ]]; then
+if output_allowed; then
     echo "=== Core ZFS Utilities ==="
 fi
 check_cmd "core" "bash" "bash"
@@ -186,7 +255,7 @@ check_cmd "core" "smartctl" "smartmontools"
 # install hints above would dead-end at "no installation candidate".
 # Probe apt only when the ZFS tools are actually missing — the note is
 # informational and never changes the check outcome.
-if [[ -z "$list_failures" ]] && command -v apt-cache >/dev/null 2>&1; then
+if output_allowed && command -v apt-cache >/dev/null 2>&1; then
     for _pkg in "${fail_pkgs[@]}"; do
         [[ "$_pkg" == "zfsutils-linux" ]] || continue
         _cand=$(apt-cache policy zfsutils-linux 2>/dev/null | awk '/^ *Candidate:/{print $2}')
@@ -216,16 +285,25 @@ fi
 # module goes missing until this check catches it after the fact
 # (proven live on the ITF storage template: a 6.12.111 → 6.12.116
 # upgrade rebooted with "Module zfs not found", 2026-11-10).
-if command -v modinfo >/dev/null 2>&1; then
+if [[ -n "$list_prerequisites" ]]; then
+    # The listing is machine-readable: an incomplete name is refused, not
+    # submitted to the dependency graph.
+    headers_pkg=$(zfs_headers_pkg)
+    if [[ "$headers_pkg" == *"<"* ]]; then
+        echo "✗ ERROR: dpkg cannot name this host's architecture; the" \
+             "kernel-headers package is unknown" >&2
+        exit 1
+    fi
+    record_prereq "core" "kernel-module" "zfs-kernel-module" "$headers_pkg"
+elif command -v modinfo >/dev/null 2>&1; then
     if modinfo zfs >/dev/null 2>&1; then
         pass "zfs-kernel-module"
     else
-        fail "core" "zfs-kernel-module" \
-             "linux-headers-$(dpkg --print-architecture 2>/dev/null || echo amd64)" \
+        fail "core" "zfs-kernel-module" "$(zfs_headers_pkg)" \
              "kernel module not built (zfs-dkms needs the matching headers)"
     fi
 fi
-if [[ -z "$list_failures" ]]; then
+if output_allowed; then
     echo ""
 fi
 
@@ -233,16 +311,20 @@ fi
 # Proxmox
 # ------------------------------------------------------------------
 
-if [[ -z "$list_failures" ]]; then
+if output_allowed; then
     echo "=== Proxmox VE / VM tools ==="
 fi
-if command -v pveversion >/dev/null 2>&1; then
-    pass "pveversion: $(pveversion 2>/dev/null || true)"
-else
-    warn "pveversion not found — Proxmox VE is required only on a two-node compute host;" \
-         "optional on single-node and two-node storage hosts"
+# pveversion is a warn-only probe on some hosts and a hard requirement only
+# on a two-node compute host, so it names no package the installers install.
+if [[ -z "$list_prerequisites" ]]; then
+    if command -v pveversion >/dev/null 2>&1; then
+        pass "pveversion: $(pveversion 2>/dev/null || true)"
+    else
+        warn "pveversion not found — Proxmox VE is required only on a two-node compute host;" \
+             "optional on single-node and two-node storage hosts"
+    fi
 fi
-if [[ -z "$list_failures" ]]; then
+if output_allowed; then
     echo ""
 fi
 
@@ -250,7 +332,7 @@ fi
 # GTK GUI
 # ------------------------------------------------------------------
 
-if [[ -z "$list_failures" ]]; then
+if output_allowed; then
     echo "=== GTK GUI ==="
 fi
 # python3 itself is a core prerequisite (transfer pacing); the GUI section
@@ -281,12 +363,15 @@ check_python_module matplotlib
 check_python_module cairo
 check_apt_pkg "gui" "python3-gi-cairo"
 
-if [[ -n "${DISPLAY:-}" ]]; then
-    pass "DISPLAY=$DISPLAY"
-else
-    warn "DISPLAY not set — GUI requires an X11 or Wayland session"
+# DISPLAY is a session fact, not a package; it is not part of the listing.
+if [[ -z "$list_prerequisites" ]]; then
+    if [[ -n "${DISPLAY:-}" ]]; then
+        pass "DISPLAY=$DISPLAY"
+    else
+        warn "DISPLAY not set — GUI requires an X11 or Wayland session"
+    fi
 fi
-if [[ -z "$list_failures" ]]; then
+if output_allowed; then
     echo ""
 fi
 
@@ -295,7 +380,7 @@ fi
 # ------------------------------------------------------------------
 
 if [[ "$check_mode" == "two-node" ]]; then
-    if [[ -z "$list_failures" ]]; then
+    if output_allowed; then
         echo "=== Two-Node ==="
     fi
     check_cmd "two-node" "ssh" "openssh-client"
@@ -311,7 +396,8 @@ if [[ "$check_mode" == "two-node" ]]; then
     # them); they read only file mtimes, the manifest, and zfs listings,
     # and skip quietly when the tools are absent.
     _iscsi_lib=""
-    if command -v realpath >/dev/null 2>&1 && command -v dirname >/dev/null 2>&1; then
+    if [[ -z "$list_prerequisites" ]] \
+        && command -v realpath >/dev/null 2>&1 && command -v dirname >/dev/null 2>&1; then
         _iscsi_lib="$(dirname "$(realpath "${BASH_SOURCE[0]}")")/../lib/iscsi-lib.sh"
     fi
     if [[ -f "$_iscsi_lib" ]]; then
@@ -350,7 +436,7 @@ if [[ "$check_mode" == "two-node" ]]; then
         fi
         unset _iscsi_lib _finding
     fi
-    if [[ -z "$list_failures" ]]; then
+    if output_allowed; then
         echo ""
     fi
 fi
@@ -359,15 +445,20 @@ fi
 # Documentation
 # ------------------------------------------------------------------
 
-if [[ -z "$list_failures" ]]; then
+if output_allowed; then
     echo "=== Documentation ==="
 fi
 check_cmd "docs" "pip3" "python3-pip"
 # apt carries no mkdocs/mkdocs-material packages — the installer's
 # doc-server step pip-installs them after this gate, so absence here is
 # informational.  mkdocs >= 2 remains a hard failure: MkDocs 2.x is
-# incompatible with this project.
-if command -v mkdocs >/dev/null 2>&1; then
+# incompatible with this project.  Both are prerequisites the installer
+# ensures, so the listing names each with the package the installer
+# installs (mkdocs pinned below 2).
+if [[ -n "$list_prerequisites" ]]; then
+    record_prereq "docs" "pip-package" "mkdocs" "mkdocs<2"
+    record_prereq "docs" "pip-package" "mkdocs-material" "mkdocs-material"
+elif command -v mkdocs >/dev/null 2>&1; then
     if check_mkdocs_version; then
         pass "mkdocs"
     else
@@ -378,14 +469,23 @@ else
     warn "mkdocs not installed — the installer's documentation-server step" \
         "installs it (pip 'mkdocs<2')"
 fi
-if python3 -c "import material" >/dev/null 2>&1; then
+if [[ -z "$list_prerequisites" ]] && python3 -c "import material" >/dev/null 2>&1; then
     pass "mkdocs-material"
-else
+elif [[ -z "$list_prerequisites" ]]; then
     warn "mkdocs-material not installed — the installer's documentation-server" \
         "step installs it (pip)"
 fi
-if [[ -z "$list_failures" ]]; then
+if output_allowed; then
     echo ""
+fi
+
+# ------------------------------------------------------------------
+# Machine-readable prerequisite list
+# ------------------------------------------------------------------
+
+if [[ -n "$list_prerequisites" ]]; then
+    ((${#prereq_rows[@]})) && printf '%s\n' "${prereq_rows[@]}"
+    exit 0
 fi
 
 # ------------------------------------------------------------------

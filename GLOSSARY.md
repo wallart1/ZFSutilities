@@ -273,6 +273,21 @@ lib/ python/ docs/ share/ VERSION` only, so a repo-root file
 (README.md) can never be the deleted file, while a docs/ file can. The
 upgrade ITF journeys exercise the classification live.
 
+## dependency graph
+
+GitHub's list of everything a repository depends on, shown under
+**Insights → Dependency graph**. GitHub reads package manifests by itself
+(here: `requirements-dev.txt` and the workflow files). Anything else, such
+as the OS packages the installers require, reaches the graph only through
+GitHub's dependency-submission API. See `docs/docs/developer-guide/dependency-graph.md`.
+
+## dependency snapshot
+
+The JSON document the dependency-submission API accepts: one named group of
+packages per manifest, each with a package URL. `.github/workflows/dependency-graph.yml`
+builds one from `check-prerequisites --list-prerequisites` on every push to
+`main` and submits it, so the newest snapshot replaces the previous one.
+
 ## dp module identity
 
 A debugging phrase from the 2026-10-31 CI flake investigation. `dp` is
@@ -441,6 +456,16 @@ tags it finds into deliberate holds (never released by the tooling) and
 `.send-*` cancelled-transfer leftovers (safe to release on
 confirmation).
 
+## holding pool
+
+An imported pool that lends space to a migration without becoming the
+destination. Pool migration copies a pool into a reserved namespace on the
+holding pool, destroys and rebuilds the source pool, then copies back and
+removes the namespace. Dataset migration uses one when the source pool
+cannot hold a copy beside the original: the reblocking copy is built on
+the holding pool, and once verified it is sent back after the original is
+removed. The holding pool keeps its own name and datasets throughout.
+
 ## idiom
 
 A recurring, recognized code pattern that other work reuses by
@@ -450,6 +475,16 @@ way that existing surface does" — the named page is the reference
 implementation. House style now uses the word sparingly in agent
 reports (name the pattern plainly instead), but the developer docs
 still use it freely.
+
+## incomplete dataset
+
+The dataset a resumable `zfs receive` (`-s`) leaves behind when its
+stream stops: it exists under the destination's name, holds the data
+received so far, and carries a [resume token](#resume-token). A dataset
+migration's re-run resumes an interrupted copy-back from it. While the
+original is gone, the [staging copy](#staging-copy) is the only complete
+data, so the migration can then be finished or rolled back, but not
+discarded.
 
 ## input hold
 
@@ -628,9 +663,12 @@ a variable, or a tiny file that says "this happened", "wait here", or
 - **Input-hold markers.** The `ZFSU-INPUT-REQ` and `ZFSU-INPUT-ACK`
   lines a prompt prints, which the GUI's job runner turns into a
   question dialog (see [input hold](#input-hold)).
-- **Print-once markers.** A tiny file under `/tmp` that a script drops
-  after logging a note, so a message that would repeat for every
-  snapshot is logged once per run. An exit trap removes the file.
+- **Print-once markers.** A tiny file in the [run dir](#run-dir) (the
+  `checkagainst` subfolder) that a script drops after logging a note, so
+  a message that would repeat for every snapshot is logged once per run.
+  An exit trap removes the file. They live there, not in `/tmp`, because
+  the scripts run as root and must not read a file another user could
+  plant.
 - **Snapshot-name markers.** The reservation files in the
   [run dir](#run-dir) (`nextsnap_*`) that record the snapshot name an
   interrupted run can reuse.
@@ -662,6 +700,23 @@ prerequisite checker remediates a missing ZFS kernel module with
 kernel's headers: the meta tracks every future kernel, so a routine
 `apt full-upgrade` lands the new kernel's headers automatically and
 `zfs-dkms` rebuilds the module on its own.
+
+## migration phase
+
+The step a dataset migration has reached, as its state file records it:
+`building`, `staged`, `tearing_down`, `source_removed`, `swapped`. The
+recovery choices follow from it: the copy can be finished once it is
+verified (`staged` onward), and discarded only while the original dataset
+is intact.
+
+## migration snapshot
+
+The snapshot a Migrate action takes on a dataset before copying it. A
+rewritten copy must match this snapshot exactly, so the engine refuses to
+swap in a copy when the dataset was written since the snapshot. Pool
+migration takes a second one, named with a `-cutover` suffix, to catch up
+writes made during the copy. Migration snapshots are never pruned by
+retention.
 
 ## mock
 
@@ -712,6 +767,13 @@ verified against that file's steps, not against a summary or memory.
 Distinguished from a mock (which fakes a dependency for testing): an
 oracle defines truth for a verification.
 
+## package URL (purl)
+
+A standard way to name a package from any ecosystem in one string:
+`pkg:<type>/<name>`. `pkg:deb/debian/pv` is the Debian package `pv`;
+`pkg:pypi/pytest` is the PyPI package `pytest`. A version after `@` is
+optional. The dependency snapshot carries package URLs.
+
 ## Phase-4 precedent
 
 Report shorthand for citing an earlier campaign phase that already
@@ -748,6 +810,16 @@ bound method serializes fine under the classic **fork** start method
 target must pickle). Python 3.14 made forkserver the default, which is
 why several suites now pin the fork start context explicitly — the
 pickling constraint is about the process model, not the test logic.
+
+## pre-migrate copy
+
+The original dataset after a dataset migration's copy is swapped in. It is
+discarded by default, which frees its space; its snapshots go with it.
+When kept, it is renamed `<dataset>-replaced` beside the rewritten dataset
+(in place) or kept as a replica on the holding pool, snapshots included.
+The rewritten dataset itself carries no snapshots, so keeping the
+pre-migrate copy is the only way a dataset migration preserves snapshot
+history.
 
 ## print-once marker
 
@@ -1071,6 +1143,13 @@ the 30 s default). With reuse plus the batched probe
 (`dashboard_page._probe_remote_host`), a refresh rides one existing
 connection and the poll becomes invisible in the remote journal.
 
+## staging copy
+
+The copy a dataset migration builds on a holding pool. It already holds
+the data in the profile's block size. After the original is removed from
+the source pool, the staging copy is sent back by `zfs send | zfs receive`
+and becomes the rewritten dataset; the staging copy itself is removed.
+
 ## state dir
 
 The product's persistent runtime-state directory (`/var/lib/zfsutilities`
@@ -1122,6 +1201,14 @@ guests with no /dev/kvm passthrough, so every lab VM boots under TCG
 ("a TCG boot", `kvm=0`): much slower than KVM but faithful, which is
 why lab boot proofs are timed generously and judged by behavior, not
 speed.
+
+## test lock directory
+
+The temporary directory the Python test batch binds its advisory and
+dataset locks to, so no test touches the host's real lock directory or a
+lock held by a live instance. Each pytest-xdist worker gets one of its
+own: workers sharing a directory contend on the fixture names of tests
+that take a real lock.
 
 ## TPG
 

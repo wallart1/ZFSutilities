@@ -40,8 +40,17 @@ export ZFSUTILITIES_DISABLE_MIGRATION=1
 : "${SNAPNAME_RESERVED:=$ZFSUTILITIES_LOCK_DIR/.snapname.reserved}"
 export ZFSUTILITIES_LOCK_DIR ZFSLOCK_DIR SNAPNAME_LOCK SNAPNAME_RESERVED
 
+# Keep checkagainst's print-once markers off the production run dir
+# (/run/zfsutilities/checkagainst, root-owned) — test runs must never write
+# there. Suites that need their own location still export the variable.
+: "${ZFSUTILITIES_CHECKAGAINST_MARKER_DIR:=/tmp/zfsutilities-test-camarkers-$$}"
+export ZFSUTILITIES_CHECKAGAINST_MARKER_DIR
+mkdir -p "$ZFSUTILITIES_CHECKAGAINST_MARKER_DIR"
+
 source "$mydir/bin/bashinit"
 bashinit
+# shellcheck disable=SC2016
+append_exit_trap 'rm -rf "$ZFSUTILITIES_CHECKAGAINST_MARKER_DIR"'
 
 source "$mydir/bin/rootcheck"
 rootcheck() { true; }   # Tests do not require root.
@@ -126,7 +135,16 @@ clear_test_log_file() {
 # Test Counters and Colors
 # =============================================================================
 
+# Space-padded list of the test_* names this library defines; filled in by
+# the last line of the library.
+_TESTLIB_HELPER_FUNCS=""
+
 TESTS_RUN=0
+# Names passed to test_start, in call order. test_summary compares them with
+# the suite's defined test_* functions: a name in the bootstrap list that has
+# no function prints "command not found" and otherwise drops one test
+# silently from a passing suite.
+_TEST_STARTED=()
 TESTS_PASSED=0
 TESTS_FAILED=0
 TESTS_SKIPPED=0
@@ -144,6 +162,8 @@ NC='\033[0m'
 test_start() {
     ((TESTS_RUN++))
     _CURRENT_TEST_NAME="$1"
+    # Keyed by the calling test function's name, not the label.
+    [[ -n "${FUNCNAME[1]:-}" ]] && _TEST_STARTED+=("${FUNCNAME[1]}")
     _CURRENT_TEST_COUNTED=0
     _CURRENT_TEST_FAILED=0
     _CURRENT_TEST_GOLDEN_UPDATED=""
@@ -1150,6 +1170,29 @@ test_summary() {
     [[ $TESTS_SKIPPED -gt 0 ]] && echo -e "  Skipped: ${YELLOW}$TESTS_SKIPPED${NC}" || true
     [[ $TESTS_UPDATED -gt 0 ]] && echo "  Updated: $TESTS_UPDATED" || true
     echo ""
+    # Every test_* function the suite defines must have run. The test_*
+    # helpers this library defines are not suite tests.
+    local -A _test_seen=()
+    local _test_name _test_unrun=()
+    for _test_name in "${_TEST_STARTED[@]}"; do
+        _test_seen[$_test_name]=1
+    done
+    # No `while read`: a suite may leave a mocked read() behind that
+    # answers success forever, and the loop would never end.
+    local _test_defined
+    _test_defined=$(declare -F | awk '$3 ~ /^test_/ {print $3}')
+    for _test_name in $_test_defined; do
+        if [[ "$_TESTLIB_HELPER_FUNCS" == *" $_test_name "* ]]; then
+            continue
+        fi
+        if [[ -z "${_test_seen[$_test_name]:-}" ]]; then
+            _test_unrun+=("$_test_name")
+        fi
+    done
+    if [[ ${#_test_unrun[@]} -gt 0 ]]; then
+        echo -e "${RED}Defined but never run: ${_test_unrun[*]}${NC}"
+        TESTS_FAILED=$((TESTS_FAILED + ${#_test_unrun[@]}))
+    fi
     local rc=0
     if [[ $TESTS_FAILED -eq 0 ]]; then
         echo -e "${GREEN}All tests passed!${NC}"
@@ -1163,3 +1206,8 @@ test_summary() {
     _TEST_SUMMARY_RC=$rc
     return $rc
 }
+
+# Every test_* function defined so far is this library's own; recorded last so
+# that test_summary is included. A space-padded string: a sourced library
+# cannot reliably fill an array through a process substitution.
+_TESTLIB_HELPER_FUNCS=" $(declare -F | awk '$3 ~ /^test_/ {print $3}' | tr '\n' ' ')"

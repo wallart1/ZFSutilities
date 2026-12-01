@@ -74,6 +74,11 @@ mock_count() { cat "$_MOCK_DIR/$1.log" 2>/dev/null | grep -c . || true; }
 
 declare -A _mock_zfs_get_values=()
 declare -A _mock_zfs_list_values=()
+
+# The VM-reference gather resolves the compute host's installed script before
+# its (mocked) ssh; node-lib is not sourced here, so name the resolver.
+# Tests that feed the gather set ISCSI_DETECT_VM_REFS_FILE instead.
+remote_zfsutility_script() { return 1; }
 _mock_zfs_holds=""
 _mock_qm_status=""
 _mock_fuser_out=""

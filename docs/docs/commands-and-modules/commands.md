@@ -156,8 +156,10 @@ layout on every online pool and the pre-restore staging directory.
 Validate that the host environment meets ZFSutilities requirements.
 
 ```bash
-sudo check-prerequisites [--single-node|--two-node] [--list-failures]
+sudo check-prerequisites [--single-node|--two-node] [--list-failures | --list-prerequisites]
 ```
+
+The `--list-prerequisites` mode needs no `sudo`.
 
 **Arguments:**
 
@@ -166,6 +168,7 @@ sudo check-prerequisites [--single-node|--two-node] [--list-failures]
 | `--single-node`   | Check only prerequisites needed for single-node operation    |
 | `--two-node`      | Check prerequisites for two-node (storage+compute) operation |
 | `--list-failures` | Print machine-readable failures and exit                     |
+| `--list-prerequisites` | Print every prerequisite the installers look for, one `category\|kind\|name\|package` line each, and exit without probing the host; needs no root. Combine with `--two-node` to include the two-node prerequisites. Cannot be combined with `--list-failures` |
 
 **Globals:** none.
 
@@ -202,6 +205,15 @@ probe (`modinfo zfs`) also verifies the ZFS kernel module is built — on Debian
 `zfs-dkms` builds it only when the matching kernel headers are installed, so a
 missing module is remediated with the `linux-headers-<architecture>` meta
 package, which tracks every new kernel.
+
+`--list-prerequisites` answers a different question: not "what is missing
+here" but "what do the installers look for". The listing probes no
+root-only state and needs no root; it is the same on every host except the
+kernel-headers package, which carries the host's dpkg architecture.
+`.github/workflows/dependency-graph.yml` feeds it to GitHub's dependency
+graph through `share/dev/dependency-graph-snapshot.py`;
+the developer guide's [Dependency Graph](../developer-guide/dependency-graph.md)
+page describes the route.
 
 **Called modules:** `lib/iscsi-lib.sh` — only its read-only restore-time
 detectors, and only in `--two-node` mode (sourced with
@@ -1979,7 +1991,7 @@ without deleting them.
 ### `zfs-migrate-send`
 
 One-shot replication copy for the Migrate Pool data-transfer steps (see the
-[GTK GUI Migrate Pool](../user-guide/gtk-gui.md#migrate-pool) reference). Sends
+[GTK GUI Migrate](../user-guide/gtk-gui.md#migrate-pool) reference, Whole pool scope). Sends
 one pre-created migration snapshot as a single `zfs send -Rw` stream and
 receives it with `zfs receive -u -F -s -v`, resuming from a receive resume
 token when the destination already has one. `-v` logs each dataset as it is
@@ -2048,6 +2060,95 @@ the incremental pair (`zfs send -nPRw -I`) as well.
 | ---- | ----------------------------------------------------------------------------- |
 | `0`  | Transfer (or resume) completed successfully                                   |
 | `8`  | Transfer failed — re-run the calling operation (`$restart_hint`: Migrate Pool from the wizard, sever-vm-clone for severance) to resume from the receive resume token |
+
+---
+
+### `zfs-migrate-dataset`
+
+Dataset-scope engine for the Migrate dialog (see the
+[GTK GUI Migrate](../user-guide/gtk-gui.md#selected-datasets) reference,
+Selected datasets scope). It rewrites one dataset — a volume or a
+filesystem — so a dataset profile applies to the data itself. `zfs set`
+governs future writes only, `zfs send`/`receive` carries existing blocks
+unchanged, and `zfs rewrite` keeps every block's size. Putting existing
+data into a new `volblocksize` or `recordsize` therefore means a freshly
+created dataset plus a copy. The Python GUI invokes it through a `bash -c`
+wrapper built by `build_dataset_migrate_command()`; each action runs as its
+own step and takes its own dataset locks.
+
+```bash
+sourcefs=tank/proxmox/vm-100-disk-0 destfs=tank/proxmox/vm-100-disk-0-migrating \
+    snapname=migrate-… migrate_action=build blocksize=64K zfs-migrate-dataset
+```
+
+**Actions (`$migrate_action`):**
+
+| Action     | What it does                                                                                                                                                                                                                                                      |
+| ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `build`    | Snapshot the source, create the copy with the profile applied (target block size, replayed local properties, profile properties), copy, and verify. Nothing destructive runs. A volume is device-copied from the snapshot device and sha256-verified; a filesystem is copied file by file from its `.zfs/snapshot` directory and checksum-verified. |
+| `swap`     | In place: replace the original with the verified copy. The original is destroyed or renamed to the kept name.                                                                                                                                                    |
+| `rebuild`  | Via a holding pool: remove the original, send the verified staging copy back into the freed space, and clean up.                                                                                                                                                  |
+| `discard`  | Remove the copy and the migration snapshot. The original is untouched, and a swap that stopped after taking it out of service is undone (the LUN is re-exported, the filesystem remounted). Refused once the original was removed.                             |
+| `rollback` | Put a kept pre-migrate copy back under the original name and remove the rewrite.                                                                                                                                                                                  |
+
+Two routes fit the copy. **In place** builds the replacement beside the
+original in the same pool, which needs room for both. **Via a holding pool**
+builds the staging copy on another pool; once that copy is verified, the
+original is removed and the staging copy returns by a normal, resumable
+`zfs send | zfs receive`. The pre-migrate copy (`$old_policy`) is discarded
+after the swap or kept: in place it is renamed to `<dataset>-replaced`; via
+a holding pool the original is first replicated to
+`<holding>/migrate_<pool>_datasets/<dataset path>-replaced`, snapshots
+included.
+
+Before any teardown the engine writes a state file for the dataset under
+`ZFSUTILITIES_STATE_DIR/migrate-dataset/`. It records the phase — `building`,
+`staged`, `tearing_down`, `source_removed`, `swapped` — and a migration that
+stopped resumes from it when the dialog's Migrate action runs again:
+
+- **Finish** is possible from the `staged` phase on. A copy still being
+  built is not verified and can only be discarded.
+- A copy-back from a holding pool that was interrupted leaves an incomplete
+  dataset carrying a receive resume token; the re-run resumes that receive.
+  Once the copy-back is complete only the finishing steps remain, and the
+  re-run sends no data again.
+- **Discard** is possible only while the original dataset is intact, and
+  only when a complete copy would remain. Once the original was removed the
+  copy is the data, and the ways on are Finish or Roll back.
+- **Roll back** needs a kept pre-migrate copy.
+
+A rewrite carries no snapshot history: snapshots survive only on a kept
+pre-migrate copy. Encrypted datasets are supported — the copy is created
+encrypted, so a device copy writes ciphertext as it lands. A build judges
+the room for a copy by its data (or its reservation when that is larger)
+plus ten percent headroom, the same margin the dialog judges by.
+
+**Arguments:** none (variables are assigned by the caller).
+
+**Globals:**
+
+| Variable                | Role                                                                                     |
+| ----------------------- | ---------------------------------------------------------------------------------------- |
+| `$sourcefs`             | Dataset to migrate (required; a volume or filesystem without children)                   |
+| `$migrate_action`       | One of the actions above (required)                                                      |
+| `$destfs`               | The replacement (`<sourcefs>-migrating`) or the staging copy on the holding pool         |
+| `$snapname`             | Bare migration snapshot name, no leading `@` (required)                                  |
+| `$blocksize`            | Target `volblocksize` or `recordsize` a build writes (required for `build`)              |
+| `$profile_props`        | Space-separated `property=value` words applied to the copy before its data is written     |
+| `$old_policy`           | `discard` (default) or `keep` — what happens to the pre-migrate copy                    |
+| `$keptfs`               | Where the pre-migrate copy ends under `keep`                                             |
+| `$holding_pool`         | Empty = in place; otherwise the holding pool name                                        |
+| `$transfer_rate_limit`  | Optional rate limit (e.g. `100m`); empty = unlimited                                     |
+| `$restart_hint`         | Operation named in the copy-back's remediation text                                      |
+| `$discard_kept`         | `discard` only: `Y` also removes the kept copy                                           |
+
+**Return codes:**
+
+| Code | Meaning                                                                                                   |
+| ---- | --------------------------------------------------------------------------------------------------------- |
+| `0`  | Action completed successfully                                                                             |
+| `1`  | Refused or failed; nothing destructive ran (the copy, when one exists, is left for the recovery dialog)    |
+| `2`  | Stopped mid-swap; the state file is kept — re-run the dialog's Migrate action to finish, discard, or roll back |
 
 ---
 

@@ -766,8 +766,8 @@ def _guest_fs_findings(sample, ds, short, volblock):
             f"probed guest filesystems on {short} use blocks below the "
             f"{format_blocksize(volblock)} volblocksize: {listing}{more}",
             "each guest block write becomes a partial volblock write (read-modify-write); "
-            "volblocksize is fixed at creation — size future zvols, or move-vm-disk "
-            "targets, at the guest filesystem's block size",
+            "volblocksize is fixed at creation — size future zvols at the guest "
+            "filesystem's block size, or migrate existing ones with Migrate… (Datasets scope)",
             key="vm-guest-fs-below-volblock",
         )
     ]

@@ -189,6 +189,22 @@ class TestSetColumnHeaderTooltip(unittest.TestCase):
         header.connect.assert_called_once_with("realize", gui_helpers._on_header_label_realize)
 
 
+class TestComboText(unittest.TestCase):
+    def test_str_passes_through_and_anything_else_reads_empty(self):
+        gui_helpers = _import_gui_helpers()
+        for answer, expected in (
+            ("pool2", "pool2"),
+            ("", ""),
+            (None, ""),
+            (MagicMock(), ""),
+            (7, ""),
+        ):
+            with self.subTest(answer=answer):
+                combo = MagicMock()
+                combo.get_active_text.return_value = answer
+                self.assertEqual(gui_helpers.combo_text(combo), expected)
+
+
 class TestOnHeaderLabelRealize(unittest.TestCase):
     """_on_header_label_realize arms the enclosing header button."""
 

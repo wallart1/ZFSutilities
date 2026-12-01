@@ -590,6 +590,9 @@ class TestVMFindings(unittest.TestCase):
         self.assertEqual(warn[0].severity, ana.SEV_WARN)
         self.assertIn("ext4 4K on /", warn[0].message)
         self.assertIn("volblocksize", warn[0].recommendation)
+        # move-vm-disk only renames: the remedy for existing data is Migrate….
+        self.assertIn("Migrate…", warn[0].recommendation)
+        self.assertNotIn("move-vm-disk", warn[0].recommendation)
 
     def test_guest_fs_at_volblock_stays_silent(self):
         sample = _sample(

@@ -40,6 +40,7 @@ from gi.repository import Gtk
 from gui_helpers import (
     attach_cell_tooltips,
     capped_treeview_scroll,
+    combo_text,
     configure_treeview_column,
     create_scrolled_dialog,
     enable_ctrl_click_deselect,
@@ -589,11 +590,6 @@ def _widget_text(widget, fallback: str = "") -> str:
     return text if isinstance(text, str) else fallback
 
 
-def _combo_text(combo) -> str:
-    text = combo.get_active_text()
-    return text if isinstance(text, str) else ""
-
-
 # ---------------------------------------------------------------------------
 # Signal handlers
 # ---------------------------------------------------------------------------
@@ -642,14 +638,14 @@ def _on_disk_toggled(
 
 
 def _on_pool_changed(combo, state: _AddVdevState | _InfraVdevState, on_change) -> None:
-    text = _combo_text(combo)
+    text = combo_text(combo)
     if text:
         state.pool_name = text
     on_change()
 
 
 def _on_kind_changed(combo, state: _InfraVdevState, on_change) -> None:
-    text = _combo_text(combo)
+    text = combo_text(combo)
     if text:
         state.kind = text
     on_change()

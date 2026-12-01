@@ -73,12 +73,47 @@ realized check's own 99..90). Headless runs (no `DISPLAY`) and environments
 without `/usr/bin/Xvfb` keep the previous behavior; the fence names itself
 via the `ZFSUTILITIES_TEST_DISPLAY=private` marker.
 
+Both starters — this one and the one every realized-check child uses —
+go through `tests/python/private_xvfb.py`, and a socket alone is never
+trusted: the display number is claimed under a machine-global `flock` per
+number, and the starter returns a display only when its own Xvfb is still
+running and is the PID named in `/tmp/.X<n>-lock`. A socket-only pick let
+concurrent starters adopt one server and lose it when the owner
+terminated it; a mismatch now moves the starter on to the next number.
+`test_alignment_realized.py` holds a five-starter probe against that race;
+the probe draws on display numbers of its own (69..60), so a parallel run
+cannot starve it.
+
+Every realized check stops its server through one teardown
+(`alignment_realized_check._release_display()`: SIGTERM and a wait, then
+SIGKILL and a reap for a server that ignores it). `test_private_xvfb.py`
+pins the teardown and that no check terminates a server on its own.
+
+A realized check measures geometry only after the layout settles. GTK sizes
+widgets on the window's frame clock (the per-window schedule for resize and
+paint work), so draining pending events can return while a resize is still
+queued. Under a loaded full run, a newly shown widget is then read at its
+provisional size, and the check fails only there. Therefore request a frame
+with `get_frame_clock().request_phase(Gdk.FrameClockPhase.PAINT)` and pump
+until the allocation stops changing. Then assert the widget's own scroll
+state — its adjustment fits its page — instead of a pixel count predicted
+from the font height. The `_settle` helper in
+`disks_dialogs_realized_check.py` shows the pattern.
+
 ### Parallel bash runs and per-suite timing
 
 Bash suites run in parallel by default (`--jobs N`; default `nproc - 1`, min 2,
 leaving one core for the system). Suites are self-contained — mocked `zfs`/`zpool`,
 own `mktemp` state, per-suite lock dirs — so parallel runs are safe; `--jobs 1` is
 the serial debug mode and produces identical pass/fail results.
+
+The Python batch binds `ZFSUTILITIES_LOCK_DIR` and `ZFSLOCK_DIR` to a
+temporary directory too, and each pytest-xdist worker makes its own: a test
+that reaches the lock manager without stubbing it takes a real dataset lock
+on its fixture name, and workers sharing one directory contend on those
+names under load. An explicitly exported directory is respected for
+debugging, but neither binding is ever the host's real lock directory.
+`test_lock_isolation.py` pins the bindings.
 
 Per-suite wall time is always recorded. At the end of every run:
 
@@ -155,10 +190,12 @@ An operator can still run the pool scenarios directly under `sudo`.
 One canonical test environment is defined in code and used by both CI and the
 dev container. `share/dev/install-test-deps.sh` installs every system and
 Python dependency the suite needs (Debian/Ubuntu); it is the single source of
-truth, consumed by both of the following. `requirements-dev.txt` includes
-matplotlib so the realized Performance-page check exercises the production
-matplotlib renderer on CI, not just the Cairo fallback a bare runner would
-select.
+truth, consumed by both of the following. Its pip half is
+`requirements-dev.txt`, which names every Python package the project installs
+with pip. That file includes matplotlib so the realized Performance-page check
+exercises the production matplotlib renderer on CI, not just the Cairo
+fallback a bare runner would select. [Dependency Graph](dependency-graph.md)
+describes how the file and the installer prerequisites reach GitHub.
 
 `.devcontainer/` builds an Ubuntu 24.04 image with all dependencies. To run
 the suite in it from a repo checkout:
@@ -225,7 +262,7 @@ documentation-integrity suite. A scheduled nightly job runs
 | `test-attach-vm-disk` | `attach-vm-disk` zvol-path parsing and validation; node-aware zvol validation (two-node compute-host SSH round trip, storage-host delegation, single-node local check); single-node attach reaching the config write — the disk line is built and appended to the stub VM config, key auto-detect picking the next free slot |
 | `test-backup-settings` | `backup-settings` pool-resident settings backups: the settings set written to every online pool (two-node: the configured pools; single-node: every online pool), dataset creation on first use, offline-pool skip, the `--list` contract (rows newest first, online pools only, refused together with `--restore`), retention from the config and from the environment override, pruning of entries older than the retention (whole timestamp names only), restore (the current settings staged aside first, profile merge, malformed and unknown timestamps refused before anything is touched, an empty backup refused), optional files with their modes preserved, unusable profile names skipped, same-second refresh in place, and the sweep of a stale staging directory |
 | `test-bashinit` | `bashinit` helpers: `log_msg` survives a `cd` after relative-path invocation; session-log selection when the log file is writable vs unwritable; input-hold marker emission and uuid reuse for `ask_yn`/`ask_line`; `input_hold_env_prefix` expansion for `ssh -t` delegation |
-| `test-check-prerequisites` | `check-prerequisites` tool version checks (mkdocs major-version gating, the required matplotlib module check with its python3-matplotlib remediation row) |
+| `test-check-prerequisites` | `check-prerequisites` tool version checks (mkdocs major-version gating, the required matplotlib module check with its python3-matplotlib remediation row); the `--list-prerequisites` mode (listing grammar and line counts with and without `--two-node`, no host tool consulted besides dpkg — the kernel-headers package carries the architecture dpkg names and the listing refuses when it cannot — a remediation row without dpkg shows a placeholder rather than a guessed architecture, no root needed, the other modes still requiring root, the `--list-failures` conflict, the help text) |
 | `test-check-vm-disk-paths` | `check-vm-disk-paths` compute-host iSCSI fence: reference gathering, healthy tick, missing-path detection (exit 1, report-only), and the `--recover` flow — local rescan fixes, storage-host reconcile over ssh, identity conflicts reported only |
 | `test-cleanup-zfsutilities-legacy` | `cleanup-zfsutilities-legacy` prompt, `--yes`, `--dry-run`, and non-symlink guards |
 | `test-clone-vm` | `clone-vm` storage heredoc bootstrap and lock sourcing |
@@ -248,7 +285,7 @@ documentation-integrity suite. A scheduled nightly job runs
 | `test-itf-base-guard` | itf `lib/base-lib.sh`: the confinement guard every base-host access passes through — allow-listed commands only, no escape hatches |
 | `test-itf-config` | itf `lib/config-lib.sh`: site-configuration loading and fail-closed validation |
 | `test-itf-driver` | itf driver dispatch under strict mode: subcommand routing, journey validation and registration, `--rerun` preparation, `itf status`, and run-lock serialization — holder record, wait/heartbeat/refuse, and the acquire-time orphan fence over interrupted runs' guests (rerun exemptions, fail-closed base checks, no base contact on the healthy path) |
-| `test-itf-lab-stages` | itf lab-layer builders in `journeys/common.sh` + `lib/vmos-lib.sh`: the shared test-pools stage, the single-node lab, the VM-OS image build/dump/self-verify orchestration, the agent-channel workload helpers and stall-gap parser, the reboot stage with DHCP address rediscovery, and the LUKS keystore helpers — including that the passphrase only ever travels via stdin and the encrypted lab tail stays off without its flag |
+| `test-itf-lab-stages` | itf lab-layer builders in `journeys/common.sh` + `lib/vmos-lib.sh`: the shared test-pools stage, the single-node lab (`--template` and `--base` need a value), the profile-placement resolver (template, base host, and product per profile; an unknown profile is refused by name), the VM-OS image build/dump/self-verify orchestration, the agent-channel workload helpers and stall-gap parser, the reboot stage with DHCP address rediscovery, and the LUKS keystore helpers — including that the passphrase only ever travels via stdin and the encrypted lab tail stays off without its flag |
 | `test-itf-report` | itf `lib/report-lib.sh`: progressive PASS/FAIL/SKIP run reports and run-state derivation |
 | `test-itf-ssh` | itf `lib/ssh-lib.sh`: the dev-side HTTP preseed server lifecycle — a silently dead server would turn an unattended guest install into an interactive hang |
 | `test-itf-survey-journey` | j22 function-survey library (`tests/integrated/journeys/survey-lib.sh`): selection, archiving, replay, and `--rerun` list reuse; CLI item verdicts (profile feeds, expected rcs, assert patterns, compute routing) and placeholder resolution; the wrap-up residue gate; the guest clock-control helpers and guest address discovery (the site's P2P pair never wins the pick); world staging (thin dispatches the playground, busy and unknown variants are refused, lived-in runs the plan, clock walk, and verification); config rows and the site-adapted daily-backup pair per lab shape; the world checkpoint, restore, and deterministic restage; and the stage-F full-function legs, run only for the commands the draw selected |
@@ -285,7 +322,7 @@ documentation-integrity suite. A scheduled nightly job runs
 | `test-startdocserver` | Server health checks, PID discovery, CWD mismatch, restart logic, static-site refresh on start |
 | `test-strict-mode` | Static guard: the migrated orchestrators keep `set -euo pipefail` (new strict-mode scripts register here); every read of a `ZFSUTILITIES_*` or `ZFSLOCK_*` environment variable that no bash file assigns carries a default |
 | `test-switch-version` | Version switching, production wiring, prior-version uninstall, rollback, `--uninstall`, `--list`, and obsolete systemd artifact cleanup — including the iSCSI fence-unit gate (single-node skip, fresh two-node compute deploy with no node config yet) |
-| `test-test-lib` | Harness assertion helpers: pass/fail/skip counter semantics and golden assertions; per-PID `/tmp` artifact lifecycle (green suites remove log and mock-state dir, failed suites retain only the log, exit status survives the cleanup trap); the source-time orphan sweep (a dead suite's leftover mock-state dir is reaped by the next suite to source `test-lib.sh`, a live suite's dir is never touched); the `zfs` mock's dataset-listing semantics (root filtering, unknown-root failure, the existence-model and receive-record root proofs, destroy purging receive records, flat unrooted listings) |
+| `test-test-lib` | Harness assertion helpers: pass/fail/skip counter semantics and golden assertions; per-PID `/tmp` artifact lifecycle (green suites remove log and mock-state dir, failed suites retain only the log, exit status survives the cleanup trap); the source-time orphan sweep (a dead suite's leftover mock-state dir is reaped by the next suite to source `test-lib.sh`, a live suite's dir is never touched); the `zfs` mock's dataset-listing semantics (root filtering, unknown-root failure, the existence-model and receive-record root proofs, destroy purging receive records, flat unrooted listings); `test_summary` fails a suite whose defined `test_*` function never ran |
 | `test-unarchive-vm` | `unarchive-vm` `--new-vmid` rewriting, UUID regeneration, conflict handling; METHOD-branching restores (copy reblock via sidecar volblocksize vs raw/legacy plain receive), sidecar policy (missing `.disk_info` fatal, missing volblocksize sidecar warn for raw / fatal for copy), unknown-method rejection; rate-limited restore copy (pacer pacing, dd conv=sparse, a single paced destination read-back with the source device read exactly once) and the paced raw restore running through a standalone pacer segment, paced-only and with the progress display (the `python3` stub enforces `pace_stream.py`'s real CLI, as in `test-archive-vm`), in-flight source-hash coverage (hash read pattern, source-hash-failure abort with rollback); re-run idempotency (`RESTORED_AS` marker skip, unmarked-destination confirm/decline gates, completed-run clean exit); two-node restore staging (bash-format node conf, both hosts on the stub hostname so payloads take the local branches, ssh/targetcli mocks): Step-2 pool→target mapping via `pool_to_target` across two mapped pools and Step-3 by-path disk-line LUN rewrites; static payload-routing checks (on_storage/on_compute, no compute bounce); and the progress display (no `pv` stage when headless; a forced display arming `pv` in the restore copy, read-back verify, and raw restore paths; the display mode reaching the two-node restore payload) |
 | `test-uninstall-some-versions` | Bulk version uninstall from an explicit list file |
 | `test-uninstall-version` | Single-version uninstall prompting with `-y`/`--yes` |
@@ -298,7 +335,7 @@ documentation-integrity suite. A scheduled nightly job runs
 | `integration/test-zfs-send-receive-pools` | Real-pool integration tests for `zfs-send-receive`: full copy, incremental with/without intermediates, rollback, resume token, space-check skip, clone copy. Requires root and the local test pools described below. |
 | `test-zfsaddisk` | `zfsaddisk` argument validation (no arguments, empty or garbage VMID, non-numeric disk number, empty storage name, non-numeric size — each refused before any `qm` call) and the constructed explicit-slot `qm set` command through a stubbed transport |
 | `test-zfsbuildfsarray` | Dataset array building with includes/excludes/depth/sorting |
-| `test-zfscheckagainst` | `zfscheckagainst` snapshot verification against backup/offsite counterparts (online, hold-tag, and absent-counterpart paths); once-per-run logging of the no-entry warning and the all-absent verdict; the derived manifest-store row's rc-4 verdict |
+| `test-zfscheckagainst` | `zfscheckagainst` snapshot verification against backup/offsite counterparts (online, hold-tag, and absent-counterpart paths); once-per-run logging of the no-entry warning and the all-absent verdict; the derived manifest-store row's rc-4 verdict; the print-once markers land under the run dir (never `/tmp`), and a marker planted in `/tmp` cannot silence the WARN or the table |
 | `test-zfscheckrunningvms` | `zfscheckrunningvms` exit codes when `qm`/`pct` are missing |
 | `test-zfscleanup` | Pool selection: config pools, explicit argument, fallback to online pools, offline skip; releaseholds tag defaults; a strict-mode caller survives an unset tag array |
 | `test-zfscommsnap` | Common snapshot detection by GUID, most-recent/oldest modes |
@@ -327,6 +364,7 @@ documentation-integrity suite. A scheduled nightly job runs
 | `test-zfsrestoresendstream` | Lock acquisition before each zfs receive destination |
 | `test-zfsresume` | Lock acquisition before reading resume token |
 | `test-zfs-migrate-send` | `zfs-migrate-send` fresh-send pipeline (`-Rw`/`-u -F -s -v`), `-nPRw` size estimate (incl. zero-byte vs missing-estimate), incremental catch-up send (`-Rw -I` with `$fromsnap`, incl. incremental estimate and rc 8), clone-source copies (origin-free plain full of the oldest snapshot plus `-w -I`, never `-R`; single-snapshot, catch-up, re-run skip when `@oldest` is already staged, local-compression receive override), resume via `zfs send -t <token>` (received `-v`), stale/unexpected token abort + fresh retry, failure re-run hint (rc 8), pv progress and pacer rate-limit plumbing; the zfs send mock rejects option clusters containing `-i`/`-I`/`-t` |
+| `test-zfs-migrate-dataset` | `zfs-migrate-dataset` — validation and pre-flight refusals (bad names, child datasets, a running or unverifiable VM, a loop-attached volume, leftovers of an earlier attempt, space with ten percent headroom); the volume and filesystem builds (property replay and its order, encryption, hash and rsync verification, rollback of a failed build); the swap (mount settings and the deferred `canmount`, LUN teardown and re-export, a filesystem that will not unmount, resume after every interruption point); the holding-pool route (pinned properties, the exact space check, the kept replica with its holds, an interrupted copy-back resumed from its receive resume token, a failed tail finished without sending data again); discard (refused once the original was removed, allowed only while a complete copy would remain, undoing a teardown that stopped); rollback on both routes; the state directory under `ZFSUTILITIES_STATE_DIR` |
 | `test-transfer-lib` | `transfer-lib.sh` pv-arg construction (tty/LOG_INHERIT/headless), pacer-stage construction and ordering (pacer before pv; headless paces without pv), the unresolvable-pacer failure mode (pace args empty, `transfer_do` FATALs before any pipeline stage runs), resume-token validation and stale-string classification, token abort (live + dry-run), space-check math and WARN text, `transfer_do` pipeline argv (incl. the `-I` second-target incremental form) and FATAL rc |
 | `test-zfsretain` | Retention policy phases (offsite dedup, same-day dedup, oldest-first bucket pruning, empty logging, retain=0); dry-run wiring of `_delsnap_preview_gate` (per-phase Keep downgrades with phase context, forwarded minage/releaseholds/context argv, no delsnap calls, caveat naming only the unmodelable residuals); a strict-mode caller with unset scalars and no tag list runs to completion (the tag list defaults to `offsite-*`); the dry-run banner stays gone; the dry-run exit trap sweeps every checkagainst print-once marker |
 | `test-zfsretain-debug` | `zfsretain` sources cleanly and defines the retain function |
@@ -345,8 +383,11 @@ function overrides so every suite can execute as a normal user.
 1. Create `tests/test-<scriptname>` (executable, no extension).
 2. Source `test-lib.sh` at the top.
 3. Define test functions that call `test_start` plus any assertion helpers.
-4. Call `test_summary` at the end.  The suite's `/tmp` artifacts are cleaned
-   up automatically at exit (failed suites keep their log for post-mortem).
+4. Call `test_summary` at the end.  It also fails the suite when a `test_*`
+   function the suite defines never ran — a typo in the call list cannot
+   silently drop a test from a passing suite.  The suite's `/tmp` artifacts
+   are cleaned up automatically at exit (failed suites keep their log for
+   post-mortem).
    If the suite needs its own exit cleanup, register it with
    `append_exit_trap` rather than a bare `trap ... EXIT`.
 
@@ -512,8 +553,10 @@ mock_zfs_prop "pool/src@snap1" "type" "snapshot"
 | `test_dashboard_page` | Dashboard layout (the section tables in their own capped scrolled windows, the page viewport sizing content by natural height), task handling, pool/VM/scrub/history queries, warning indicators (incl. SSD/NVMe wear), surface-test running-task cancel, async refresh loading state, managed-pool scoping (health grid, task rows, identity warnings counting unregistered pools instead of naming them), two-node remote facts from one batched, connection-reused SSH probe per host (script sections, round-trip parsing, unreachable-host fallback, OS-detection precedence, the gather wiring that feeds the Configuration card and the TTL-cached fence check) |
 | `test_dataset_actions` | Datasets tab actions (mount/unmount/destroy/holds) driven through BackupRunner; refused mounts surface in one warning dialog naming the blocking lock holders (already-mounted stale rows refresh instead) |
 | `test_datasets_banner_realized` | Realized-window check for the Datasets page mount-order warning banner: spawns `datasets_banner_realized_check.py`, which builds the real Datasets page in a realized window (a private Xvfb, never the ambient display) and asserts the banner contract — hidden when the mount state is clean, visible with the affected count and the Dashboard pointer; runs as a child process so real-GTK bindings cannot poison the mock-bound module caches |
+| `test_log_search_realized` | Realized-window check for the log-search resync: spawns `log_search_realized_check.py`, which drives real `Gtk.TextBuffer`s (a private Xvfb, never the ambient display; same skip/named-display contract) and reads the truth from the buffer — `has_tag` per character offset — rather than from the search object: an active `TextViewSearch` query on the main window's info panel stays truthful (every highlighted range reads as the query, the stored offsets equal the highlighted ranges, the counter reads `n / n`, the current-match tag sits on one highlighted range) through the real `_render_info_panel` under the Short Prefix toggle, the level filter, both at once, and a re-render that leaves no occurrence (`0 matches`, nothing tagged); and the Logs-tab viewer's search stays truthful through the live tail's buffer trim when the appended text carries no occurrence — the case the forced resync exists for; runs as a child process so real-GTK bindings cannot poison the mock-bound module caches |
 | `test_datasets_page` | Datasets tab UI, dataset tree, and mounted-state refresh; Mount-button sensitivity fenced by local dataset locks (tooltip precedence behind canmount=off); the top level lists managed pools only |
 | `test_datasets_tree` | Lazy dataset-tree loading in `gui_helpers` |
+| `test_dependency_graph` | `share/dev/dependency-graph-snapshot.py` (listing parsing and its refusals, package URL mapping per prerequisite kind, duplicate collapse, the single-node and two-node manifests, run identity from the workflow environment, the command line); repository fences — the checker's real listing equals the expected installer inventory and builds the expected package sets, `requirements-dev.txt` names exactly the expected pip packages with plain resolvable lines, `share/dev/install-test-deps.sh` installs pip packages only through the manifest, `mkdocs` stays below 2 (manifest pin, checker listing, Dependabot `ignore` rule), and the submission workflow and `dependabot.yml` match their contracts |
 | `test_diagnose_zfs_repository` | `diagnose_zfs_repository.py` — diagnostic main() output for pools, datasets, snapshots, and error paths |
 | `test_disk_actions` | `disk_actions.py` — Disks tab SMART-details action and selected-disk path resolution (name/by-id fallback) |
 | `test_disk_repository` | `disk_repository.py` — lsblk, by-id, and smartctl subprocess isolation, wear/self-test parsing, boot-disk filtering |
@@ -540,6 +583,7 @@ mock_zfs_prop "pool/src@snap1" "type" "snapshot"
 | `test_legacy_retention` | Legacy `zfsretainpol-*` file parsing and pool scanning |
 | `test_log_index` | Persistent session-log metadata index |
 | `test_logging_config` | Message levels, GUI sink, session log env helpers, and session log truncation |
+| `test_lock_isolation` | The pytest bootstrap's lock-directory isolation: neither binding is ever the host's real directory, the harness makes a private one, and each pytest-xdist worker owns its own |
 | `test_logrotate_manager` | Logrotate drop-in content (per-log stanzas, rotation policy, configured paths) and write behaviour incl. FATAL-on-failure |
 | `test_logs_page` | Log list scanning, filtering, deletion, status parsing, cron-log rows incl. rotated copies, gzip decompression in the viewer, tail-only viewer for large files, column-header label tooltips, saved font-scale restore, pop-out reparenting, and the viewer search resync forced by a buffer trim |
 | `test_main` | GUI entry point: PID-file single-instance, auto-replace, transient wait dialog, event pumping, retry-after-remote registration, pkexec logic, initial dashboard refresh |
@@ -565,6 +609,8 @@ mock_zfs_prop "pool/src@snap1" "type" "snapshot"
 | `test_pool_growth_dialogs` | `pool_growth_dialogs.py` — Add Vdev/Attach/Replace/Detach/Infra-Vdev pure helpers, handler guards, and dialog flows (managed-pool pickers, non-expanding dialog tables) |
 | `test_pool_migrate` | `pool_migrate.py` — migration snapshot/temp-pool naming, cutover snapshot naming, zvol-to-VMID mapping, step planning (incl. cutover catch-up placement), capacity checks, tree verification, migration argv builders |
 | `test_pool_migrate_dialogs` | `pool_migrate_dialogs.py` — Migrate Pool dialog problems/warnings/plan, origin-derived new-pool settings (Match origin pool defaults, blocksize, infra-vdev warning), scrub-block gate, handler guards (managed sources/holding pools), two-phase copy/cutover execution (incl. cutover catch-up steps, cutover-time layout abort, and the running-VM gate), iSCSI repair chaining |
+| `test_dataset_migrate` | `dataset_migrate.py` — names per route, the method decision, planning (children, unknown datasets, space per route), and interrupted-migration detection: Finish only from a verified copy, Roll back only with a kept copy, each phase's plain-language line |
+| `test_dataset_migrate_dialogs` | `dataset_migrate_dialogs.py` — the scope's list and review with the typed-pool gate, the change handlers, the swap gate and the recovery dialog (buttons follow what is possible), the engine argv per action, the execution chain (properties, build, gate, swap), recovery runs, and the Datasets-page entry refusals |
 | `test_pool_profiles` | `pool_profiles.py` — schema constants, profile property filtering and canonical `-o`/`-O` ordering, blocksize resolution/labels/below-recommendation, profile validation, origin pseudo-profile derivation, infra-vdev classification |
 | `test_pool_profile_dialogs` | `pool_profile_dialogs.py` — pool profile manager (list, add, edit, builtin delete guard, reset) and editor (add/edit, builtin save-as-new, overwrite confirm/decline, validation), Disks-page action wiring |
 | `test_pool_watch` | Per-pool dataset watch window |
@@ -574,6 +620,7 @@ mock_zfs_prop "pool/src@snap1" "type" "snapshot"
 | `test_profile_runner` | Backup/offsite/restore/retention profile step building, rsync failure diagnosis in headless runs, and the managed-pool run gates (step skip+WARN, restore abort, retention/scrub filtering, fail-closed pool listing); scrub-profile polling behavior — the paused-only give-up WARN (pool names, rc=0), the wait deferral while another profile lock is held (`_other_profile_locks_held` flock probe, production 2026-11-15: the 06:00 backup's scrub-pause window outlasted the ten-minute patience), the single-write session-log regression for `_scrub_log`, and the lock-probe truth table (held/free/stale/self-pid) |
 | `test_profile_runner_concurrency` | Per-profile advisory locks, duplicate-invocation suppression, and metadata |
 | `test_profile_validation` | Backup/offsite profile scope-alignment checks |
+| `test_private_xvfb` | `private_xvfb.py` teardown (SIGTERM and a reap; SIGKILL and a reap for a server that ignores it, proven on a real child), and that every realized check stops its display through the one helper |
 | `test_restore_page` | Restore tab UI widgets, config load/collect, auto-destination (managed pools only), advanced variables, and the managed-pool run gate |
 | `test_restore_runner` | Restore destination computation and zfs-send-receive parameter mapping |
 | `test_retention_actions` | Retention tab action handlers, including the managed prune-pool defense-in-depth skip |
@@ -607,10 +654,11 @@ pytest for older invocations.
 
 ### Python Dependencies
 
-- `pytest` and `pytest-xdist` — the test runner. Install both with
+- `pytest` and `pytest-xdist` — the test runner. Both are declared in
+  `requirements-dev.txt`; install everything it lists with
   `python3 -m pip install -r requirements-dev.txt`.
 - `pyyaml` — required only for `test_docs_integrity` (parses `mkdocs.yml`).
-  Install with `python3 -m pip install pyyaml`.
+  It is declared in the same file.
 - `git` — required only for `test_docs_integrity` (branch lookups, ignore
   checks, and the repository-root litter guard).
 - `gi` — the GTK tests mock `gi.repository` so no display server is needed.

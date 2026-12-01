@@ -21,9 +21,7 @@ display available), anything else failure with a traceback on stderr.
 """
 
 import os
-import subprocess
 import sys
-import time
 import types
 
 REPO_ROOT = os.path.realpath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -32,6 +30,8 @@ TESTS_SRC = os.path.join(REPO_ROOT, "tests", "python")
 for path in (PYTHON_SRC, TESTS_SRC):
     if path not in sys.path:
         sys.path.insert(0, path)
+
+from private_xvfb import start_private_xvfb, stop_private_xvfb
 
 _XVFB_READY_TIMEOUT = 5.0
 _SKIP_RC = 3
@@ -67,39 +67,18 @@ def _scrub_ambient_gtk_environment():
 
 
 def _start_xvfb():
-    """Start a private Xvfb and point DISPLAY at it; None when impossible."""
-    if not os.path.exists("/usr/bin/Xvfb"):
+    """Start a private Xvfb and point DISPLAY at it; None when impossible.
+
+    Display numbers 99..90 stay clear of the pytest harness's own private
+    Xvfb (conftest, 89..80). The starter claims the number under a
+    machine-global lock and verifies it owns the server it returns
+    (tests/python/private_xvfb.py).
+    """
+    proc, display = start_private_xvfb(range(99, 89, -1), _XVFB_READY_TIMEOUT)
+    if proc is None:
         return None
-    for number in range(99, 89, -1):
-        socket_path = f"/tmp/.X11-unix/X{number}"
-        if os.path.exists(socket_path):
-            continue
-        try:
-            proc = subprocess.Popen(
-                [
-                    "/usr/bin/Xvfb",
-                    f":{number}",
-                    "-nolisten",
-                    "tcp",
-                    "-screen",
-                    "0",
-                    "1024x768x24",
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        except OSError:
-            return None
-        deadline = time.monotonic() + _XVFB_READY_TIMEOUT
-        while time.monotonic() < deadline:
-            if os.path.exists(socket_path):
-                os.environ["DISPLAY"] = f":{number}"
-                return proc
-            if proc.poll() is not None:
-                break
-            time.sleep(0.05)
-        proc.terminate()
-    return None
+    os.environ["DISPLAY"] = display
+    return proc
 
 
 def _rebind_gtk():
@@ -153,10 +132,15 @@ def _ensure_display():
     if xvfb is None:
         _skip("no private Xvfb available (the ambient display is never used)")
     if not _rebind_gtk():
-        xvfb.terminate()
+        _release_display(xvfb)
         _skip("Gtk could not open the private Xvfb")
     print(f"REALIZED-DISPLAY: {os.environ.get('DISPLAY', '')} (private Xvfb)")
     return xvfb
+
+
+def _release_display(xvfb):
+    """Stop the private Xvfb _ensure_display started (no-op for None)."""
+    stop_private_xvfb(xvfb)
 
 
 def _member(path):
@@ -292,8 +276,7 @@ def main():
         _run_checks()
         _run_geometry_checks()
     finally:
-        if xvfb is not None:
-            xvfb.terminate()
+        _release_display(xvfb)
     print("ALIGNMENT-REALIZED-OK")
     return 0
 

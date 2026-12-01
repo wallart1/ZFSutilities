@@ -238,9 +238,11 @@ consequences:
   receive-time lever is `zfs receive -o volblocksize=`, whose support varies
   by OpenZFS version (some releases refuse the override outright), and raw
   streams can only be received as-is. Reblocking a zvol therefore means
-  copying its data into a freshly created zvol — the approach the
+  copying its data into a freshly created zvol. The GUI's
+  [Migrate](gtk-gui.md#selected-datasets) action (Selected datasets scope)
+  does this for any dataset with a dataset profile applied; the
   [archive-vm](../commands-and-modules/commands.md#archive-vm) copy method
-  takes.
+  does it for archived VMs.
 
 ### Why not reblock backups to the largest block size
 

@@ -241,7 +241,7 @@ them, and the ladder's width floor widens with its labels.
 
 | Host | Package | How |
 |------|---------|-----|
-| Test VM (development) | matplotlib 3.11.2 (+ numpy) | `pip3 install --user --break-system-packages matplotlib` |
+| Test VM (development) | `python3-matplotlib` | `sudo apt install python3-matplotlib` |
 | Production (Debian 13 trixie) | `python3-matplotlib` 3.10.1 | `sudo apt install python3-matplotlib` |
 
 Production feasibility was checked read-only on the storage node

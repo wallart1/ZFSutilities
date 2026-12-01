@@ -1,0 +1,2482 @@
+#!/usr/bin/bash
+# shellcheck disable=SC1090,SC1091,SC2016,SC2034,SC2154
+# test-zfs-migrate-dataset — Unit tests for the Migrate dialog's dataset-scope
+# engine (bin/zfs-migrate-dataset).
+#
+# The engine rewrites one dataset with a profile applied to the data: it
+# builds a replacement (device copy for a volume, file copy for a
+# filesystem), verifies it, and swaps it in under the original name, either
+# in place or through a holding pool that lends its space. This suite runs
+# every action against a file-backed mock zfs CLI whose state survives the
+# pipeline subshells and the child shell of the copy-back engine:
+#
+#   - caller-variable validation
+#   - pre-flight refusals: child datasets, a running or unverifiable VM, a
+#     loop device, a copy that already exists, a leftover snapshot, an
+#     existing kept name, insufficient space, a lock conflict, a locked or
+#     prompt-located key
+#   - build ordering: snapshot → create (target block size, encryption trio)
+#     → local property replay → profile properties → copy → sha256 verify
+#   - rollback of a failed or corrupt build, leaving the original untouched
+#   - in-place swap: discard and keep, the stale-copy and unverified-copy
+#     refusals, held snapshots and dependent clones when discarding, the
+#     resume paths (source already removed, rename already done)
+#   - two-node swap: iSCSI export recorded, torn down, and re-created at the
+#     same LUN — including from the state file after an interrupted attempt
+#   - holding pool: staging copy built on the holding pool with inherited
+#     properties pinned, optional replica with the original's snapshots and
+#     holds, the exact space check, the copy-back with the key restored and
+#     the pinned properties released, an interrupted copy-back, rollback
+#   - discard in both routes, and filesystem copies (rsync + verify)
+#
+# Harness notes (the tests/test-zfs-migrate-send and tests/test-sever-vm-clone
+# patterns): the engine is sourced with its bashinit/rootcheck bootstrap
+# skipped so test-lib's log_msg mock and the suite's mocks stay in charge;
+# the real lock manager, hold helpers, property-replay library, archive-engine
+# copy helpers, and iscsi-lib run against the mock. Device nodes are symlinks
+# in a fake /dev/zvol tree to a real block device (ZFSUTILITIES_ZVOL_DEV_PREFIX);
+# tests that need one skip when the host has none.
+
+# shellcheck disable=SC2218
+builtin source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/test-lib.sh"
+setup_test_env
+
+repo_root="$mydir"
+engine="$repo_root/bin/zfs-migrate-dataset"
+
+# ---------------------------------------------------------------------------
+# Suite-level mock directory and environment
+# ---------------------------------------------------------------------------
+
+MD_MOCKBIN="$_mock_zfs_state_dir/mockbin"
+mkdir -p "$MD_MOCKBIN"
+export MOCK_ZFS_STATE="$_mock_zfs_state_dir/zfsstate.tsv"
+export MOCK_ZFS_FAIL_DIR="$_mock_zfs_state_dir/fail"
+export MOCK_ZFS_LOG="$_mock_zfs_state_dir/zfs-calls.log"
+export OPLOG="$_mock_zfs_state_dir/oplog"
+export ZFSUTILITIES_MIGRATE_STATE_DIR="$_mock_zfs_state_dir/migrate-state"
+MD_TMP="$_mock_zfs_state_dir/tmp"
+mkdir -p "$MOCK_ZFS_FAIL_DIR" "$ZFSUTILITIES_MIGRATE_STATE_DIR" "$MD_TMP"
+: > "$MOCK_ZFS_STATE"
+: > "$MOCK_ZFS_LOG"
+: > "$OPLOG"
+# Locks stay local even in the two-node tests.
+export ZFSLOCK_REMOTE_DISABLED=1
+export ISCSI_MANIFEST="$_mock_zfs_state_dir/etc/expected-backstores.txt"
+export ZFSUTILITIES_SYSTEM_CONFIG_DIR="$_mock_zfs_state_dir/etcz"
+mkdir -p "$_mock_zfs_state_dir/etc" "$ZFSUTILITIES_SYSTEM_CONFIG_DIR"
+export ISCSI_ENCRYPTED_CONF="$ZFSUTILITIES_SYSTEM_CONFIG_DIR/iscsi-encrypted-luns.conf"
+
+MD_BLOCK_DEV=""
+for _cand in /dev/loop0 /dev/nvme0n1 /dev/sda /dev/vda; do
+    if [[ -b "$_cand" ]]; then MD_BLOCK_DEV="$_cand"; break; fi
+done
+unset _cand
+export MOCK_BLOCK_DEV="$MD_BLOCK_DEV"
+export ZFSUTILITIES_ZVOL_DEV_PREFIX="$_mock_zfs_state_dir/dev"
+mkdir -p "$ZFSUTILITIES_ZVOL_DEV_PREFIX"
+export MIGRATE_DATASET_DEV_POLL_INTERVAL=0.01
+export MIGRATE_DATASET_DEV_POLLS=5
+# The copy's temporary mountpoints land under the suite's state directory.
+export TMPDIR="$MD_TMP"
+# The mock zfs must also be reachable by name from the copy-back's child shell.
+export PATH="$MD_MOCKBIN:$PATH"
+
+# One node.conf per mode; the suite loads single-node first and re-sources
+# node-lib.sh with the two-node file for the iSCSI tests.
+NODE_CONF_ONE="$_mock_zfs_state_dir/node-single.conf"
+printf 'NODE_MODE=single-node\n' > "$NODE_CONF_ONE"
+NODE_CONF_TWO="$_mock_zfs_state_dir/node-two.conf"
+cat > "$NODE_CONF_TWO" << EOF
+NODE_MODE=two-node
+STORAGE_HOST=$(hostname -s)
+COMPUTE_HOST=comphost
+STORAGE_IP=10.0.0.1
+IQN_PREFIX=iqn.2026-02.local.test
+declare -A POOL_TARGET=(
+    [tank]="tank"
+)
+EOF
+export NODE_CONF="$NODE_CONF_ONE"
+
+# ---------------------------------------------------------------------------
+# Mock zfs: one TSV state file, so pipeline subshells and child shells
+# share it.
+# ---------------------------------------------------------------------------
+
+cat > "$MD_MOCKBIN/zfs" << 'EOF'
+#!/usr/bin/bash
+# Mock zfs for tests/test-zfs-migrate-dataset. State lives in one TSV file
+# ($MOCK_ZFS_STATE) so mutations made in pipeline subshells and in the child
+# shell of the mock copy-back engine reach every later call.
+#   D  <dataset>        <volume|filesystem>
+#   S  <dataset@snap>
+#   P  <name>           <property>   <value>   local property
+#   I  <name>           <property>   <value>   <parent>  inherited value
+#   H  <dataset@snap>   <tag>
+# A file named <command> (or set:<property>) under $MOCK_ZFS_FAIL_DIR makes
+# that call fail. Every call is appended to $MOCK_ZFS_LOG.
+set -u
+state="${MOCK_ZFS_STATE:?}"
+fail_dir="${MOCK_ZFS_FAIL_DIR:-}"
+dev_prefix="${ZFSUTILITIES_ZVOL_DEV_PREFIX:-}"
+block_dev="${MOCK_BLOCK_DEV:-}"
+if [[ -n "${MOCK_ZFS_LOG:-}" ]]; then printf 'zfs %s\n' "$*" >> "$MOCK_ZFS_LOG"; fi
+
+die() { printf 'mock zfs: %s\n' "$1" >&2; exit 1; }
+inject() { [[ -n "$fail_dir" && -e "$fail_dir/$1" ]]; }
+rewrite() { local tmp="$state.tmp.$$"; cat > "$tmp" && mv -f "$tmp" "$state"; }
+has_ds() { awk -F'\t' -v n="$1" '$1=="D" && $2==n{f=1} END{exit !f}' "$state"; }
+has_snap() { awk -F'\t' -v n="$1" '$1=="S" && $2==n{f=1} END{exit !f}' "$state"; }
+exists() { has_ds "$1" || has_snap "$1"; }
+kind_of() { awk -F'\t' -v n="$1" '$1=="D" && $2==n{print $3; exit}' "$state"; }
+prop_of() { awk -F'\t' -v n="$1" -v p="$2" \
+    '$1=="P" && $2==n && $3==p{print $4; exit}' "$state"; }
+# zfs reports an inherited value's source as "inherited from <parent>".
+inherited_of() { awk -F'\t' -v n="$1" -v p="$2" \
+    '$1=="I" && $2==n && $3==p{print $4 "\tinherited from " $5; exit}' "$state"; }
+snapshots_of() { awk -F'\t' -v p="$1@" '$1=="S" && index($2,p)==1{print $2}' "$state"; }
+direct_children_of() { awk -F'\t' -v p="$1/" -v d="$1" '$1=="D" && index($2,p)==1 {
+    n=split($2,a,"/"); m=split(d,b,"/"); if (n==m+1) print $2 }' "$state"; }
+held_tags_of() { awk -F'\t' -v n="$1" '$1=="H" && $2==n{print $3}' "$state"; }
+link_dev() {
+    [[ -n "$dev_prefix" && -n "$block_dev" ]] || return 0
+    mkdir -p "$(dirname "$dev_prefix/$1")"
+    ln -sf "$block_dev" "$dev_prefix/$1"
+    return 0
+}
+unlink_dev() { [[ -n "$dev_prefix" ]] && rm -f "$dev_prefix/$1"; return 0; }
+to_bytes() {
+    local v="${1^^}" n u
+    # Regex: ^([0-9]+)([KMGTPE]?)$
+    # Purpose: split a zfs-style size into number and unit letter.
+    [[ "$v" =~ ^([0-9]+)([KMGTPE]?)$ ]] || { printf '%s' "$1"; return 0; }
+    n="${BASH_REMATCH[1]}"
+    u="${BASH_REMATCH[2]}"
+    case "$u" in
+        K) n=$((n * 1024)) ;;
+        M) n=$((n * 1048576)) ;;
+        G) n=$((n * 1073741824)) ;;
+        T) n=$((n * 1099511627776)) ;;
+    esac
+    printf '%s' "$n"
+}
+
+# Print "value<TAB>source" for dataset $1, property $2.
+lookup() {
+    local t="$1" p="$2" v
+    if [[ "$p" == "type" ]]; then
+        if has_snap "$t"; then printf -- '-\t-'; else printf '%s\t-' "$(kind_of "$t")"; fi
+        return 0
+    fi
+    v=$(prop_of "$t" "$p")
+    if [[ -n "$v" ]]; then printf '%s\tlocal' "$v"; return 0; fi
+    v=$(inherited_of "$t" "$p")
+    if [[ -n "$v" ]]; then printf '%s' "$v"; return 0; fi
+    case "$p" in
+        available)
+            v=$(prop_of "${t%%/*}" available)
+            printf '%s\tdefault' "${v:-1099511627776}" ;;
+        written@*) printf '0\tdefault' ;;
+        volsize|refreservation)
+            if [[ "$(kind_of "$t")" == "volume" ]]; then
+                printf '%s\tdefault' "$(prop_of "$t" volsize)"
+            else printf -- '-\t-'; fi ;;
+        volblocksize)
+            if [[ "$(kind_of "$t")" == "volume" ]]; then printf '8K\tdefault'
+            else printf -- '-\t-'; fi ;;
+        recordsize) printf '128K\tdefault' ;;
+        mounted) printf 'no\tdefault' ;;
+        encryption) printf 'off\tdefault' ;;
+        snapdev) printf 'hidden\tdefault' ;;
+        compression|dedup|relatime) printf 'off\tdefault' ;;
+        checksum|atime) printf 'on\tdefault' ;;
+        copies) printf '1\tdefault' ;;
+        primarycache|secondarycache) printf 'all\tdefault' ;;
+        logbias) printf 'latency\tdefault' ;;
+        sync) printf 'standard\tdefault' ;;
+        special_small_blocks) printf '0\tdefault' ;;
+        canmount) printf 'on\tdefault' ;;
+        mountpoint) printf '/%s\tdefault' "$t" ;;
+        used|logicalused|refer) printf '0\tdefault' ;;
+        *) printf -- '-\t-' ;;
+    esac
+    return 0
+}
+
+cmd="${1:-}"
+shift
+case "$cmd" in
+    list)
+        types="filesystem,volume" cols="name" rec=0 depth="" target=""
+        while (($#)); do
+            case "$1" in
+                -H*)
+                    [[ "$1" == *r* ]] && rec=1
+                    if [[ "$1" == *t* ]]; then types="$2"; shift; fi
+                    ;;
+                -r) rec=1 ;;
+                -o) cols="$2"; shift ;;
+                -t) types="$2"; shift ;;
+                -d) depth="$2"; shift ;;
+                -s) shift ;;
+                -*) ;;
+                *) target="$1" ;;
+            esac
+            shift
+        done
+        [[ -n "$target" ]] || die "list: a dataset is required"
+        if [[ "$target" == *@* ]]; then
+            has_snap "$target" || exit 1
+            printf '%s\n' "$target"
+            exit 0
+        fi
+        has_ds "$target" || exit 1
+        found=0
+        while IFS=$'\t' read -r _t name _rest; do
+            [[ "$_t" == "D" ]] || continue
+            [[ "$name" == "$target" || "$name" == "$target/"* ]] || continue
+            [[ "$name" == "$target" || "$rec" -eq 1 ]] || continue
+            if [[ -n "$depth" && "$name" == "$target/"* ]]; then
+                rel="${name#"$target"/}"
+                nf=$(awk -F/ '{print NF}' <<< "$rel")
+                (( nf <= depth )) || continue
+            fi
+            if [[ "$types" != "snapshot" ]]; then
+                printf '%s\n' "$name"
+                found=1
+            fi
+            [[ "$types" == *snapshot* ]] || continue
+            while IFS= read -r snap; do
+                [[ -n "$snap" ]] || continue
+                if [[ "$cols" == *clones* ]]; then
+                    c=$(prop_of "$snap" clones)
+                    printf '%s\n' "${c:--}"
+                else
+                    printf '%s\n' "$snap"
+                fi
+                found=1
+            done < <(snapshots_of "$name")
+        done < "$state"
+        (( found )) || exit 1
+        exit 0
+        ;;
+    get)
+        # Real syntax (measured on 2.3.9): the first non-option word is ONE
+        # comma-separated property list; every further word names a dataset.
+        # Space-separated properties therefore read as dataset names and fail
+        # with "cannot open '<property>': dataset does not exist".
+        parsable=0 cols="property,value,source" sources="" target=""
+        props=() words=()
+        while (($#)); do
+            case "$1" in
+                -H*|-p)
+                    [[ "$1" == *p* ]] && parsable=1
+                    if [[ "$1" == *o* ]]; then cols="$2"; shift; fi
+                    ;;
+                -o) cols="$2"; shift ;;
+                -s) sources="$2"; shift ;;
+                -*) ;;
+                *) words+=("$1") ;;
+            esac
+            shift
+        done
+        if (( ${#words[@]} == 0 )); then die "get: a dataset is required"; fi
+        IFS=, read -r -a props <<< "${words[0]}"
+        get_rc=0
+        for target in "${words[@]:1}"; do
+            if ! exists "$target"; then
+                echo "cannot open '$target': dataset does not exist" >&2
+                get_rc=1
+            fi
+        done
+        (( get_rc == 0 )) || exit "$get_rc"
+        target="${words[@]: -1}"
+        all_props=()
+        for p in "${props[@]}"; do
+            if [[ "$p" == "all" ]]; then
+                # zfs get -s local lists settable properties only: a
+                # read-only fact (used, available, ...) is never a local
+                # setting, whatever set accepted for it.
+                while IFS=$'\t' read -r _t _n lp _v; do
+                    case "$lp" in
+                        used|available|referenced|logicalused|compressratio|creation \
+                        |written|keystatus|mounted|receive_resume_token) continue ;;
+                    esac
+                    all_props+=("$lp")
+                done < <(awk -F'\t' -v n="$target" '$1=="P" && $2==n' "$state" \
+                    | sort -t$'\t' -k3,3)
+            else
+                IFS=, read -r -a _parts <<< "$p"
+                all_props+=("${_parts[@]}")
+            fi
+        done
+        for p in "${all_props[@]}"; do
+            IFS=$'\t' read -r value source < <(lookup "$target" "$p")
+            if [[ -n "$sources" && " $sources " == *" local "* && "$source" != "local" ]]; then
+                continue
+            fi
+            if (( parsable )); then
+                case "$p" in
+                    used|available|volsize|refreservation|recordsize|volblocksize|written@*)
+                        value=$(to_bytes "$value") ;;
+                esac
+            fi
+            case "$cols" in
+                value) printf '%s\n' "$value" ;;
+                source) printf '%s\n' "$source" ;;
+                property,value) printf '%s\t%s\n' "$p" "$value" ;;
+                *) printf '%s\t%s\t%s\n' "$p" "$value" "$source" ;;
+            esac
+        done
+        exit 0
+        ;;
+    create)
+        sparse=0 parents=0 size="" name=""
+        opts=()
+        while (($#)); do
+            case "$1" in
+                -s) sparse=1 ;;
+                -p*) parents=1 ;;
+                -V) size="$2"; shift ;;
+                -o) opts+=("$2"); shift ;;
+                -*) ;;
+                *) name="$1" ;;
+            esac
+            shift
+        done
+        [[ -n "$name" ]] || die "create: a name is required"
+        inject create && die "create: injected failure"
+        exists "$name" && die "cannot create '$name': dataset already exists"
+        kind="filesystem"
+        [[ -n "$size" ]] && kind="volume"
+        rows=""
+        if [[ "$parents" == "1" ]]; then
+            # zfs create -p makes every missing ancestor a filesystem.
+            partial=""
+            rest="${name#*/}"
+            partial="${name%%/*}"
+            while [[ -n "$rest" ]]; do
+                comp="${rest%%/*}"
+                [[ "$comp" == "$rest" ]] && rest="" || rest="${rest#*/}"
+                partial="$partial/$comp"
+                has_ds "$partial" && continue
+                rows+=$'D\t'"$partial"$'\tfilesystem'$'\n'
+            done
+        fi
+        rows+=$'D\t'"$name"$'\t'"$kind"
+        for o in "${opts[@]}"; do
+            rows+=$'\n'"P\t$name\t${o%%=*}\t${o#*=}"
+        done
+        if [[ "$kind" == "volume" ]]; then
+            rows+=$'\n'"P\t$name\tvolsize\t$size"
+            if (( sparse )); then rows+=$'\n'"P\t$name\trefreservation\tnone"
+            else rows+=$'\n'"P\t$name\trefreservation\t$size"; fi
+        fi
+        joined="${opts[*]}"
+        if [[ "$joined" == *"encryption="* && "$joined" != *"encryption=off"* ]]; then
+            kl="$(printf '%s\n' "${opts[@]}" | sed -n 's/^keylocation=//p')"
+            if [[ "$kl" == file:///* ]] && ! inject keyload; then ks="available"
+            else ks="unavailable"; fi
+            rows+=$'\n'"P\t$name\tkeystatus\t$ks"
+        fi
+        if [[ "$kind" == "filesystem" ]]; then
+            rows+=$'\n'"P\t$name\tmounted\tno"
+        fi
+        printf '%b\n' "$rows" >> "$state"
+        [[ "$kind" == "volume" ]] && link_dev "$name"
+        exit 0
+        ;;
+    snapshot)
+        t="${@: -1}"
+        ds="${t%@*}"
+        has_ds "$ds" || die "cannot snapshot '$t': dataset does not exist"
+        has_snap "$t" && die "cannot snapshot '$t': snapshot already exists"
+        inject snapshot && die "snapshot: injected failure"
+        printf 'S\t%s\n' "$t" >> "$state"
+        [[ "$(prop_of "$ds" snapdev)" == "visible" ]] && link_dev "$t"
+        exit 0
+        ;;
+    rename)
+        from="$1" to="$2"
+        inject rename && die "rename: injected failure"
+        exists "$from" || die "cannot rename '$from': dataset does not exist"
+        exists "$to" && die "cannot rename to '$to': dataset already exists"
+        moved=()
+        while IFS=$'\t' read -r _t name _rest; do
+            if [[ "$name" == "$from" || "$name" == "$from@"* || "$name" == "$from/"* ]]; then
+                moved+=("$name")
+            fi
+        done < "$state"
+        awk -F'\t' -v f="$from" -v t="$to" 'BEGIN{OFS="\t"} {
+            if ($2==f) $2=t
+            else if (index($2, f "@")==1) $2 = t substr($2, length(f)+1)
+            else if (index($2, f "/")==1) $2 = t substr($2, length(f)+1)
+            print }' "$state" | rewrite
+        for m in "${moved[@]}"; do
+            new="${m/$from/$to}"
+            if [[ -e "$dev_prefix/$m" || -L "$dev_prefix/$m" ]]; then
+                mv -f "$dev_prefix/$m" "$dev_prefix/$new"
+            fi
+        done
+        exit 0
+        ;;
+    destroy)
+        rec=0
+        [[ "${1:-}" == -[rR]* ]] && rec=1
+        t="${@: -1}"
+        inject destroy && die "destroy: injected failure"
+        if [[ "$t" == *@* ]]; then
+            has_snap "$t" || die "cannot destroy '$t': no such snapshot"
+            [[ -z "$(held_tags_of "$t")" ]] || die "cannot destroy '$t': snapshot is held"
+            [[ -z "$(prop_of "$t" clones)" ]] \
+                || die "cannot destroy '$t': snapshot has dependent clones"
+            awk -F'\t' -v n="$t" '$2!=n' "$state" | rewrite
+            unlink_dev "$t"
+            exit 0
+        fi
+        has_ds "$t" || die "cannot destroy '$t': no such dataset"
+        if (( ! rec )); then
+            [[ -z "$(snapshots_of "$t")$(direct_children_of "$t")" ]] \
+                || die "cannot destroy '$t': dataset has children"
+        else
+            held=$(awk -F'\t' -v a="$t@" -v b="$t/" \
+                '$1=="H" && (index($2,a)==1 || index($2,b)==1){print $2}' "$state")
+            [[ -z "$held" ]] || die "cannot destroy '$t': snapshot is held"
+            cloned=$(awk -F'\t' -v a="$t@" -v b="$t/" '$1=="P" && $3=="clones" \
+                && (index($2,a)==1 || index($2,b)==1){print $2}' "$state")
+            [[ -z "$cloned" ]] || die "cannot destroy '$t': snapshot has dependent clones"
+        fi
+        awk -F'\t' -v d="$t" -v a="$t@" -v b="$t/" \
+            '$2!=d && index($2,a)!=1 && index($2,b)!=1' "$state" | rewrite
+        for m in "$t" "$t@"* "$t/"*; do unlink_dev "$m"; done
+        exit 0
+        ;;
+    set)
+        arg="$1" t="$2"
+        prop="${arg%%=*}"
+        val="${arg#*=}"
+        inject "set:$prop" && die "set $prop: injected failure"
+        exists "$t" || die "cannot set '$prop' on '$t': dataset does not exist"
+        # Measured on 2.3.9: a zvol refuses special_small_blocks; 2.4+
+        # accepts it (MOCK_ZFS_SSB_ON_VOLUMES=1 models the newer host).
+        if [[ "$prop" == "special_small_blocks" && "$(kind_of "$t")" == "volume" \
+                && "${MOCK_ZFS_SSB_ON_VOLUMES:-0}" != "1" ]]; then
+            echo "cannot set property for '$t': 'special_small_blocks' does not apply" \
+                "to datasets of this type" >&2
+            exit 255
+        fi
+        if [[ -n "$(prop_of "$t" "$prop")" ]]; then
+            awk -F'\t' -v n="$t" -v p="$prop" -v v="$val" 'BEGIN{OFS="\t"} {
+                if ($1=="P" && $2==n && $3==p) $4=v; print }' "$state" | rewrite
+        else
+            printf 'P\t%s\t%s\t%s\n' "$t" "$prop" "$val" >> "$state"
+        fi
+        if [[ "$prop" == "snapdev" ]]; then
+            while IFS= read -r s; do
+                if [[ "$val" == "visible" ]]; then link_dev "$s"; else unlink_dev "$s"; fi
+            done < <(snapshots_of "$t")
+        fi
+        exit 0
+        ;;
+    inherit)
+        awk -F'\t' -v n="$2" -v p="$1" '!($1=="P" && $2==n && $3==p)' "$state" | rewrite
+        exit 0
+        ;;
+    load-key)
+        t="${@: -1}"
+        enc=$(prop_of "$t" encryption)
+        [[ -n "$enc" && "$enc" != "off" ]] || die "cannot load key: not encrypted"
+        [[ "$(prop_of "$t" keystatus)" != "available" ]] || die "Key already loaded"
+        kl=$(prop_of "$t" keylocation)
+        [[ "$kl" == file:///* ]] || die "cannot load key: keylocation is prompt"
+        inject keyload && die "cannot load key: key file missing"
+        "$0" set "keystatus=available" "$t"
+        exit $?
+        ;;
+    mount)
+        "$0" set "mounted=yes" "${@: -1}"
+        exit $?
+        ;;
+    unmount)
+        "$0" set "mounted=no" "${@: -1}"
+        exit $?
+        ;;
+    holds)
+        found=0
+        for s in "$@"; do
+            [[ "$s" == -* ]] && continue
+            while IFS= read -r tag; do
+                printf '%s\t%s\t2026-01-01T00:00:00\n' "$s" "$tag"
+                found=1
+            done < <(held_tags_of "$s")
+        done
+        (( found )) || exit 1
+        exit 0
+        ;;
+    hold)
+        has_snap "$2" || die "cannot hold: no such snapshot"
+        [[ -z "$(held_tags_of "$2")" ]] || die "cannot hold '$1' on '$2': tag already exists"
+        printf 'H\t%s\t%s\n' "$2" "$1" >> "$state"
+        exit 0
+        ;;
+    release)
+        awk -F'\t' -v n="$2" -v t="$1" '!($1=="H" && $2==n && $3==t)' "$state" | rewrite
+        exit 0
+        ;;
+    send|receive)
+        exit 0
+        ;;
+    *)
+        exit 0
+        ;;
+esac
+EOF
+chmod +x "$MD_MOCKBIN/zfs"
+
+# Mock copy-back/replica engine: builds destfs from sourcefs through the mock
+# zfs so the engine's later steps see a consistent state. A raw receive of an
+# encrypted dataset arrives locked with keylocation=prompt, as real zfs does.
+cat > "$MD_MOCKBIN/zfs-migrate-send" << 'EOF'
+#!/usr/bin/bash
+# Mock zfs-migrate-send for tests/test-zfs-migrate-dataset.
+zfs_migrate_send() {
+    local kind prop value enc=0 s
+    printf 'migrate-send %s -> %s @%s\n' "${sourcefs:-}" "${destfs:-}" "${snapname:-}" \
+        >> "${OPLOG:-/dev/null}"
+    if [[ -n "${MOCK_SEND_FAIL:-}" ]]; then
+        echo "FATAL: (mock) transfer stopped" >&2
+        # zfs receive -s leaves the partial dataset behind with a receive
+        # resume token; the next run resumes from it.
+        if ! zfs list -H -o name "$destfs" >/dev/null 2>&1; then
+            if [[ "$(zfs get -H -o value type "$sourcefs")" == volume ]]; then
+                zfs create -s -V "$(zfs get -H -o value volsize "$sourcefs")" "$destfs"
+            else
+                zfs create "$destfs"
+            fi
+        fi
+        zfs set receive_resume_token=1-mock-resume-token "$destfs"
+        return "${MOCK_SEND_RC:-8}"
+    fi
+    kind=$(zfs get -H -o value type "$sourcefs")
+    if zfs list -H -o name "$destfs@$snapname" >/dev/null 2>&1; then return 0; fi
+    if zfs list -H -o name "$destfs" >/dev/null 2>&1; then zfs destroy -r "$destfs"; fi
+    local -a opts=()
+    while IFS=$'\t' read -r prop value; do
+        [[ "$prop" == "mountpoint" || "$prop" == "canmount" ]] && continue
+        opts+=(-o "$prop=$value")
+        [[ "$prop" == "encryption" ]] && enc=1
+    done < <(zfs get -H -o property,value -s local all "$sourcefs")
+    if [[ "$kind" == "volume" ]]; then
+        zfs create -s -V "$(zfs get -H -o value volsize "$sourcefs")" "${opts[@]}" "$destfs"
+    else
+        zfs create "${opts[@]}" "$destfs"
+    fi
+    if (( enc )); then
+        zfs set keylocation=prompt "$destfs"
+        zfs set keystatus=unavailable "$destfs"
+    fi
+    while IFS= read -r s; do
+        zfs list -H -o name "$destfs@${s#*@}" >/dev/null 2>&1 || zfs snapshot "$destfs@${s#*@}"
+    done < <(zfs list -Hrt snapshot -o name "$sourcefs")
+    return 0
+}
+EOF
+chmod +x "$MD_MOCKBIN/zfs-migrate-send"
+
+# Mock safe-iscsi-save: records its call, reports "saved".
+printf '#!/usr/bin/bash\necho "safe-iscsi-save" >> "${OPLOG:-/dev/null}"\nexit 0\n' \
+    > "$MD_MOCKBIN/safe-iscsi-save"
+chmod +x "$MD_MOCKBIN/safe-iscsi-save"
+
+# ---------------------------------------------------------------------------
+# Source the engine, skipping only its bootstrap (test-lib owns log_msg and
+# rootcheck); every library it loads is real.
+# ---------------------------------------------------------------------------
+
+source() {
+    local expanded="${1/#\~/$HOME}"
+    [[ "$expanded" == "$HOME/bashinit" ]] && return 0
+    [[ "$expanded" == "$repo_root/bin/bashinit" ]] && return 0
+    [[ "$expanded" == "$repo_root/bin/rootcheck" ]] && return 0
+    builtin source "$@"
+}
+NODE_LIB="$repo_root/lib/node-lib.sh"
+source "$engine"
+set +e +u +o pipefail
+unset -f source
+# Helper lookups the engine delegates at run time: the copy-back engine and
+# safe-iscsi-save are mocks; everything else resolves for real.
+_real_find=$(declare -f find_zfsutility_script \
+    | sed '1s/^find_zfsutility_script /_real_find_zfsutility_script /')
+eval "$_real_find"
+find_zfsutility_script() {
+    case "$1" in
+        zfs-migrate-send) printf '%s\n' "$MD_MOCKBIN/zfs-migrate-send" ;;
+        safe-iscsi-save) printf '%s\n' "$MD_MOCKBIN/safe-iscsi-save" ;;
+        *) _real_find_zfsutility_script "$@" ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
+# In-process mocks
+# ---------------------------------------------------------------------------
+
+zfs() { "$MD_MOCKBIN/zfs" "$@"; }
+
+# The copy pipeline's stages: the reader emits a marker, the writer drains it,
+# and sha256sum answers a fixed digest unless a mismatch is scripted.
+OPLOG_DD="$_mock_zfs_state_dir/dd.log"
+: > "$OPLOG_DD"
+dd() {
+    local a out=""
+    for a in "$@"; do [[ "$a" == of=* ]] && out="${a#of=}"; done
+    if [[ -n "$out" ]]; then
+        echo "DD:of=$out" >> "$OPLOG_DD"
+        cat > /dev/null
+        return 0
+    fi
+    (( _mock_dd_fail )) && return 1
+    printf 'payload'
+}
+sha256sum() {
+    if (( $# == 0 )); then
+        cat > /dev/null
+        printf 'deadbeef  -\n'
+        return 0
+    fi
+    printf '%s  %s\n' "$_mock_hash_dst" "$1"
+}
+pv() { cat; }
+sync() { :; }
+udevadm() { :; }
+losetup() {
+    if [[ -n "${_mock_loop_attached:-}" && "$*" == *"$_mock_loop_attached"* ]]; then
+        printf 'loop0\n'
+    fi
+    return 0
+}
+# Unset = stopped; "running" = running; "unknown" = no answer (unverifiable).
+qm() {
+    case "${1:-}" in
+        status)
+            if [[ "${_mock_vm_status[$2]:-stopped}" == "unknown" ]]; then return 1; fi
+            printf 'VM %s status: %s\n' "$2" "${_mock_vm_status[$2]:-stopped}"
+            ;;
+        *) return 0 ;;
+    esac
+}
+ssh() {
+    local vmid=""
+    echo "ssh $*" >> "$OPLOG"
+    case "$*" in
+        *"realpath /usr/local/lib/zfsutilities/current/bin"*) printf '/mock/current/bin\n' ;;
+        *"qm status"*)
+            # Regex: qm status ([0-9]+)
+            # Purpose: the VM id inside the remote status query.
+            [[ "$*" =~ qm\ status\ ([0-9]+) ]] && vmid="${BASH_REMATCH[1]}"
+            if [[ "${_mock_vm_status[$vmid]:-stopped}" == "unknown" ]]; then return 1; fi
+            printf 'status: %s\n' "${_mock_vm_status[$vmid]:-stopped}"
+            ;;
+    esac
+    return 0
+}
+rsync() {
+    local out=""
+    echo "rsync $*" >> "$OPLOG"
+    # The verification pass (dry-run with checksums) lists differences.
+    if [[ "$*" == *"-aHAXnc"* ]] && (( _mock_rsync_diff )); then
+        out=">f+++++++++ differ"
+    fi
+    [[ -z "$out" ]] || printf '%s\n' "$out"
+    if [[ "${_mock_rsync_rc:-0}" -ne 0 ]]; then return "$_mock_rsync_rc"; fi
+    # Otherwise the real rsync copies between the suite's real directories.
+    command rsync "$@"
+}
+
+# The engine removes the copy's temporary mountpoint after a filesystem
+# build; the suite keeps it so a test can inspect what rsync delivered (the
+# per-test reset removes the whole tree).
+rm() {
+    local a
+    for a in "$@"; do
+        case "$a" in
+            zfsutilities-migrate-copy.*|*/zfsutilities-migrate-copy.*) return 0 ;;
+        esac
+    done
+    command rm "$@"
+}
+
+# targetcli model: backstore name -> device; backstore name -> LUN index.
+declare -gA _mock_bs_dev=() _mock_bs_lun=()
+MD_ISCSI="iqn.2026-02.local.test:tank"
+targetcli() {
+    local bs lun
+    echo "targetcli $*" >> "$OPLOG"
+    case "$*" in
+        "/backstores/block ls")
+            for bs in "${!_mock_bs_dev[@]}"; do
+                printf '  o- %s ..................... [%s (10GiB) ...]\n' \
+                    "$bs" "${_mock_bs_dev[$bs]}"
+            done
+            ;;
+        "/iscsi ls")
+            printf 'o- %s  ................................ [TPGs: 1]\n' "$MD_ISCSI"
+            ;;
+        "/iscsi/$MD_ISCSI/tpg1/luns ls")
+            for bs in "${!_mock_bs_lun[@]}"; do
+                printf '    | o- lun%s  ..... [block/%s (%s) (10GiB)]\n' \
+                    "${_mock_bs_lun[$bs]}" "$bs" "${_mock_bs_dev[$bs]}"
+            done
+            ;;
+        "/backstores/block/"*" info")
+            bs="${2##*/}"
+            printf '  UDev path: %s\n' "${_mock_bs_dev[$bs]:-}"
+            ;;
+        "/iscsi/$MD_ISCSI/tpg1/acls ls") ;;
+        "/iscsi/$MD_ISCSI/tpg1/luns delete lun"*)
+            lun="${3##lun}"
+            for bs in "${!_mock_bs_lun[@]}"; do
+                if [[ "${_mock_bs_lun[$bs]}" == "$lun" ]]; then unset "_mock_bs_lun[$bs]"; fi
+            done
+            ;;
+        "/backstores/block delete "*)
+            unset "_mock_bs_dev[$3]"
+            ;;
+        "/backstores/block create "*)
+            _mock_bs_dev["$3"]="$4"
+            ;;
+        "/iscsi/$MD_ISCSI/tpg1/luns create "*)
+            _mock_bs_lun["${3##*/block/}"]="$4"
+            ;;
+    esac
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+SRC="tank/proxmox/vm-100-disk-0"
+SRC2="tank/data/plain-zvol"
+SRC_FS="tank/data/fs"
+SNAP="migrate-2026-11-30T10:00Z"
+MD_STATE_DIR="$ZFSUTILITIES_MIGRATE_STATE_DIR/migrate-dataset"
+STATEFILE="$MD_STATE_DIR/${SRC//\//%2F}.state"
+STAGE="hold/migrate_tank_datasets/proxmox/vm-100-disk-0-migrating"
+REPLICA="hold/migrate_tank_datasets/proxmox/vm-100-disk-0-replaced"
+declare -gA _mock_vm_status=()
+_mock_hash_dst="deadbeef"
+_mock_dd_fail=0
+_mock_loop_attached=""
+_mock_rsync_rc=0
+_mock_rsync_diff=0
+MOCK_SEND_FAIL=""
+_md_lock_holder=""
+
+md_reset() {
+    clear_test_log_file
+    rm -rf "$ZFSUTILITIES_MIGRATE_STATE_DIR" "$ZFSUTILITIES_ZVOL_DEV_PREFIX" \
+        "$MOCK_ZFS_FAIL_DIR" "$MD_TMP" "$ZFSLOCK_DIR/.locks" "$ZFSLOCK_DIR/.pids"
+    mkdir -p "$ZFSUTILITIES_MIGRATE_STATE_DIR" "$ZFSUTILITIES_ZVOL_DEV_PREFIX" \
+        "$MOCK_ZFS_FAIL_DIR" "$MD_TMP"
+    : > "$MOCK_ZFS_STATE"
+    : > "$MOCK_ZFS_LOG"
+    : > "$OPLOG"
+    : > "$OPLOG_DD"
+    : > "$ISCSI_MANIFEST"
+    : > "$ISCSI_ENCRYPTED_CONF"
+    unset _mock_vm_status _mock_bs_dev _mock_bs_lun
+    declare -gA _mock_vm_status=() _mock_bs_dev=() _mock_bs_lun=()
+    _mock_hash_dst="deadbeef"
+    _mock_dd_fail=0
+    _mock_loop_attached=""
+    _mock_rsync_rc=0
+    _mock_rsync_diff=0
+    export MOCK_SEND_FAIL=""
+    unset MOCK_SEND_RC
+    iscsi_teardown=()
+    migrate_dataset_encryption=""
+    migrate_dataset_keyformat=""
+    migrate_dataset_keylocation=""
+    md_single_node
+    md_row 'D\ttank\tfilesystem\n'
+    md_row 'D\thold\tfilesystem\n'
+    zfs set available=1099511627776 tank
+    zfs set available=1099511627776 hold
+    zfs create -s -V 10G -o volblocksize=16K -o compression=lz4 "$SRC"
+    zfs set used=524288000 "$SRC"
+    zfs snapshot "$SRC@daily-1"
+    zfs create -s -V 10G -o volblocksize=16K "$SRC2"
+    zfs set used=1048576 "$SRC2"
+    zfs create -o recordsize=128K -o compression=lz4 "$SRC_FS"
+    zfs set used=1048576 "$SRC_FS"
+    sourcefs="$SRC"
+    destfs="${SRC}-migrating"
+    keptfs="${SRC}-replaced"
+    snapname="$SNAP"
+    blocksize="64K"
+    profile_props=""
+    old_policy="discard"
+    holding_pool=""
+    transfer_rate_limit=""
+    restart_hint="Migrate"
+    migrate_action="build"
+    discard_kept="N"
+}
+
+md_row() { printf "$1" >> "$MOCK_ZFS_STATE"; }
+
+md_inherit() {   # dataset property value parent
+    md_row "I\t$1\t$2\t$3\t$4\n"
+}
+
+# Print the value of key $1 in the engine's state file for $2 (default SRC).
+md_state() {
+    local name="${2:-$sourcefs}" file
+    file="$MD_STATE_DIR/${name//\//%2F}.state"
+    [[ -f "$file" ]] || return 0
+    awk -F= -v k="$1" '$1==k { sub(/^[^=]*=/, ""); print; exit }' "$file"
+}
+
+md_zfs_calls() { cat "$MOCK_ZFS_LOG"; }
+
+md_oplog() { cat "$OPLOG"; }
+
+md_log() { cat "$(get_test_log_file)" 2>/dev/null; }
+
+md_exists() { zfs list -H -o name "$1" >/dev/null 2>&1; }
+
+md_local_props() {   # dataset -> "prop=value" lines of its local properties
+    zfs get -H -o property,value -s local all "$1" 2>/dev/null
+}
+
+md_need_dev() {
+    if [[ -z "$MD_BLOCK_DEV" ]]; then
+        test_skip "no block device for the fake /dev/zvol tree"
+        return 1
+    fi
+    return 0
+}
+
+md_two_node() {
+    NODE_CONF="$NODE_CONF_TWO"
+    source "$NODE_LIB"
+    _lio_target_list=""
+    _lio_warned_targets=()
+}
+
+md_single_node() {
+    NODE_CONF="$NODE_CONF_ONE"
+    source "$NODE_LIB"
+}
+
+# Hold a lock from another process so the engine's acquisition conflicts.
+# The holder lives until the test releases it (a bounded sleep, only so a
+# lost test cannot leave it behind); the wait for its lock file polls at
+# MD_LOCK_POLL_INTERVAL. Both are env-overridable timing knobs.
+md_hold_lock_elsewhere() {   # dataset type
+    bash -c '
+        source "$1/bin/bashinit" >/dev/null 2>&1
+        source "$1/bin/zfslockmanager"
+        ZFSLOCK_REMOTE_DISABLED=1 zfslock_init
+        ZFSLOCK_REMOTE_DISABLED=1 zfslock_acquire "$2" "$3" "another job"
+        sleep "${MD_HOLDER_LIFETIME:-30}"' _ "$repo_root" "$1" "$2" &
+    _md_lock_holder=$!
+    local i
+    for i in $(seq 1 "${MD_LOCK_POLLS:-100}"); do
+        [[ -n "$(ls "$ZFSLOCK_DIR/.locks" 2>/dev/null)" ]] && break
+        sleep "${MD_LOCK_POLL_INTERVAL:-0.02}"
+    done
+}
+
+md_release_lock_elsewhere() {
+    kill "$_md_lock_holder" 2>/dev/null
+    wait "$_md_lock_holder" 2>/dev/null
+    rm -rf "$ZFSLOCK_DIR/.locks" "$ZFSLOCK_DIR/.pids"
+}
+
+md_encrypt() {   # dataset
+    zfs set encryption=aes-256-gcm "$1"
+    zfs set keyformat=raw "$1"
+    zfs set keylocation=file:///keys/tank.key "$1"
+    zfs set keystatus=available "$1"
+}
+
+# A finished holding-pool build of $1, with the suite's default names.
+md_use_holding() {   # source
+    sourcefs="$1"
+    STAGE="hold/migrate_tank_datasets/${1#tank/}-migrating"
+    REPLICA="hold/migrate_tank_datasets/${1#tank/}-replaced"
+    destfs="$STAGE"
+    keptfs="$REPLICA"
+    holding_pool="hold"
+}
+
+# ---------------------------------------------------------------------------
+# Validation and pre-flight
+# ---------------------------------------------------------------------------
+
+test_action_required() {
+    test_start "an unknown or missing action is refused"
+    md_reset
+    migrate_action=""
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "FATAL: migrate_action must be"
+    migrate_action="frobnicate"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+}
+
+test_validate_refuses_bad_names() {
+    test_start "caller variables that could aim a destroy at the wrong dataset are refused"
+    md_reset
+    sourcefs="tank"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "must name a dataset below a pool root"
+    sourcefs="${SRC}@daily-1"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "must name a dataset, not a snapshot"
+    sourcefs="$SRC"
+    destfs="$SRC"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    destfs="${SRC}-migrating"
+    snapname="a@b"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    snapname="$SNAP"
+    old_policy="sideways"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "old_policy must be discard or keep"
+    old_policy="keep"
+    keptfs=""
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "keptfs is required"
+}
+
+test_build_refuses_copy_outside_the_pool() {
+    test_start "an in-place copy must sit beside its source; a staging copy in the holding pool"
+    md_reset
+    destfs="tank/elsewhere/migrating"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "destfs must sit beside sourcefs"
+    md_reset
+    md_use_holding "$SRC"
+    destfs="tank/somewhere/migrating"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "destfs must lie in a holding pool"
+}
+
+test_build_refuses_child_datasets() {
+    test_start "a dataset with children is refused and the children are named"
+    md_reset
+    zfs create tank/data/fs/child
+    sourcefs="$SRC_FS"
+    destfs="${SRC_FS}-migrating"
+    keptfs="${SRC_FS}-replaced"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "FATAL: $SRC_FS has child datasets"
+    assert_contains "$(md_log)" "tank/data/fs/child"
+    md_exists "$SRC_FS@$SNAP" && test_fail "a snapshot was taken" || test_pass
+}
+
+test_build_refuses_running_vm() {
+    test_start "a running VM on the dataset is refused"
+    md_reset
+    _mock_vm_status[100]="running"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "FATAL: 100 is running on $SRC"
+    md_exists "$SRC@$SNAP" && test_fail "a snapshot was taken" || test_pass
+}
+
+test_build_refuses_unverifiable_vm() {
+    test_start "a VM whose status cannot be read is refused"
+    md_reset
+    _mock_vm_status[100]="unknown"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "Cannot tell whether 100 is running"
+}
+
+test_build_refuses_loop_attached() {
+    test_start "a volume attached to a loop device is refused"
+    md_reset
+    _mock_loop_attached="$SRC"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "attached to a loop device"
+}
+
+test_build_refuses_existing_copy() {
+    test_start "a copy left by an earlier run is refused, never reused"
+    md_reset
+    zfs create -s -V 10G "$destfs"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "$destfs already exists"
+}
+
+test_build_refuses_existing_snapshot() {
+    test_start "a leftover migration snapshot is refused"
+    md_reset
+    zfs snapshot "$SRC@$SNAP"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "$SRC@$SNAP already exists"
+}
+
+test_build_refuses_existing_kept_name() {
+    test_start "in place with keep, an existing kept name is refused"
+    md_reset
+    old_policy="keep"
+    zfs create -s -V 10G "$keptfs"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "$keptfs already exists"
+}
+
+test_build_refuses_insufficient_space() {
+    test_start "insufficient free space is refused with the holding-pool route named"
+    md_reset
+    zfs set available=1000 tank
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "Not enough free space on tank"
+    assert_contains "$(md_log)" "holding-pool route"
+}
+
+test_build_uses_reservation_when_larger() {
+    test_start "a thick-provisioned volume needs room for its reservation"
+    md_reset
+    zfs set refreservation=10G "$SRC"
+    zfs set available=6000000000 tank
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "Not enough free space on tank"
+}
+
+test_build_lock_conflict() {
+    test_start "a lock held by another job refuses the build"
+    md_reset
+    md_hold_lock_elsewhere "$SRC" w
+    zfs_migrate_dataset </dev/null >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "Lock conflict"
+    md_release_lock_elsewhere
+    md_exists "$SRC@$SNAP" && test_fail "a snapshot was taken" || test_pass
+}
+
+test_locks_release_is_registered() {
+    test_start "the lock manager's exit release is armed even with a standing lock directory"
+    md_reset
+    md_need_dev || return 0
+    # A production host already has the lock directory, so the lock manager
+    # would never arm its exit release by itself; drop any arming earlier
+    # tests left in this shell and stand the directory up empty.
+    local -a kept=()
+    local h
+    for h in "${_EXIT_TRAP_HANDLERS[@]}"; do
+        [[ "$h" == "_zfslock_cleanup_trap" ]] || kept+=("$h")
+    done
+    _EXIT_TRAP_HANDLERS=("${kept[@]}")
+    mkdir -p "$ZFSLOCK_DIR/.locks" "$ZFSLOCK_DIR/.pids"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    local armed=0
+    for h in "${_EXIT_TRAP_HANDLERS[@]}"; do
+        [[ "$h" == "_zfslock_cleanup_trap" ]] && armed=1
+    done
+    [[ "$armed" -eq 1 ]] && test_pass || test_fail "lock manager exit release not armed"
+}
+
+# ---------------------------------------------------------------------------
+# Building the copy
+# ---------------------------------------------------------------------------
+
+test_build_volume_in_place() {
+    test_start "build snapshots, creates the replacement at the target block size, copies, verifies"
+    md_reset
+    md_need_dev || return 0
+    profile_props="compression=zstd logbias=throughput"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    md_exists "$SRC@$SNAP" && test_pass || test_fail "migration snapshot missing"
+    assert_equals "volume" "$(zfs get -H -o value type "$destfs")"
+    assert_equals "64K" "$(zfs get -H -o value volblocksize "$destfs")"
+    assert_equals "10737418240" "$(zfs get -Hp -o value volsize "$destfs")"
+    assert_equals "none" "$(zfs get -H -o value refreservation "$destfs")"
+    assert_equals "zstd" "$(zfs get -H -o value compression "$destfs")"
+    assert_equals "throughput" "$(zfs get -H -o value logbias "$destfs")"
+    # The original is untouched and its snapshot device is hidden again.
+    assert_equals "16K" "$(zfs get -H -o value volblocksize "$SRC")"
+    assert_equals "hidden" "$(zfs get -H -o value snapdev "$SRC")"
+    # The copy read the snapshot device and wrote the replacement's device.
+    assert_contains "$(md_zfs_calls)" "zfs set snapdev=visible $SRC"
+    assert_contains "$(cat "$OPLOG_DD")" "DD:of=$ZFSUTILITIES_ZVOL_DEV_PREFIX/$destfs"
+    assert_contains "$(md_log)" "Copy verified (sha256 match)"
+    assert_contains "$(md_log)" "INFO: ✓ Copy built and verified: $destfs"
+    assert_contains "$(md_log)" "INFO: Migrating $SRC (volume): 16K → 64K, in place."
+    assert_equals "staged" "$(md_state phase)"
+    assert_equals "16K" "$(md_state blocksize_before)"
+    assert_equals "64K" "$(md_state blocksize)"
+}
+
+test_build_property_order() {
+    test_start "properties land on the copy before its data is written"
+    md_reset
+    md_need_dev || return 0
+    zfs set logbias=latency "$SRC"
+    profile_props="compression=zstd"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    local create_line profile_line copy_line
+    create_line=$(grep -n -F "zfs create -s -V" "$MOCK_ZFS_LOG" | head -1 | cut -d: -f1)
+    profile_line=$(grep -n -F "zfs set compression=zstd $destfs" "$MOCK_ZFS_LOG" \
+        | head -1 | cut -d: -f1)
+    copy_line=$(grep -n -F "zfs set snapdev=visible" "$MOCK_ZFS_LOG" | head -1 | cut -d: -f1)
+    if [[ -z "$create_line" || -z "$profile_line" || -z "$copy_line" ]]; then
+        test_fail "expected create, profile set, and copy calls in the log"
+        return 0
+    fi
+    if (( create_line < profile_line && profile_line < copy_line )); then
+        test_pass
+    else
+        test_fail "order create=$create_line profile=$profile_line copy=$copy_line"
+    fi
+    # The source's own local properties are replayed onto the copy.
+    assert_contains "$(md_zfs_calls)" "zfs set logbias=latency $destfs"
+    assert_contains "$(md_zfs_calls)" "zfs set compression=lz4 $destfs"
+}
+
+test_build_replay_skips_creation_only_props() {
+    test_start "replay never resets the block size or volsize"
+    md_reset
+    md_need_dev || return 0
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    local calls
+    calls=$(md_zfs_calls)
+    if [[ "$calls" == *"zfs set volblocksize="* || "$calls" == *"zfs set volsize="* ]]; then
+        test_fail "replay touched a creation-only property"
+    else
+        test_pass
+    fi
+}
+
+test_build_encrypted_own_root() {
+    test_start "an own-root encrypted zvol gets an encrypted replacement with the same key"
+    md_reset
+    md_need_dev || return 0
+    md_encrypt "$SRC"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    assert_contains "$(md_zfs_calls)" \
+        "encryption=aes-256-gcm -o keyformat=raw -o keylocation=file:///keys/tank.key $destfs"
+    assert_equals "aes-256-gcm" "$(zfs get -H -o value encryption "$destfs")"
+    assert_equals "available" "$(zfs get -H -o value keystatus "$destfs")"
+    assert_equals "file:///keys/tank.key" "$(md_state keylocation)"
+    # keylocation was given at creation; replay must not set it again.
+    if grep -F "zfs set keylocation=" "$MOCK_ZFS_LOG" \
+            | grep -q -F " $destfs"; then
+        test_fail "replay set keylocation on the copy"
+    else
+        test_pass
+    fi
+}
+
+test_build_encrypted_inherited_in_place() {
+    test_start "a zvol inheriting its encryption in place needs no key handling"
+    md_reset
+    md_need_dev || return 0
+    zfs set encryption=aes-256-gcm "$SRC"
+    zfs set encryptionroot=tank/proxmox "$SRC"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    if grep -F "zfs create -s -V" "$MOCK_ZFS_LOG" | grep -q "encryption="; then
+        test_fail "an inherited-encryption copy was created as its own root"
+    else
+        test_pass
+    fi
+}
+
+test_build_encrypted_refuses_locked_key() {
+    test_start "an encrypted zvol whose key is not loaded is refused"
+    md_reset
+    md_encrypt "$SRC"
+    zfs set keystatus=unavailable "$SRC"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "The key for $SRC is not loaded"
+}
+
+test_build_encrypted_refuses_prompt_key() {
+    test_start "an encrypted zvol with a prompt key location is refused"
+    md_reset
+    md_encrypt "$SRC"
+    zfs set keylocation=prompt "$SRC"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "file:// key loads without a prompt"
+}
+
+test_build_hash_mismatch_rolls_back() {
+    test_start "a copy that fails verification is removed and the original is untouched"
+    md_reset
+    md_need_dev || return 0
+    _mock_hash_dst="cafecafe"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "FATAL: $destfs does not match $SRC"
+    md_exists "$destfs" && test_fail "copy left behind" || test_pass
+    md_exists "$SRC@$SNAP" && test_fail "snapshot left behind" || test_pass
+    [[ -f "$STATEFILE" ]] && test_fail "state file left behind" || test_pass
+    assert_equals "16K" "$(zfs get -H -o value volblocksize "$SRC")"
+    assert_equals "hidden" "$(zfs get -H -o value snapdev "$SRC")"
+}
+
+test_build_copy_failure_rolls_back() {
+    test_start "a failed copy is removed and the original is untouched"
+    md_reset
+    md_need_dev || return 0
+    _mock_dd_fail=1
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "FATAL: The copy of $SRC onto $destfs failed."
+    md_exists "$destfs" && test_fail "copy left behind" || test_pass
+    md_exists "$SRC@$SNAP" && test_fail "snapshot left behind" || test_pass
+}
+
+test_build_create_failure_rolls_back() {
+    test_start "a copy that cannot be created is not left half-made"
+    md_reset
+    md_need_dev || return 0
+    touch "$MOCK_ZFS_FAIL_DIR/create"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "Could not create $destfs"
+    md_exists "$SRC@$SNAP" && test_fail "snapshot left behind" || test_pass
+    [[ -f "$STATEFILE" ]] && test_fail "state file left behind" || test_pass
+}
+
+test_build_profile_failure_rolls_back() {
+    test_start "a profile property zfs refuses stops the build before any copy"
+    md_reset
+    md_need_dev || return 0
+    profile_props="compression=zstd"
+    touch "$MOCK_ZFS_FAIL_DIR/set:compression"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "Could not apply compression=zstd to $destfs"
+    [[ -s "$OPLOG_DD" ]] && test_fail "data was copied" || test_pass
+    md_exists "$destfs" && test_fail "copy left behind" || test_pass
+}
+
+# ---------------------------------------------------------------------------
+# Swapping the copy in (in place)
+# ---------------------------------------------------------------------------
+
+test_swap_discard() {
+    test_start "swap discards the original and puts the verified copy under its name"
+    md_reset
+    md_need_dev || return 0
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    migrate_action="swap"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    assert_equals "64K" "$(zfs get -H -o value volblocksize "$SRC")"
+    assert_equals "lz4" "$(zfs get -H -o value compression "$SRC")"
+    md_exists "$destfs" && test_fail "replacement still under its build name" || test_pass
+    md_exists "$keptfs" && test_fail "a kept copy exists under discard" || test_pass
+    [[ -f "$STATEFILE" ]] && test_fail "state file left behind" || test_pass
+    assert_contains "$(md_log)" "INFO: ✓ $SRC rewritten (in place; block size 16K → 64K)."
+}
+
+test_swap_keep() {
+    test_start "swap with keep renames the original and keeps its snapshots"
+    md_reset
+    md_need_dev || return 0
+    old_policy="keep"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    migrate_action="swap"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    assert_equals "64K" "$(zfs get -H -o value volblocksize "$SRC")"
+    assert_equals "16K" "$(zfs get -H -o value volblocksize "$keptfs")"
+    md_exists "$keptfs@daily-1" && test_pass || test_fail "kept copy lost its snapshot"
+    md_exists "$SRC@daily-1" && test_fail "new dataset carries old snapshots" || test_pass
+    assert_contains "$(md_log)" "The pre-migrate copy is kept as $keptfs"
+}
+
+test_swap_refuses_without_a_build() {
+    test_start "swap without a build in progress is refused"
+    md_reset
+    migrate_action="swap"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "No migration of $SRC is in progress"
+}
+
+test_swap_refuses_unverified_copy() {
+    test_start "swap refuses a copy whose build did not finish"
+    md_reset
+    md_need_dev || return 0
+    _mock_hash_dst="cafecafe"
+    zfs_migrate_dataset >/dev/null 2>&1
+    # A state file with the build phase, as a cancelled copy would leave.
+    mkdir -p "$MD_STATE_DIR"
+    printf 'phase=building\nkind=volume\nblocksize=64K\n' > "$STATEFILE"
+    zfs create -s -V 10G -o volblocksize=64K "$destfs"
+    migrate_action="swap"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "is not verified (phase: building)"
+    assert_equals "16K" "$(zfs get -H -o value volblocksize "$SRC")"
+}
+
+test_swap_refuses_stale_copy() {
+    test_start "swap refuses a copy made before the dataset was written to"
+    md_reset
+    md_need_dev || return 0
+    zfs_migrate_dataset >/dev/null 2>&1
+    zfs set "written@$SNAP=4096" "$SRC"
+    migrate_action="swap"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "FATAL: $SRC was written since @$SNAP (4096 bytes)"
+    assert_equals "16K" "$(zfs get -H -o value volblocksize "$SRC")"
+    md_exists "$destfs" || test_fail "the copy was removed"
+}
+
+test_swap_refuses_gone_snapshot() {
+    test_start "swap refuses when the migration snapshot is gone"
+    md_reset
+    md_need_dev || return 0
+    zfs_migrate_dataset >/dev/null 2>&1
+    zfs destroy "$SRC@$SNAP"
+    migrate_action="swap"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "is gone — the copy can no longer be proven"
+}
+
+test_swap_refuses_running_vm() {
+    test_start "swap refuses when the VM started after the build"
+    md_reset
+    md_need_dev || return 0
+    zfs_migrate_dataset >/dev/null 2>&1
+    _mock_vm_status[100]="running"
+    migrate_action="swap"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "is running on $SRC"
+    assert_equals "16K" "$(zfs get -H -o value volblocksize "$SRC")"
+}
+
+test_swap_refuses_held_snapshots_when_discarding() {
+    test_start "held snapshots block a discarding swap but not a keeping one"
+    md_reset
+    md_need_dev || return 0
+    zfs hold keep "$SRC@daily-1"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    migrate_action="swap"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "FATAL: $SRC has 1 snapshot hold(s)"
+    assert_equals "16K" "$(zfs get -H -o value volblocksize "$SRC")"
+    old_policy="keep"
+    keptfs="${SRC}-replaced"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    zfs holds -H "$keptfs@daily-1" >/dev/null 2>&1 \
+        && test_pass || test_fail "the kept copy lost its hold"
+}
+
+test_swap_refuses_dependent_clones_when_discarding() {
+    test_start "snapshots with dependent clones block a discarding swap"
+    md_reset
+    md_need_dev || return 0
+    zfs set clones=tank/other "$SRC@daily-1"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    migrate_action="swap"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "FATAL: $SRC has 1 snapshot(s) with dependent clones"
+}
+
+test_swap_refuses_existing_kept_name() {
+    test_start "swap with keep refuses when the kept name is taken meanwhile"
+    md_reset
+    md_need_dev || return 0
+    old_policy="keep"
+    zfs_migrate_dataset >/dev/null 2>&1
+    zfs create -s -V 1G "$keptfs"
+    migrate_action="swap"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "$keptfs already exists"
+}
+
+test_swap_reattaches_after_failed_destroy() {
+    test_start "a destroy that fails after the iSCSI teardown leaves the original exported"
+    md_reset
+    md_need_dev || return 0
+    md_two_node
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    _mock_bs_dev[vm-100-disk-0]="$ZFSUTILITIES_ZVOL_DEV_PREFIX/$SRC"
+    _mock_bs_lun[vm-100-disk-0]=3
+    printf 'vm-100-disk-0\n' > "$ISCSI_MANIFEST"
+    touch "$MOCK_ZFS_FAIL_DIR/destroy"
+    migrate_action="swap"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "Could not remove $SRC — nothing was swapped."
+    assert_equals "3" "${_mock_bs_lun[vm-100-disk-0]:-}"
+    assert_equals "$ZFSUTILITIES_ZVOL_DEV_PREFIX/$SRC" "${_mock_bs_dev[vm-100-disk-0]:-}"
+}
+
+test_swap_resume_after_source_removed() {
+    test_start "a swap interrupted after the original was removed finishes on re-run"
+    md_reset
+    md_need_dev || return 0
+    zfs_migrate_dataset >/dev/null 2>&1
+    # The window between the destroy and the rename.
+    zfs destroy -r "$SRC"
+    sed -i 's/^phase=.*/phase=source_removed/' "$STATEFILE"
+    migrate_action="swap"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    assert_equals "64K" "$(zfs get -H -o value volblocksize "$SRC")"
+    [[ -f "$STATEFILE" ]] && test_fail "state file left behind" || test_pass
+}
+
+test_swap_resume_tail() {
+    test_start "a swap interrupted after the rename only finishes its tail"
+    md_reset
+    md_need_dev || return 0
+    zfs_migrate_dataset >/dev/null 2>&1
+    zfs destroy -r "$SRC"
+    zfs rename "$destfs" "$SRC"
+    sed -i 's/^phase=.*/phase=swapped/' "$STATEFILE"
+    migrate_action="swap"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    assert_equals "64K" "$(zfs get -H -o value volblocksize "$SRC")"
+    [[ -f "$STATEFILE" ]] && test_fail "state file left behind" || test_pass
+}
+
+test_swap_refuses_gone_source_without_state() {
+    test_start "a missing original with no state is never touched"
+    md_reset
+    mkdir -p "$MD_STATE_DIR"
+    zfs create -s -V 10G "$destfs"
+    printf 'phase=staged\nkind=volume\n' > "$STATEFILE"
+    zfs destroy -r "$SRC"
+    migrate_action="swap"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "never recorded removing"
+}
+
+# ---------------------------------------------------------------------------
+# Two-node swap: iSCSI export
+# ---------------------------------------------------------------------------
+
+test_swap_detaches_and_reattaches_iscsi() {
+    test_start "two-node swap tears the LUN down and re-creates it at the same index"
+    md_reset
+    md_need_dev || return 0
+    md_two_node
+    _mock_bs_dev[vm-100-disk-0]="$ZFSUTILITIES_ZVOL_DEV_PREFIX/$SRC"
+    _mock_bs_lun[vm-100-disk-0]=3
+    printf 'vm-100-disk-0\n' > "$ISCSI_MANIFEST"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    migrate_action="swap"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    assert_equals "64K" "$(zfs get -H -o value volblocksize "$SRC")"
+    assert_equals "3" "${_mock_bs_lun[vm-100-disk-0]:-}"
+    assert_equals "$ZFSUTILITIES_ZVOL_DEV_PREFIX/$SRC" "${_mock_bs_dev[vm-100-disk-0]:-}"
+    assert_contains "$(md_oplog)" "targetcli /iscsi/$MD_ISCSI/tpg1/luns delete lun3"
+    assert_contains "$(md_oplog)" "targetcli /backstores/block delete vm-100-disk-0"
+    assert_contains "$(md_oplog)" \
+        "targetcli /backstores/block create vm-100-disk-0 $ZFSUTILITIES_ZVOL_DEV_PREFIX/$SRC"
+    assert_contains "$(md_oplog)" \
+        "targetcli /iscsi/$MD_ISCSI/tpg1/luns create /backstores/block/vm-100-disk-0 3"
+    assert_contains "$(md_oplog)" "safe-iscsi-save"
+    assert_contains "$(md_oplog)" "rescan-storage"
+    assert_equals "vm-100-disk-0" "$(cat "$ISCSI_MANIFEST")"
+    # The LUN came down before the backstore came back up.
+    local down up
+    down=$(grep -n -F "luns delete lun3" "$OPLOG" | head -1 | cut -d: -f1)
+    up=$(grep -n -F "luns create /backstores/block/vm-100-disk-0 3" "$OPLOG" \
+        | head -1 | cut -d: -f1)
+    [[ -n "$down" && -n "$up" && "$down" -lt "$up" ]] && test_pass \
+        || test_fail "LUN delete ($down) must precede its create ($up)"
+}
+
+test_swap_resumes_iscsi_from_state() {
+    test_start "an interrupted swap that already unplugged the LUN re-creates it from state"
+    md_reset
+    md_need_dev || return 0
+    md_two_node
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    # The earlier attempt recorded the export and unplugged it, then died.
+    sed -i -e 's/^phase=.*/phase=tearing_down/' \
+        -e "s|^iscsi=.*|iscsi=$MD_ISCSI:3:vm-100-disk-0:N|" "$STATEFILE"
+    migrate_action="swap"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    assert_equals "3" "${_mock_bs_lun[vm-100-disk-0]:-}"
+    assert_equals "$ZFSUTILITIES_ZVOL_DEV_PREFIX/$SRC" "${_mock_bs_dev[vm-100-disk-0]:-}"
+    assert_contains "$(md_oplog)" \
+        "targetcli /iscsi/$MD_ISCSI/tpg1/luns create /backstores/block/vm-100-disk-0 3"
+}
+
+test_swap_two_node_refuses_unverifiable_vm() {
+    test_start "two-node swap refuses when the compute host cannot vouch for the VM"
+    md_reset
+    md_need_dev || return 0
+    md_two_node
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    _mock_vm_status[100]="unknown"
+    migrate_action="swap"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "Cannot tell whether 100 is running on comphost"
+    assert_equals "16K" "$(zfs get -H -o value volblocksize "$SRC")"
+}
+
+test_swap_skips_iscsi_for_non_vm_names() {
+    test_start "a volume without a Proxmox disk name never touches iSCSI"
+    md_reset
+    md_need_dev || return 0
+    md_two_node
+    sourcefs="$SRC2"
+    destfs="${SRC2}-migrating"
+    keptfs="${SRC2}-replaced"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    migrate_action="swap"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    if grep -q "targetcli" "$OPLOG"; then test_fail "targetcli was consulted"
+    else test_pass; fi
+}
+
+# ---------------------------------------------------------------------------
+# Holding pool
+# ---------------------------------------------------------------------------
+
+test_holding_build_pins_inherited_properties() {
+    test_start "a staging copy in another pool pins the inherited properties that shape blocks"
+    md_reset
+    md_need_dev || return 0
+    md_use_holding "$SRC2"
+    md_inherit "$SRC2" compression zstd tank
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    assert_equals "volume" "$(zfs get -H -o value type "$STAGE" 2>/dev/null)"
+    assert_equals "64K" "$(zfs get -H -o value volblocksize "$STAGE")"
+    assert_equals "zstd" "$(zfs get -H -o value compression "$STAGE")"
+    assert_contains "$(md_zfs_calls)" "zfs set compression=zstd $STAGE"
+    assert_contains "$(md_state inherit_back)" "compression"
+    md_exists "$STAGE@$SNAP-staged" && test_pass || test_fail "no completion marker"
+    assert_equals "hold/migrate_tank_datasets" "$(md_state created_root)"
+    assert_equals "16K" "$(zfs get -H -o value volblocksize "$SRC2")"
+    assert_contains "$(md_log)" "via holding pool hold."
+}
+
+test_holding_pin_skips_a_property_the_kind_refuses() {
+    test_start "pinning skips special_small_blocks on a zvol and still carries the rest"
+    md_reset
+    md_need_dev || return 0
+    md_use_holding "$SRC2"
+    md_inherit "$SRC2" compression zstd tank
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    assert_equals "zstd" "$(zfs get -H -o value compression "$STAGE")"
+    # The query used the real one-word property list.
+    local pin_list="compression,checksum,copies,dedup,special_small_blocks"
+    pin_list+=",primarycache,secondarycache,logbias,sync"
+    assert_contains "$(md_zfs_calls)" \
+        "zfs get -H -o property,value,source $pin_list $SRC2"
+    assert_contains "$(md_log)" "VERB: special_small_blocks does not apply to $STAGE; not carried."
+    # Every inherited or default property the copy carried is recorded,
+    # so the copy-back can release it again on the source pool.
+    assert_equals \
+        "compression checksum copies dedup primarycache secondarycache logbias sync" \
+        "$(md_state inherit_back)"
+    md_exists "$STAGE@$SNAP-staged" && test_pass || test_fail "build did not finish"
+}
+
+test_holding_pin_carries_the_property_where_zfs_accepts_it() {
+    test_start "pinning carries special_small_blocks where the host accepts it on a zvol"
+    md_reset
+    md_need_dev || return 0
+    md_use_holding "$SRC2"
+    export MOCK_ZFS_SSB_ON_VOLUMES=1
+    zfs_migrate_dataset >/dev/null 2>&1
+    local rc=$?
+    unset MOCK_ZFS_SSB_ON_VOLUMES
+    assert_rc 0 "$rc"
+    assert_equals "0" "$(zfs get -H -o value special_small_blocks "$STAGE")"
+    assert_contains "$(md_state inherit_back)" "special_small_blocks"
+}
+
+test_holding_pin_refusal_is_fatal() {
+    test_start "any other refused property stops the build before data is copied"
+    md_reset
+    md_need_dev || return 0
+    md_use_holding "$SRC2"
+    touch "$MOCK_ZFS_FAIL_DIR/set:checksum"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "FATAL: Could not carry checksum=on onto $STAGE"
+    md_exists "$STAGE" && test_fail "copy left behind" || test_pass
+    md_exists "$SRC2@$SNAP" && test_fail "snapshot left behind" || test_pass
+}
+
+test_holding_rebuild_discard() {
+    test_start "holding-pool rebuild removes the original, sends the copy back, releases pins"
+    md_reset
+    md_need_dev || return 0
+    md_use_holding "$SRC2"
+    md_inherit "$SRC2" compression zstd tank
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    migrate_action="rebuild"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    assert_equals "64K" "$(zfs get -H -o value volblocksize "$SRC2")"
+    # The pinned property rode the stream as a local setting and was released.
+    if md_local_props "$SRC2" | grep -q '^compression='; then
+        test_fail "compression stayed local after the copy-back"
+    else
+        test_pass
+    fi
+    md_exists "$SRC2@$SNAP-staged" && test_fail "copy-back snapshot left behind" || test_pass
+    md_exists "$STAGE" && test_fail "staging copy left behind" || test_pass
+    md_exists hold/migrate_tank_datasets && test_fail "namespace left behind" || test_pass
+    [[ -f "$STATEFILE" ]] && test_fail "state file left behind" || test_pass
+    assert_contains "$(md_oplog)" "migrate-send $STAGE -> $SRC2 @$SNAP-staged"
+    assert_contains "$(md_log)" \
+        "INFO: ✓ $SRC2 rewritten (via holding pool hold; block size 16K → 64K)."
+}
+
+test_holding_rebuild_keeps_local_properties() {
+    test_start "copy-back keeps the original's local properties"
+    md_reset
+    md_need_dev || return 0
+    md_use_holding "$SRC2"
+    zfs set logbias=throughput "$SRC2"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    migrate_action="rebuild"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    assert_equals "throughput" "$(zfs get -H -o value logbias "$SRC2")"
+    assert_equals "local" "$(zfs get -H -o source logbias "$SRC2")"
+}
+
+test_holding_rebuild_exact_space_check() {
+    test_start "rebuild refuses before removing anything when the rewritten data will not fit"
+    md_reset
+    md_need_dev || return 0
+    md_use_holding "$SRC2"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    # The check reads the staging copy's recorded footprint (1 MiB) plus
+    # ten percent headroom: 1153433 bytes must be free after the original
+    # (1 MiB used) goes.
+    sed -i 's/^staged_used=.*/staged_used=1048576/' \
+        "$MD_STATE_DIR/tank%2Fdata%2Fplain-zvol.state"
+    zfs set available=1000 tank
+    migrate_action="rebuild"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "will not fit back on tank once the original is removed"
+    assert_equals "16K" "$(zfs get -H -o value volblocksize "$SRC2")"
+    md_exists "$STAGE" || test_fail "the staging copy was removed"
+}
+
+test_holding_rebuild_exact_space_boundary() {
+    test_start "rebuild proceeds on exactly the headroom it demands, and one byte less refuses"
+    md_reset
+    md_need_dev || return 0
+    md_use_holding "$SRC2"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    sed -i 's/^staged_used=.*/staged_used=1048576/' \
+        "$MD_STATE_DIR/tank%2Fdata%2Fplain-zvol.state"
+    # SRC2 uses 1048576; the original's space comes back: need 1153433.
+    zfs set available=$((1153433 - 1048576 - 1)) tank
+    migrate_action="rebuild"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    zfs set available=$((1153433 - 1048576)) tank
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    assert_equals "64K" "$(zfs get -H -o value volblocksize "$SRC2")"
+    md_exists "$STAGE" && test_fail "staging copy left behind" || test_pass
+}
+
+test_holding_rebuild_keep_with_replica() {
+    test_start "holding-pool rebuild with keep replicates the original first, holds included"
+    md_reset
+    md_need_dev || return 0
+    md_use_holding "$SRC2"
+    old_policy="keep"
+    zfs snapshot "$SRC2@weekly-1"
+    zfs hold keep "$SRC2@weekly-1"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    assert_contains "$(md_oplog)" "migrate-send $SRC2 -> $REPLICA @$SNAP"
+    assert_equals "16K" "$(zfs get -H -o value volblocksize "$REPLICA")"
+    md_exists "$REPLICA@weekly-1" && test_pass || test_fail "replica lacks the snapshots"
+    zfs holds -H "$REPLICA@weekly-1" 2>/dev/null | grep -q keep \
+        && test_pass || test_fail "the replica carries no hold"
+    migrate_action="rebuild"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    assert_equals "64K" "$(zfs get -H -o value volblocksize "$SRC2")"
+    assert_equals "16K" "$(zfs get -H -o value volblocksize "$REPLICA")"
+    md_exists "$REPLICA@weekly-1" || test_fail "the replica was removed"
+    md_exists "$STAGE" && test_fail "staging copy left behind" || test_pass
+    assert_contains "$(md_log)" "The pre-migrate copy is kept as $REPLICA"
+}
+
+test_holding_rebuild_resume_after_source_removed() {
+    test_start "an interrupted copy-back resumes after the original is gone"
+    md_reset
+    md_need_dev || return 0
+    md_use_holding "$SRC2"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    zfs destroy -r "$SRC2"
+    sed -i 's/^phase=.*/phase=source_removed/' \
+        "$MD_STATE_DIR/tank%2Fdata%2Fplain-zvol.state"
+    migrate_action="rebuild"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    assert_equals "64K" "$(zfs get -H -o value volblocksize "$SRC2")"
+    md_exists "$STAGE" && test_fail "staging copy left behind" || test_pass
+}
+
+test_holding_rebuild_interrupted_copyback_resumes_from_the_token() {
+    test_start "an interrupted copy-back leaves an incomplete dataset and a re-run resumes it"
+    md_reset
+    md_need_dev || return 0
+    md_use_holding "$SRC2"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    export MOCK_SEND_FAIL=1
+    migrate_action="rebuild"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 2 "$?"
+    assert_contains "$(md_log)" "copy-back of $SRC2 was interrupted — re-run to resume it"
+    md_exists "$STAGE" || test_fail "the staging copy was removed"
+    [[ -f "$MD_STATE_DIR/tank%2Fdata%2Fplain-zvol.state" ]] \
+        || test_fail "state file removed"
+    # zfs receive -s: the partial dataset exists under the original's name
+    # and carries the receive resume token.
+    assert_equals "1-mock-resume-token" \
+        "$(zfs get -H -o value receive_resume_token "$SRC2")"
+    assert_equals "source_removed" "$(md_state phase "$SRC2")"
+    export MOCK_SEND_FAIL=""
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    assert_equals "64K" "$(zfs get -H -o value volblocksize "$SRC2")"
+    assert_equals "-" "$(zfs get -H -o value receive_resume_token "$SRC2")"
+    md_exists "$STAGE" && test_fail "staging copy left behind" || test_pass
+    [[ -f "$MD_STATE_DIR/tank%2Fdata%2Fplain-zvol.state" ]] \
+        && test_fail "state file left behind" || test_pass
+}
+
+test_holding_rebuild_failed_copyback_keeps_state() {
+    test_start "a copy-back that failed (not interrupted) keeps the staging copy for a re-run"
+    md_reset
+    md_need_dev || return 0
+    md_use_holding "$SRC2"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    export MOCK_SEND_FAIL=1 MOCK_SEND_RC=1
+    migrate_action="rebuild"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 2 "$?"
+    assert_contains "$(md_log)" \
+        "FATAL: The copy-back of $SRC2 failed — fix the cause named above, then run again."
+    md_exists "$STAGE" || test_fail "the staging copy was removed"
+    [[ -f "$MD_STATE_DIR/tank%2Fdata%2Fplain-zvol.state" ]] \
+        || test_fail "state file removed"
+    export MOCK_SEND_FAIL=""
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    assert_equals "64K" "$(zfs get -H -o value volblocksize "$SRC2")"
+    md_exists "$STAGE" && test_fail "staging copy left behind" || test_pass
+}
+
+test_holding_rebuild_tail_failure_finishes_without_resending() {
+    test_start "a copy-back tail that fails is finished by a re-run that sends no data again"
+    md_reset
+    md_use_fs
+    md_use_holding "$SRC_FS"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    touch "$MOCK_ZFS_FAIL_DIR/set:mountpoint"
+    migrate_action="rebuild"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 2 "$?"
+    assert_contains "$(md_log)" "FATAL: Could not restore mountpoint on $SRC_FS — re-run to finish."
+    assert_equals "swapped" "$(md_state phase "$SRC_FS")"
+    md_exists "$STAGE" || test_fail "the staging copy was removed"
+    rm -f "$MOCK_ZFS_FAIL_DIR/set:mountpoint"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    assert_equals "$FS_MNT" "$(zfs get -H -o value mountpoint "$SRC_FS")"
+    assert_equals "64K" "$(zfs get -H -o value recordsize "$SRC_FS")"
+    md_exists "$STAGE" && test_fail "staging copy left behind" || test_pass
+    [[ -f "$MD_STATE_DIR/tank%2Fdata%2Ffs.state" ]] \
+        && test_fail "state file left behind" || test_pass
+    assert_equals 1 "$(grep -c "migrate-send $STAGE -> $SRC_FS @" "$OPLOG")"
+}
+
+test_holding_replica_replication_stops_with_its_cause() {
+    test_start "the kept copy's replication names an interruption and a failure apart, and resumes"
+    local state_file="$MD_STATE_DIR/tank%2Fdata%2Fplain-zvol.state"
+    md_reset
+    md_need_dev || return 0
+    md_use_holding "$SRC2"
+    old_policy="keep"
+    export MOCK_SEND_FAIL=1
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" \
+        "FATAL: The kept copy $REPLICA was interrupted — re-run to resume it."
+    assert_equals "1-mock-resume-token" \
+        "$(zfs get -H -o value receive_resume_token "$REPLICA")"
+    md_reset
+    md_need_dev || return 0
+    md_use_holding "$SRC2"
+    old_policy="keep"
+    export MOCK_SEND_FAIL=1 MOCK_SEND_RC=1
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" \
+        "FATAL: The kept copy $REPLICA failed — fix the cause named above, then run again."
+    export MOCK_SEND_FAIL=""
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    md_exists "$REPLICA" && test_pass || test_fail "the re-run built no kept copy"
+}
+
+test_holding_rollback_replication_stops_with_its_cause() {
+    test_start "a rollback's replication names an interruption and a failure apart, and resumes"
+    md_reset
+    md_need_dev || return 0
+    md_use_holding "$SRC2"
+    old_policy="keep"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    migrate_action="rebuild"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    migrate_action="rollback"
+    export MOCK_SEND_FAIL=1
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 2 "$?"
+    assert_contains "$(md_log)" \
+        "FATAL: Sending $REPLICA back to $SRC2 was interrupted — re-run to resume it."
+    md_reset
+    md_need_dev || return 0
+    md_use_holding "$SRC2"
+    old_policy="keep"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    migrate_action="rebuild"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    migrate_action="rollback"
+    export MOCK_SEND_FAIL=1 MOCK_SEND_RC=1
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 2 "$?"
+    assert_contains "$(md_log)" \
+        "FATAL: Sending $REPLICA back to $SRC2 failed — fix the cause named above, then run again."
+    export MOCK_SEND_FAIL=""
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    assert_equals "16K" "$(zfs get -H -o value volblocksize "$SRC2")"
+    md_exists "$REPLICA" || test_fail "the replica is gone"
+    [[ -f "$MD_STATE_DIR/tank%2Fdata%2Fplain-zvol.state" ]] \
+        && test_fail "state file left behind" || test_pass
+}
+
+test_holding_rebuild_encrypted_restores_key() {
+    test_start "an encrypted dataset comes back from the holding pool with its key loaded"
+    md_reset
+    md_need_dev || return 0
+    md_use_holding "$SRC2"
+    md_encrypt "$SRC2"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    assert_equals "available" "$(zfs get -H -o value keystatus "$STAGE")"
+    migrate_action="rebuild"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    assert_equals "file:///keys/tank.key" "$(zfs get -H -o value keylocation "$SRC2")"
+    assert_equals "available" "$(zfs get -H -o value keystatus "$SRC2")"
+}
+
+test_holding_rollback() {
+    test_start "rollback sends the kept replica back under the original name"
+    md_reset
+    md_need_dev || return 0
+    md_use_holding "$SRC2"
+    old_policy="keep"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    migrate_action="rebuild"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    migrate_action="rollback"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    assert_equals "16K" "$(zfs get -H -o value volblocksize "$SRC2")"
+    md_exists "$REPLICA" || test_fail "the replica was removed"
+    assert_contains "$(md_oplog)" "migrate-send $REPLICA -> $SRC2 @$SNAP"
+    assert_contains "$(md_log)" "is back to its pre-migration state"
+}
+
+# ---------------------------------------------------------------------------
+# Discard and in-place rollback
+# ---------------------------------------------------------------------------
+
+test_discard_in_place() {
+    test_start "discard removes the copy and the snapshot and leaves the original alone"
+    md_reset
+    md_need_dev || return 0
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    migrate_action="discard"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    md_exists "$destfs" && test_fail "copy left behind" || test_pass
+    md_exists "$SRC@$SNAP" && test_fail "snapshot left behind" || test_pass
+    [[ -f "$STATEFILE" ]] && test_fail "state file left behind" || test_pass
+    assert_equals "16K" "$(zfs get -H -o value volblocksize "$SRC")"
+    assert_equals "hidden" "$(zfs get -H -o value snapdev "$SRC")"
+}
+
+test_discard_restores_a_leftover_snapdev() {
+    test_start "discard hides a snapshot device a cancelled copy left visible"
+    md_reset
+    md_need_dev || return 0
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    zfs set snapdev=visible "$SRC"
+    migrate_action="discard"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    assert_equals "hidden" "$(zfs get -H -o value snapdev "$SRC")"
+}
+
+test_discard_holding_including_replica() {
+    test_start "discard via a holding pool can take the replica too"
+    md_reset
+    md_need_dev || return 0
+    md_use_holding "$SRC2"
+    old_policy="keep"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    migrate_action="discard"
+    discard_kept="Y"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    md_exists "$STAGE" && test_fail "staging copy left behind" || test_pass
+    md_exists "$REPLICA" && test_fail "replica left behind" || test_pass
+    md_exists "$SRC2@$SNAP" && test_fail "snapshot left behind" || test_pass
+    assert_equals "16K" "$(zfs get -H -o value volblocksize "$SRC2")"
+}
+
+test_discard_refuses_when_copy_is_the_only_data() {
+    test_start "discard refuses when the original is gone and no kept copy exists"
+    md_reset
+    md_need_dev || return 0
+    md_use_holding "$SRC2"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    zfs destroy -r "$SRC2"
+    migrate_action="discard"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "is the only copy of the data"
+    md_exists "$STAGE" || test_fail "the staging copy was removed"
+}
+
+test_discard_refuses_once_the_original_was_removed() {
+    test_start "discard refuses while a copy-back is incomplete or complete but unfinished"
+    md_reset
+    md_need_dev || return 0
+    md_use_holding "$SRC2"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    export MOCK_SEND_FAIL=1
+    migrate_action="rebuild"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 2 "$?"
+    export MOCK_SEND_FAIL=""
+    # The staging copy is the only complete data: Finish, not Discard.
+    migrate_action="discard"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "The original $SRC2 was already removed — finish the"
+    md_exists "$STAGE" || test_fail "the staging copy was removed"
+    md_exists "$SRC2" || test_fail "the incomplete copy-back was removed"
+    [[ -f "$MD_STATE_DIR/tank%2Fdata%2Fplain-zvol.state" ]] \
+        || test_fail "state file removed"
+    sed -i 's/^phase=.*/phase=swapped/' "$MD_STATE_DIR/tank%2Fdata%2Fplain-zvol.state"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    md_exists "$STAGE" || test_fail "the staging copy was removed after the copy-back"
+    test_pass
+}
+
+test_discard_undoes_an_interrupted_swap() {
+    test_start "a discard after a swap stopped at the teardown re-exports the LUN and remounts"
+    md_reset
+    md_need_dev || return 0
+    md_two_node
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    # The earlier attempt recorded the export, unplugged it, then died.
+    sed -i -e 's/^phase=.*/phase=tearing_down/' \
+        -e "s|^iscsi=.*|iscsi=$MD_ISCSI:3:vm-100-disk-0:N|" "$STATEFILE"
+    migrate_action="discard"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    assert_equals "3" "${_mock_bs_lun[vm-100-disk-0]:-}"
+    assert_equals "$ZFSUTILITIES_ZVOL_DEV_PREFIX/$SRC" "${_mock_bs_dev[vm-100-disk-0]:-}"
+    assert_contains "$(md_log)" "✓ Discarded; $SRC is unchanged."
+    [[ -f "$STATEFILE" ]] && test_fail "state file left behind" || test_pass
+
+    md_reset
+    md_use_fs
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    # The earlier attempt remembered the mount settings, unmounted the
+    # filesystem, then died.
+    sed -i 's/^phase=.*/phase=tearing_down/' "$MD_STATE_DIR/tank%2Fdata%2Ffs.state"
+    printf 'was_mounted=yes\n' >> "$MD_STATE_DIR/tank%2Fdata%2Ffs.state"
+    zfs set mounted=no "$SRC_FS"
+    migrate_action="discard"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    assert_equals "yes" "$(zfs get -H -o value mounted "$SRC_FS")"
+    md_exists "$SRC_FS-migrating" && test_fail "copy left behind" || test_pass
+}
+
+test_swap_filesystem_mount_restore_failure_finishes_on_rerun() {
+    test_start "a mount setting that will not restore stops the swap at rc 2 and a re-run finishes it"
+    md_reset
+    md_use_fs
+    zfs set canmount=noauto "$SRC_FS"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    migrate_action="swap"
+    touch "$MOCK_ZFS_FAIL_DIR/set:mountpoint"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 2 "$?"
+    assert_contains "$(md_log)" "FATAL: Could not restore mountpoint on $SRC_FS — re-run to finish."
+    assert_equals "swapped" "$(md_state phase "$SRC_FS")"
+    rm -f "$MOCK_ZFS_FAIL_DIR/set:mountpoint"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    assert_equals "$FS_MNT" "$(zfs get -H -o value mountpoint "$SRC_FS")"
+    assert_equals "noauto" "$(zfs get -H -o value canmount "$SRC_FS")"
+    [[ -f "$MD_STATE_DIR/tank%2Fdata%2Ffs.state" ]] \
+        && test_fail "state file left behind" || test_pass
+}
+
+test_swap_refuses_when_the_source_will_not_unmount() {
+    test_start "a filesystem in use is not swapped: the copy stays and a re-run after the unmount finishes"
+    md_reset
+    md_use_fs
+    zfs set mounted=yes "$SRC_FS"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    migrate_action="swap"
+    # The mock models unmount as a property write: fail that write.
+    touch "$MOCK_ZFS_FAIL_DIR/set:mounted"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "FATAL: Could not unmount $SRC_FS — processes are using it;"
+    md_exists "$SRC_FS-migrating" || test_fail "the copy was removed"
+    md_exists "$SRC_FS@$SNAP" || test_fail "the migration snapshot was removed"
+    assert_equals "128K" "$(zfs get -H -o value recordsize "$SRC_FS")"
+    assert_equals "yes" "$(zfs get -H -o value mounted "$SRC_FS")"
+    rm -f "$MOCK_ZFS_FAIL_DIR/set:mounted"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    assert_equals "64K" "$(zfs get -H -o value recordsize "$SRC_FS")"
+    test_pass
+}
+
+test_build_headroom_is_ten_percent() {
+    test_start "the build needs the copy's size plus ten percent: one byte less refuses"
+    md_reset
+    md_need_dev || return 0
+    # SRC uses 524288000; 524288000 + 10 % = 576716800.
+    zfs set available=576716799 tank
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "Not enough free space on tank for a copy of $SRC"
+    zfs set available=576716800 tank
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    test_pass
+}
+
+test_state_dir_follows_the_state_dir_variable() {
+    test_start "the state directory follows ZFSUTILITIES_STATE_DIR; without one the engine refuses"
+    local out rc stub="$_mock_zfs_state_dir/rootstub"
+    mkdir -p "$stub"
+    printf '#!/usr/bin/bash\necho 0\n' > "$stub/id"
+    chmod +x "$stub/id"
+    # The real bootstrap, in a child shell (a source wrapper distorts
+    # bashreturn's exit).
+    out=$(env -u ZFSUTILITIES_MIGRATE_STATE_DIR ZFSUTILITIES_STATE_DIR="$_mock_zfs_state_dir/state/" \
+        PATH="$stub:$PATH" ZFSUTILITIES_LOG_FILE="$stub/child.log" \
+        bash -c 'source "$1"; printf "STATE_DIR=%s\n" "$migrate_dataset_state_dir"' _ "$engine" 2>&1)
+    rc=$?
+    assert_rc 0 "$rc"
+    assert_contains "$out" "STATE_DIR=$_mock_zfs_state_dir/state/migrate-dataset"
+    # A paths.sh that defines no state directory: the engine stops here.
+    : > "$stub/paths.sh"
+    out=$(env -u ZFSUTILITIES_MIGRATE_STATE_DIR -u ZFSUTILITIES_STATE_DIR PATH="$stub:$PATH" \
+        ZFSUTILITIES_LOG_FILE="$stub/child.log" PATHS_LIB="$stub/paths.sh" \
+        bash -c 'source "$1"; printf "UNREACHED\n"; :' _ "$engine" 2>&1)
+    rc=$?
+    assert_rc 8 "$rc"
+    assert_contains "$out" "FATAL: lib/paths.sh did not load; the state directory is unknown."
+    [[ "$out" == *UNREACHED* ]] && test_fail "the engine went on" || test_pass
+}
+
+test_rollback_in_place() {
+    test_start "in-place rollback returns the renamed original and removes the rewrite"
+    md_reset
+    md_need_dev || return 0
+    old_policy="keep"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    migrate_action="swap"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    migrate_action="rollback"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    assert_equals "16K" "$(zfs get -H -o value volblocksize "$SRC")"
+    md_exists "$keptfs" && test_fail "kept copy left beside the original" || test_pass
+    md_exists "$SRC@daily-1" || test_fail "the original lost its snapshot"
+    assert_contains "$(md_log)" "is back to its pre-migration state"
+}
+
+test_rollback_refuses_without_keep() {
+    test_start "rollback needs a kept pre-migrate copy"
+    md_reset
+    migrate_action="rollback"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "Only a kept pre-migrate copy can be rolled back"
+    old_policy="keep"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "$keptfs does not exist"
+}
+
+test_rollback_iscsi() {
+    test_start "in-place rollback re-exports the original at its LUN"
+    md_reset
+    md_need_dev || return 0
+    md_two_node
+    old_policy="keep"
+    _mock_bs_dev[vm-100-disk-0]="$ZFSUTILITIES_ZVOL_DEV_PREFIX/$SRC"
+    _mock_bs_lun[vm-100-disk-0]=3
+    printf 'vm-100-disk-0\n' > "$ISCSI_MANIFEST"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    migrate_action="swap"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    assert_equals "3" "${_mock_bs_lun[vm-100-disk-0]:-}"
+    migrate_action="rollback"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    assert_equals "16K" "$(zfs get -H -o value volblocksize "$SRC")"
+    assert_equals "3" "${_mock_bs_lun[vm-100-disk-0]:-}"
+    assert_equals "$ZFSUTILITIES_ZVOL_DEV_PREFIX/$SRC" "${_mock_bs_dev[vm-100-disk-0]:-}"
+}
+
+# ---------------------------------------------------------------------------
+# Filesystems
+# ---------------------------------------------------------------------------
+
+# The source filesystem gets a real mountpoint tree; its .zfs/snapshot/<snap>
+# directory is the read-only view the copy reads (populated here with the
+# same files, as a just-taken snapshot would show).
+FS_MNT="$_mock_zfs_state_dir/fs-mount"
+md_use_fs() {
+    sourcefs="$SRC_FS"
+    destfs="${SRC_FS}-migrating"
+    keptfs="${SRC_FS}-replaced"
+    rm -rf "$FS_MNT"
+    mkdir -p "$FS_MNT/sub" "$FS_MNT/.zfs/snapshot/$SNAP/sub"
+    printf 'alpha\n' > "$FS_MNT/alpha"
+    printf 'beta\n' > "$FS_MNT/sub/beta"
+    cp -a "$FS_MNT/alpha" "$FS_MNT/.zfs/snapshot/$SNAP/alpha"
+    cp -a "$FS_MNT/sub/." "$FS_MNT/.zfs/snapshot/$SNAP/sub/"
+    zfs set mountpoint="$FS_MNT" "$SRC_FS"
+}
+
+test_build_filesystem_in_place() {
+    test_start "a filesystem is copied file by file from its read-only snapshot and verified"
+    md_reset
+    md_use_fs
+    profile_props="compression=zstd canmount=noauto"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    assert_equals "filesystem" "$(zfs get -H -o value type "$destfs")"
+    assert_equals "64K" "$(zfs get -H -o value recordsize "$destfs")"
+    assert_equals "zstd" "$(zfs get -H -o value compression "$destfs")"
+    # canmount waits for the swap so the copy stays mounted.
+    assert_equals "on" "$(zfs get -H -o value canmount "$destfs")"
+    # The source was unmounted: mounted for the copy, released after it.
+    assert_contains "$(md_zfs_calls)" "zfs mount $SRC_FS"
+    assert_contains "$(md_zfs_calls)" "zfs unmount $SRC_FS"
+    # The copy read the snapshot through the dataset's .zfs directory.
+    assert_contains "$(md_oplog)" \
+        "rsync -aHAX --numeric-ids $FS_MNT/.zfs/snapshot/$SNAP/ "
+    assert_contains "$(md_oplog)" "rsync -aHAXnc --numeric-ids --itemize-changes --delete"
+    # and the files arrived.
+    assert_equals "alpha" "$(cat "$MD_TMP"/zfsutilities-migrate-copy.*/alpha 2>/dev/null)"
+    assert_equals "beta" "$(cat "$MD_TMP"/zfsutilities-migrate-copy.*/sub/beta 2>/dev/null)"
+    if grep -E "^zfs set mountpoint=.* $SRC_FS@" "$MOCK_ZFS_LOG" | grep -q .; then
+        test_fail "a mountpoint was set on the snapshot"
+    else
+        test_pass
+    fi
+    assert_equals "staged" "$(md_state phase)"
+}
+
+test_build_filesystem_verify_mismatch() {
+    test_start "a filesystem copy that fails its checksum pass is removed"
+    md_reset
+    md_use_fs
+    _mock_rsync_diff=1
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "FATAL: $destfs does not match $SRC_FS"
+    md_exists "$destfs" && test_fail "copy left behind" || test_pass
+    md_exists "$SRC_FS@$SNAP" && test_fail "snapshot left behind" || test_pass
+}
+
+test_build_filesystem_rsync_failure() {
+    test_start "a failing rsync stops the build"
+    md_reset
+    md_use_fs
+    _mock_rsync_rc=23
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "FATAL: The file copy of $SRC_FS onto $destfs failed."
+    md_exists "$destfs" && test_fail "copy left behind" || test_pass
+}
+
+test_swap_filesystem_restores_mount_settings() {
+    test_start "the swapped-in filesystem gets the original's mount settings back"
+    md_reset
+    md_use_fs
+    zfs set canmount=noauto "$SRC_FS"
+    profile_props="compression=zstd"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    migrate_action="swap"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    assert_equals "$FS_MNT" "$(zfs get -H -o value mountpoint "$SRC_FS")"
+    assert_equals "noauto" "$(zfs get -H -o value canmount "$SRC_FS")"
+    assert_equals "64K" "$(zfs get -H -o value recordsize "$SRC_FS")"
+}
+
+test_swap_filesystem_applies_deferred_canmount() {
+    test_start "a profile's canmount lands with the swap"
+    md_reset
+    md_use_fs
+    profile_props="canmount=off"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    migrate_action="swap"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    assert_equals "off" "$(zfs get -H -o value canmount "$SRC_FS")"
+}
+
+test_build_filesystem_leaves_a_mounted_source_mounted() {
+    test_start "a filesystem that was already mounted is not unmounted after the copy"
+    md_reset
+    md_use_fs
+    zfs set mounted=yes "$SRC_FS"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    assert_equals "yes" "$(zfs get -H -o value mounted "$SRC_FS")"
+    if grep -Eq "^zfs (un)?mount $SRC_FS$" "$MOCK_ZFS_LOG"; then
+        test_fail "the engine changed the source's mount state"
+    else
+        test_pass
+    fi
+}
+
+test_build_filesystem_refuses_without_mountpoint() {
+    test_start "a filesystem without a mountable path is refused"
+    md_reset
+    md_use_fs
+    zfs set mountpoint=legacy "$SRC_FS"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    assert_contains "$(md_log)" "no mountpoint to read its snapshot from"
+}
+
+test_build_filesystem_rate_limit() {
+    test_start "a rate limit reaches the file copy as rsync's bandwidth limit"
+    md_reset
+    md_use_fs
+    transfer_rate_limit="10m"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    assert_contains "$(md_oplog)" "rsync -aHAX --numeric-ids --bwlimit=10m "
+}
+
+test_holding_rebuild_filesystem() {
+    test_start "a filesystem returns from the holding pool with its recordsize and mountpoint"
+    md_reset
+    md_use_fs
+    md_use_holding "$SRC_FS"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    assert_equals "64K" "$(zfs get -H -o value recordsize "$STAGE")"
+    md_exists "$STAGE@$SNAP-staged" && test_pass || test_fail "no completion marker"
+    migrate_action="rebuild"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    assert_equals "64K" "$(zfs get -H -o value recordsize "$SRC_FS")"
+    assert_equals "$FS_MNT" "$(zfs get -H -o value mountpoint "$SRC_FS")"
+    md_exists "$STAGE" && test_fail "staging copy left behind" || test_pass
+    [[ -f "$MD_STATE_DIR/tank%2Fdata%2Ffs.state" ]] \
+        && test_fail "state file left behind" || test_pass
+    assert_contains "$(md_oplog)" "migrate-send $STAGE -> $SRC_FS @$SNAP-staged"
+}
+
+# ---------------------------------------------------------------------------
+# Run
+# ---------------------------------------------------------------------------
+
+test_action_required
+test_validate_refuses_bad_names
+test_build_refuses_copy_outside_the_pool
+test_build_refuses_child_datasets
+test_build_refuses_running_vm
+test_build_refuses_unverifiable_vm
+test_build_refuses_loop_attached
+test_build_refuses_existing_copy
+test_build_refuses_existing_snapshot
+test_build_refuses_existing_kept_name
+test_build_refuses_insufficient_space
+test_build_uses_reservation_when_larger
+test_build_lock_conflict
+test_locks_release_is_registered
+test_build_volume_in_place
+test_build_property_order
+test_build_replay_skips_creation_only_props
+test_build_encrypted_own_root
+test_build_encrypted_inherited_in_place
+test_build_encrypted_refuses_locked_key
+test_build_encrypted_refuses_prompt_key
+test_build_hash_mismatch_rolls_back
+test_build_copy_failure_rolls_back
+test_build_create_failure_rolls_back
+test_build_profile_failure_rolls_back
+test_swap_discard
+test_swap_keep
+test_swap_refuses_without_a_build
+test_swap_refuses_unverified_copy
+test_swap_refuses_stale_copy
+test_swap_refuses_gone_snapshot
+test_swap_refuses_running_vm
+test_swap_refuses_held_snapshots_when_discarding
+test_swap_refuses_dependent_clones_when_discarding
+test_swap_refuses_existing_kept_name
+test_swap_reattaches_after_failed_destroy
+test_swap_resume_after_source_removed
+test_swap_resume_tail
+test_swap_refuses_gone_source_without_state
+test_swap_detaches_and_reattaches_iscsi
+test_swap_resumes_iscsi_from_state
+test_swap_two_node_refuses_unverifiable_vm
+test_swap_skips_iscsi_for_non_vm_names
+test_holding_build_pins_inherited_properties
+test_holding_pin_skips_a_property_the_kind_refuses
+test_holding_pin_carries_the_property_where_zfs_accepts_it
+test_holding_pin_refusal_is_fatal
+test_holding_rebuild_discard
+test_holding_rebuild_keeps_local_properties
+test_holding_rebuild_exact_space_check
+test_holding_rebuild_exact_space_boundary
+test_holding_rebuild_keep_with_replica
+test_holding_rebuild_resume_after_source_removed
+test_holding_rebuild_interrupted_copyback_resumes_from_the_token
+test_holding_rebuild_failed_copyback_keeps_state
+test_holding_rebuild_tail_failure_finishes_without_resending
+test_holding_replica_replication_stops_with_its_cause
+test_holding_rollback_replication_stops_with_its_cause
+test_holding_rebuild_encrypted_restores_key
+test_holding_rollback
+test_discard_in_place
+test_discard_restores_a_leftover_snapdev
+test_discard_holding_including_replica
+test_discard_refuses_when_copy_is_the_only_data
+test_discard_refuses_once_the_original_was_removed
+test_discard_undoes_an_interrupted_swap
+test_rollback_in_place
+test_rollback_refuses_without_keep
+test_rollback_iscsi
+test_build_filesystem_in_place
+test_build_filesystem_verify_mismatch
+test_build_filesystem_rsync_failure
+test_swap_filesystem_restores_mount_settings
+test_swap_filesystem_applies_deferred_canmount
+test_build_filesystem_leaves_a_mounted_source_mounted
+test_build_filesystem_refuses_without_mountpoint
+test_build_filesystem_rate_limit
+test_holding_rebuild_filesystem
+test_swap_filesystem_mount_restore_failure_finishes_on_rerun
+test_swap_refuses_when_the_source_will_not_unmount
+test_build_headroom_is_ten_percent
+test_state_dir_follows_the_state_dir_variable
+
+test_summary
+teardown_test_env

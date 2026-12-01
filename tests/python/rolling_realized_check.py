@@ -37,7 +37,7 @@ for path in (PYTHON_SRC, TESTS_SRC):
 
 # Reuse the alignment check's display plumbing (private Xvfb, GTK env
 # scrub, rebind dance) — importing it is side-effect free (main is guarded).
-from alignment_realized_check import _ensure_display
+from alignment_realized_check import _ensure_display, _release_display
 
 # A refresh interval whose 3x stall threshold (900 s) sits between the
 # per-sample spacing (300 s) and the simulated stall (1200 s).
@@ -225,8 +225,7 @@ def main():
     try:
         _run_checks()
     finally:
-        if xvfb is not None:
-            xvfb.terminate()
+        _release_display(xvfb)
     print("ROLLING-REALIZED-OK")
     return 0
 

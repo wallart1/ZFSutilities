@@ -11,8 +11,9 @@
 # System packages cover the product's core prerequisites (zfsutils-linux, pv,
 # rsync, smartmontools), the GTK/PyGObject stack the GUI tests import, git
 # (documentation-integrity tests shell out to it), and shellcheck. Python
-# packages come from requirements-dev.txt plus the documentation tooling
-# (mkdocs is pinned <2; pyyaml is required by the docs-integrity suite).
+# packages come from requirements-dev.txt alone — the test runner, the chart
+# renderer, and the documentation tooling (mkdocs is pinned <2 there) — so
+# that file stays the complete list of what the project installs with pip.
 
 set -euo pipefail
 
@@ -51,11 +52,7 @@ python3 -m pip install --break-system-packages --ignore-installed pygments reque
 
 # --break-system-packages is required on Ubuntu 24.04's externally-managed
 # Python; it is accepted harmlessly where not required.
-python3 -m pip install --break-system-packages \
-    -r "$repo_root/requirements-dev.txt" \
-    pyyaml \
-    "mkdocs<2" \
-    mkdocs-material
+python3 -m pip install --break-system-packages -r "$repo_root/requirements-dev.txt"
 
 # A container runs as root against a repo volume owned by the host user;
 # without this, git refuses to operate ("detected dubious ownership") and

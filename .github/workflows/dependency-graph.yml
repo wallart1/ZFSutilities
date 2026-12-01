@@ -1,0 +1,35 @@
+name: dependency graph
+
+# GitHub reads pip manifests and workflow files by itself. OS packages reach
+# its dependency graph only through the dependency-submission API, so this
+# workflow lists the installer prerequisites and submits them as one snapshot.
+# See docs/docs/developer-guide/dependency-graph.md.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# The submission API requires write access to the repository.
+permissions:
+  contents: write
+
+jobs:
+  submit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          # Nothing here pushes; do not leave the write token in .git/config.
+          persist-credentials: false
+      - name: List the installer prerequisites
+        run: bin/check-prerequisites --list-prerequisites --two-node > prerequisites.txt
+      - name: Build the dependency snapshot
+        run: python3 share/dev/dependency-graph-snapshot.py < prerequisites.txt > snapshot.json
+      - name: Submit the snapshot
+        run: >-
+          gh api --method POST
+          "repos/$GITHUB_REPOSITORY/dependency-graph/snapshots"
+          --input snapshot.json
+        env:
+          GH_TOKEN: ${{ github.token }}

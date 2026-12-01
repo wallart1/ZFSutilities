@@ -409,6 +409,131 @@ itf-coverage, data-structures) and the gotchas in agent memory
 ($$-in-subshell, process-substitution array appends, ScrubQueue's locked
 constructor load, the mint initrd/provision-boot laws).)
 
+- **Migrate… dataset scope (2026-11-30, done, uncommitted).** The Migrate
+  action grew a Datasets scope that rewrites one dataset with a profile
+  applied to the data itself (a new volblocksize/recordsize, recompression)
+  — in place, or through a holding pool that lends its space; the
+  pre-migrate copy is discarded (default) or kept. Pieces:
+  `bin/zfs-migrate-dataset` (a sourceable engine — actions build, swap,
+  rebuild, discard, rollback; its state file under
+  `<state dir>/migrate-dataset/` is written before any teardown so an
+  interrupted swap can be finished; device copies reuse the archive
+  engine's copy and hash helpers; filesystem copies read the dataset's
+  `.zfs/snapshot/<snap>` directory), `python/dataset_migrate.py`
+  (planning), `python/dataset_migrate_dialogs.py` (scope controls, review,
+  recovery dialog), the scope radio in `show_migrate_dialog`, the
+  Datasets-page **Migrate…** button, and the registrations (strict mode,
+  lock coverage, survey universe, requirements manifest, docs). Two
+  pre-existing library defects were fixed because the engine depends on
+  them: `iscsi_rebuild_torn_down` split its export record on colons
+  although a target IQN always contains colons (the LUN came back under a
+  scrambled name; every other suite stubs that function), and
+  `archive_create_parents` could not hand its result to a caller variable
+  named `created_root` (the archive/unarchive parent rollback never
+  fired). Test knobs: `ZFSUTILITIES_ZVOL_DEV_PREFIX` (iscsi-lib),
+  `ZFSUTILITIES_MIGRATE_STATE_DIR`, `MIGRATE_DATASET_DEV_POLL_INTERVAL` and
+  `MIGRATE_DATASET_DEV_POLLS` (engine).
+  - Measured on real ZFS (j21 probes p8–p12 on 2.2.2, 2.3.9 and 2.4.4;
+    the `migrate-*` payload scenarios through j11 on 2.3.9 and by hand in
+    the bare compute and ubuntu guests on 2.4.4 and 2.2.2): `zfs get` takes several
+    properties as ONE comma-separated word — space-separated, it reads the
+    first and treats the rest as dataset names (the holding-route property
+    pin gave up silently until fixed; the bash mock now enforces the real
+    grammar); `zfs rename` of a dataset with a dependent clone succeeds and
+    the clone's origin follows, while `zfs destroy -r` is refused until the
+    clone is gone; a clone must live on the origin snapshot's pool; a raw
+    copy's `keylocation` follows the stream form (`-Rw` keeps the source's,
+    a plain `-w` lands on `prompt`), so the engine sets it before
+    `load-key`; a raw receive keeps volblocksize.
+  - Traps worth keeping: `zfs unmount` hides a dataset's files — a payload
+    scenario that writes into a mounted filesystem removes them BEFORE it
+    unmounts; the ITF driver selects the baseline with the
+    `--template storage|compute|ubuntu|mint` FLAG (an exported
+    `ITF_JOURNEY_TEMPLATE` is silently ignored — two chain-2 "ubuntu"
+    reruns were storage guests); a stale guest apt index fails the lab
+    pool stage (`journeys/common.sh` now refreshes it first); the compute
+    and ubuntu templates carry no `pv`, so a hand-run of a paced transfer
+    there stops at `pv: command not found` (the engine reports it as a
+    resumable interruption and keeps the staging copy) — install `pv`
+    first; a fresh ubuntu guest holds the dpkg lock for
+    unattended-upgrade for a few minutes after boot.
+
+- **ITF: unbind the journeys from the OSs (2026-11-30, user-requested
+  deferred work item — plan first, on the user's cue; not started).**
+  The user's words: "It's the only way we will get a true test matrix."
+  Today a journey and an OS baseline are one thing. Most journeys clone
+  the storage template — j02, j03, j10, j12, and j19 directly, j04 and
+  j20 through the shared lab builder's default — and j05 hardcodes one
+  storage guest and one compute guest. Only j11 and j21 take the baseline
+  as a `--template` parameter (j11 since 2026-11-30, through the shared
+  resolver `itf_journey_profile_placement` in `journeys/common.sh`), plus
+  j22's mint leg. A "profile" also fuses two axes — the OS (Debian,
+  Ubuntu, Mint, Proxmox) and the role (storage node, compute node) —
+  because each template is one OS × role pair. A second, deeper binding
+  (measured 2026-11-30): every payload step reads the installed product's
+  `node.conf`, and only the storage template carries an install — the
+  compute and ubuntu templates have no `current` link, no `node.conf`,
+  and no `pv`. j11 therefore refuses a bare baseline by name (the
+  resolver's third field, installed or bare). Direction: every journey
+  takes its baseline from the one resolver (profile → template, base
+  host, installed or bare); a journey that exercises the product gains an
+  install stage for bare baselines (j22's `--bare-baseline` path is the
+  precedent); a journey that cannot run on a baseline refuses instead of
+  silently cloning the storage template; the run record names the
+  baseline; the journey table in `developer-guide/testing.md` becomes
+  journey × baseline.
+
+- **Dependency graph for GitHub (2026-11-30, uncommitted).** `requirements-dev.txt`
+  is the complete pip manifest; `bin/check-prerequisites
+  --list-prerequisites` prints the installer prerequisites;
+  `share/dev/dependency-graph-snapshot.py` turns them into a dependency
+  snapshot; `.github/workflows/dependency-graph.yml` submits it on every push
+  to `main`; `.github/dependabot.yml` schedules version updates (pip and
+  actions) and ignores `mkdocs` `>=2`. The snapshot format is proven: it
+  was submitted once to a private throwaway repository on 2026-11-30 (HTTP
+  201; all 19 OS packages read back under `debian`), so a red submission
+  workflow on `main` means the workflow step, not the format. After
+  publication the
+  graph should list six pip packages, 15 single-node and 4 two-node OS
+  packages, and `actions/checkout`. The live graph's copy of
+  `requirements-dev.txt` predates 0.127.0 (no `matplotlib`); the manifest edit
+  triggers a reread, or the gear menu on Security → Dependabot forces one.
+  `developer-guide/index.md` says "GUI (optional)" while the checker fails
+  without those packages — filed in PREEXISTING.md (resolved 2026-11-30,
+  heading corrected).
+
+- **PREEXISTING resolution pass (2026-11-30, uncommitted).** Every entry
+  is resolved and the file is empty, including the last two of the 0.145.0
+  wrap-up: the bash harness now fails a suite whose defined `test_*`
+  function never ran, and each pytest-xdist worker makes its own lock
+  directory. Gotchas worth keeping:
+  - checkagainst print-once markers live under
+    `ZFSUTILITIES_RUN_DIR/checkagainst` (`ZFSUTILITIES_CHECKAGAINST_MARKER_DIR`
+    in `lib/paths.sh`); the sweeper and the marker-name list are in
+    `bin/bashinit` (`checkagainst_sweep_print_once_markers`).
+    checkagainst keys a marker on its own `$PPID`; `$$` and `$PPID` do not
+    change in a subshell, so the sweeper removes `$PPID` and `$$` to cover
+    a child process too. Never put an apostrophe in a comment inside a
+    `bash -c '...'` block.
+  - Every private Xvfb goes through `tests/python/private_xvfb.py`:
+    per-number `flock` plus ownership check against `/tmp/.X<n>-lock`;
+    every realized check stops it through
+    `alignment_realized_check._release_display()`. The harness draws on
+    89..80, the realized checks on 99..90, the starter probe on 69..60.
+  - An interrupted `zfs receive -s` leaves an INCOMPLETE dataset under the
+    destination's name, carrying a resume token. A mock that returns 8
+    without creating it hides real failures: `bin/zfs-migrate-dataset`'s
+    `rebuild` once refused that state ("not verified — discard it and
+    build again"), and a discard there would have destroyed the only
+    complete copy. The suite's mock now leaves the incomplete dataset
+    (measured facts in docs/docs/commands-and-modules/commands.md).
+  - Never source a test suite's preamble from outside `tests/`. With the
+    suite's variables unset, `md_reset` in `tests/test-zfs-migrate-dataset`
+    expands its `rm -rf` list to `/tmp` and `/dev` (it did, on 2026-11-30:
+    every dan-owned file directly under `/tmp` was deleted). Debug a single
+    test with a scratch copy INSIDE `tests/` (delete it after) or with
+    `bash -x tests/<suite>` into a log file.
+
 - **Guest-probe future work (validation COMPLETE 2026-10-23):** surface
   sample.pve_failure inside the Alignment view when VM layers are
   missing.

@@ -148,7 +148,10 @@ def build_apply_plan(
                     "value": target_value,
                     "live_value": live_value,
                     "dataset": dataset,
-                    "explanation": (f"{prop} is fixed at dataset creation and cannot be changed."),
+                    "explanation": (
+                        f"{prop} is fixed at dataset creation and cannot be changed here; "
+                        "Migrate… (Datasets scope) rewrites the data into a new block size."
+                    ),
                     "will_apply": False,
                 }
             )

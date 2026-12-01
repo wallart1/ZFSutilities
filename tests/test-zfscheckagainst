@@ -404,8 +404,7 @@ test_missing_destination_dataset_continue() {
 test_absent_counterpart_only_row_returns_4() {
     test_start "Absent-only counterpart row returns 4 - nothing to protect"
     reset_mocks
-    rm -f "/tmp/caabsentprinted.$PPID" "/tmp/caabsentprinted.$$" \
-        "/tmp/caallabsentprinted.$PPID" "/tmp/caallabsentprinted.$$"
+    checkagainst_sweep_print_once_markers
     _zfscheckagainst_checkagainst_lines=("fivebays/poolA/data poolA/data offsite")
     set_online_pools poolA
     # poolA online, poolA/data absent: no chain exists through the row.
@@ -422,8 +421,7 @@ test_absent_counterpart_only_row_returns_4() {
 test_absent_counterparts_are_joined() {
     test_start "Every absent counterpart is named in the rc-4 verdict"
     reset_mocks
-    rm -f "/tmp/caabsentprinted.$PPID" "/tmp/caabsentprinted.$$" \
-        "/tmp/caallabsentprinted.$PPID" "/tmp/caallabsentprinted.$$"
+    checkagainst_sweep_print_once_markers
     # Two rows match the snapshot and both counterparts are absent: the
     # verdict names each one, in row order.
     _zfscheckagainst_checkagainst_lines=(
@@ -440,8 +438,7 @@ test_absent_counterparts_are_joined() {
 test_absent_counterpart_info_once_then_verb() {
     test_start "Absent counterpart logs INFO once per run, then VERB"
     reset_mocks
-    rm -f "/tmp/caabsentprinted.$PPID" "/tmp/caabsentprinted.$$" \
-        "/tmp/caallabsentprinted.$PPID" "/tmp/caallabsentprinted.$$"
+    checkagainst_sweep_print_once_markers
     _zfscheckagainst_checkagainst_lines=("fivebays/poolA/data poolA/data offsite")
     set_online_pools poolA
     local rc=0 out1 out2 combined _info_count _verb_count
@@ -463,7 +460,7 @@ $out2"
 test_all_absent_info_once_per_dataset_then_verb() {
     test_start "All-counterparts-absent INFO prints once per dataset, then VERB"
     reset_mocks
-    rm -f "/tmp/caallabsentprinted.$PPID" "/tmp/caallabsentprinted.$$"
+    checkagainst_sweep_print_once_markers
     _zfscheckagainst_checkagainst_lines=("fivebays/poolA/data poolA/data offsite")
     set_online_pools poolA
     local rc=0 out1 out2 combined _info_count _verb_count _pattern
@@ -488,7 +485,7 @@ $out2"
 test_all_absent_new_dataset_relogs() {
     test_start "All-counterparts-absent INFO re-arms for a different dataset"
     reset_mocks
-    rm -f "/tmp/caallabsentprinted.$PPID" "/tmp/caallabsentprinted.$$"
+    checkagainst_sweep_print_once_markers
     _zfscheckagainst_checkagainst_lines=(
         "fivebays/poolA/data poolA/data offsite"
         "fivebays/poolB/data poolB/data offsite"
@@ -508,7 +505,7 @@ $out2"
 test_noentry_warn_once_per_dataset_then_verb() {
     test_start "No-eligible-entry WARN prints once per dataset, then VERB"
     reset_mocks
-    rm -f "/tmp/canoentryprinted.$PPID" "/tmp/canoentryprinted.$$"
+    checkagainst_sweep_print_once_markers
     _zfscheckagainst_checkagainst_lines=("poolB/data <offsite>/poolB/data offsite")
     set_online_pools z22tb
     local rc=0 out1 out2 combined _warn_count _verb_count
@@ -533,7 +530,7 @@ $out2"
 test_noentry_warn_new_dataset_rewarns() {
     test_start "No-eligible-entry WARN re-arms for a different dataset"
     reset_mocks
-    rm -f "/tmp/canoentryprinted.$PPID" "/tmp/canoentryprinted.$$"
+    checkagainst_sweep_print_once_markers
     _zfscheckagainst_checkagainst_lines=("poolB/data <offsite>/poolB/data offsite")
     set_online_pools z22tb
     local rc=0 out1 out2 combined _warn_count
@@ -547,11 +544,64 @@ $out2"
     assert_equals 2 "$_warn_count"
 }
 
+test_print_once_markers_live_under_run_dir() {
+    test_start "Print-once markers live under the run dir, never /tmp"
+    reset_mocks
+    checkagainst_sweep_print_once_markers
+    _zfscheckagainst_checkagainst_lines=("poolB/data <offsite>/poolB/data offsite")
+    set_online_pools z22tb
+    local run_dir
+    run_dir=$(mktemp -d)
+    local rc=0 out marker
+    # The command substitution is a subshell, so checkagainst keys its
+    # marker on this shell's $PPID. Re-source paths.sh with the run dir
+    # redirected so the marker directory is recomposed from it, as a
+    # deployed run composes it.
+    out=$(
+        export ZFSUTILITIES_RUN_DIR="$run_dir"
+        unset ZFSUTILITIES_CHECKAGAINST_MARKER_DIR
+        source "$old_mydir/lib/paths.sh" >/dev/null
+        checkagainst "poolA/data@offsite-2025-01-01T10:00-05:00-s" 2>&1
+    ) || rc=$?
+    assert_rc 5 "$rc"
+    assert_contains "$out" "WARN: No eligible entries in the checkagainst array"
+    marker="$run_dir/checkagainst/canoentryprinted.$PPID"
+    if [[ -f "$marker" ]]; then
+        test_pass
+    else
+        test_fail "marker not under the run dir: expected $marker" \
+            "(run dir listing: $(ls -R "$run_dir" 2>&1))"
+    fi
+    if [[ -e "/tmp/canoentryprinted.$PPID" ]]; then
+        rm -f "/tmp/canoentryprinted.$PPID"
+        test_fail "marker still written to /tmp"
+    fi
+    rm -rf "$run_dir"
+}
+
+test_planted_tmp_marker_cannot_silence_notes() {
+    test_start "A marker planted in /tmp cannot silence the WARN or the table"
+    reset_mocks
+    checkagainst_sweep_print_once_markers
+    _zfscheckagainst_checkagainst_lines=("poolB/data <offsite>/poolB/data offsite")
+    set_online_pools z22tb
+    # checkagainst (run in a subshell) keys on this shell's $PPID; plant
+    # the table marker and the no-entry marker for that key where a local
+    # user could, before the root-owned location is consulted.
+    local planted=("/tmp/fssalreadyprinted.$PPID" "/tmp/canoentryprinted.$PPID")
+    touch "${planted[@]}"
+    local rc=0 out
+    out=$(checkagainst "poolA/data@offsite-2025-01-01T10:00-05:00-s" 2>&1) || rc=$?
+    rm -f "${planted[@]}"
+    assert_rc 5 "$rc"
+    assert_contains "$out" "WARN: No eligible entries in the checkagainst array"
+    assert_contains "$out" "Source root"
+}
+
 test_manifest_store_row_absent_returns_4() {
     test_start "Manifest-store row absent counterpart returns 4 - nothing to protect"
     reset_mocks
-    rm -f "/tmp/caabsentprinted.$PPID" "/tmp/caabsentprinted.$$" \
-        "/tmp/caallabsentprinted.$PPID" "/tmp/caallabsentprinted.$$"
+    checkagainst_sweep_print_once_markers
     # Production shape: the derived store row names the never-existing
     # source-side counterpart, so pruning the store auto-deletes.
     _zfscheckagainst_checkagainst_lines=(
@@ -568,7 +618,7 @@ test_manifest_store_row_absent_returns_4() {
 test_absent_counterpart_with_offline_pool_blocks() {
     test_start "Absent counterpart does not override an offline pool block"
     reset_mocks
-    rm -f "/tmp/caabsentprinted.$PPID" "/tmp/caabsentprinted.$$"
+    checkagainst_sweep_print_once_markers
     # Row 1: counterpart pool online, dataset absent. Row 2: another row's
     # counterpart pool offline with no hold - the caution must win.
     _zfscheckagainst_checkagainst_lines=(
@@ -865,6 +915,8 @@ test_all_absent_info_once_per_dataset_then_verb
 test_all_absent_new_dataset_relogs
 test_noentry_warn_once_per_dataset_then_verb
 test_noentry_warn_new_dataset_rewarns
+test_print_once_markers_live_under_run_dir
+test_planted_tmp_marker_cannot_silence_notes
 test_manifest_store_row_absent_returns_4
 test_absent_counterpart_with_offline_pool_blocks
 test_legacy_conf_fallback
@@ -897,14 +949,11 @@ test_busy_counterparts_prefix_names_both_listed
 rm -rf "$mock_base"
 
 # This suite sources zfscheckagainst directly (not via zfsdelsnap, which
-# owns the production marker cleanup), so remove the print-once markers the
+# registers the production sweep), so sweep the print-once markers the
 # no-eligible-entry, absent-counterpart, and all-counterparts-absent tests
 # leave behind. Composable registration keeps the test-lib artifact cleanup
 # alive.
-append_exit_trap 'rm -f "/tmp/fssalreadyprinted.$PPID" "/tmp/fssalreadyprinted.$$"'
-append_exit_trap 'rm -f "/tmp/caabsentprinted.$PPID" "/tmp/caabsentprinted.$$"'
-append_exit_trap 'rm -f "/tmp/canoentryprinted.$PPID" "/tmp/canoentryprinted.$$"'
-append_exit_trap 'rm -f "/tmp/caallabsentprinted.$PPID" "/tmp/caallabsentprinted.$$"'
+append_exit_trap 'checkagainst_sweep_print_once_markers'
 
 test_summary
 teardown_test_env

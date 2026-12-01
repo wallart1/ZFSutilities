@@ -278,8 +278,13 @@ EOF
     fi
 
     # dpkg simulates all requested packages as installed
+    # dpkg simulates all requested packages as installed; DPKG_STUB=noarch
+    # makes it fail to name the architecture.
     cat > "$tmp_bin/dpkg" << 'EOF'
 #!/usr/bin/bash
+if [[ "${DPKG_STUB:-}" == "noarch" && "$1" == "--print-architecture" ]]; then
+    exit 1
+fi
 if [[ "$1" == "-l" ]]; then
     echo "ii  $2"
 elif [[ "$1" == "--print-architecture" ]]; then
@@ -729,6 +734,33 @@ test_module_row_when_not_built() {
     test_pass
 }
 
+test_module_row_without_dpkg_names_a_placeholder() {
+    test_start "module not built and no architecture names a placeholder, never a guess"
+
+    local output rc row
+    output=$(DPKG_STUB=noarch MODINFO_STUB=missing \
+             run_check_prerequisites_with_mock_env --single-node --list-failures 2>&1)
+    rc=$?
+    if [[ $rc -eq 255 ]]; then
+        test_skip "Requires root or fakeroot"
+        return
+    fi
+    if [[ $rc -ne 1 ]]; then
+        test_fail "Expected exit 1 with module missing, got $rc"
+        return
+    fi
+    row=$(printf '%s\n' "$output" | grep -m1 '^core|zfs-kernel-module|')
+    if [[ "$row" != "core|zfs-kernel-module|linux-headers-<architecture>|"* ]]; then
+        test_fail "Expected the placeholder package, got: $row"
+        return
+    fi
+    if [[ "$row" == *amd64* ]]; then
+        test_fail "An architecture was guessed without dpkg: $row"
+        return
+    fi
+    test_pass
+}
+
 test_no_module_row_when_built() {
     test_start "built zfs module passes and adds no failure"
 
@@ -805,6 +837,7 @@ test_contrib_note_absent_when_candidate_exists
 test_contrib_note_absent_when_zfs_present
 test_contrib_note_absent_without_apt_cache
 test_module_row_when_not_built
+test_module_row_without_dpkg_names_a_placeholder
 test_no_module_row_when_built
 test_module_check_skipped_without_modinfo
 test_module_row_alongside_missing_zfs_tools
@@ -1328,6 +1361,210 @@ test_two_node_identity_findings_not_in_list_failures() {
     test_pass
 }
 
+# ---------------------------------------------------------------------------
+# --list-prerequisites
+# ---------------------------------------------------------------------------
+#
+# The listing feeds GitHub's dependency graph, so it has to be static and
+# identical on every host. The exact inventory is pinned once, next to the
+# graph contract, in tests/python/test_dependency_graph.py; these tests pin
+# the mode's behavior and the shape of its output.
+
+# A sealed PATH holding only a dpkg stub: the listing consults no host
+# tool besides dpkg, and the kernel-headers package carries the
+# architecture dpkg names.
+run_prereq_listing_sealed() {
+    local dpkg_dir
+    dpkg_dir=$(mktemp -d)
+    cat > "$dpkg_dir/dpkg" << 'EOF'
+#!/bin/bash
+[[ "$1" == "--print-architecture" ]] && echo amd64
+exit 0
+EOF
+    chmod +x "$dpkg_dir/dpkg"
+    env -i PATH="$dpkg_dir" "$PREREQ_SCRIPT" "$@" 2>&1
+    local rc=$?
+    rm -rf "$dpkg_dir"
+    return $rc
+}
+
+test_list_prerequisites_is_quartet_lines() {
+    test_start "--list-prerequisites prints only category|kind|name|package lines"
+
+    local output rc line bad=()
+    output=$(run_prereq_listing_sealed --list-prerequisites)
+    rc=$?
+    if [[ $rc -ne 0 ]]; then
+        test_fail "Expected exit 0, got $rc: $output"
+        return
+    fi
+    while IFS= read -r line; do
+        [[ "$line" =~ ^[a-z-]+\|[a-z-]+\|[^|]+\|[^|]+$ ]] || bad+=("$line")
+    done <<< "$output"
+    if (( ${#bad[@]} > 0 )); then
+        test_fail "Lines outside the listing grammar: ${bad[*]}"
+        return
+    fi
+    if [[ "$output" == *"==="* || "$output" == *"✓"* || "$output" == *"⚠"* ]]; then
+        test_fail "Section headers or probe results leaked into the listing: $output"
+        return
+    fi
+    test_pass
+}
+
+test_list_prerequisites_single_node_count() {
+    test_start "--list-prerequisites lists the single-node prerequisites only"
+
+    local output
+    output=$(run_prereq_listing_sealed --list-prerequisites)
+    if [[ "$(wc -l <<< "$output")" -ne 18 ]]; then
+        test_fail "Expected 18 single-node lines, got $(wc -l <<< "$output"): $output"
+        return
+    fi
+    if grep -q '^two-node|' <<< "$output"; then
+        test_fail "Two-node lines without --two-node: $output"
+        return
+    fi
+    test_pass
+}
+
+test_list_prerequisites_two_node_adds_its_lines() {
+    test_start "--two-node adds the two-node prerequisites to the listing"
+
+    local output two_node_lines
+    output=$(run_prereq_listing_sealed --list-prerequisites --two-node)
+    two_node_lines=$(grep -c '^two-node|' <<< "$output")
+    if [[ "$(wc -l <<< "$output")" -ne 23 ]]; then
+        test_fail "Expected 23 lines with --two-node, got $(wc -l <<< "$output"): $output"
+        return
+    fi
+    if [[ "$two_node_lines" -ne 5 ]]; then
+        test_fail "Expected 5 two-node lines, got $two_node_lines"
+        return
+    fi
+    test_pass
+}
+
+test_list_prerequisites_refuses_without_dpkg() {
+    test_start "--list-prerequisites refuses when dpkg cannot name the architecture"
+
+    # The listing feeds the dependency graph: a guessed architecture would
+    # submit a wrong package, so an unknown one is refused instead.
+    local output rc
+    output=$(env -i PATH=/nonexistent "$PREREQ_SCRIPT" --list-prerequisites 2>&1)
+    rc=$?
+    if [[ $rc -ne 1 || "$output" != *"dpkg cannot name this host's architecture"* ]]; then
+        test_fail "Expected the refusal, got rc=$rc: $output"
+        return
+    fi
+    if grep -q '^core|zfs-kernel-module|' <<< "$output"; then
+        test_fail "A kernel-module line was printed without an architecture: $output"
+        return
+    fi
+    test_pass
+}
+
+test_list_prerequisites_consults_no_host_tool() {
+    test_start "--list-prerequisites consults no host tool besides dpkg"
+
+    # Every tool the checker probes exists as a poison stub that records the
+    # call. dpkg answers --print-architecture because the kernel-module
+    # remediation is a host fact, built exactly as a real check builds it.
+    local poison_dir marker tool output rc called
+    poison_dir=$(mktemp -d)
+    marker="$poison_dir/called"
+    for tool in apt-cache dirname iscsiadm modinfo mkdocs pveversion python3 \
+        realpath rsync scp smartctl ssh systemctl targetcli zfs zpool; do
+        cat > "$poison_dir/$tool" << EOF
+#!/bin/bash
+echo "$tool" >> "$marker"
+exit 1
+EOF
+        chmod +x "$poison_dir/$tool"
+    done
+    cat > "$poison_dir/dpkg" << EOF
+#!/bin/bash
+[[ "\$1" == "--print-architecture" ]] && echo amd64
+exit 0
+EOF
+    chmod +x "$poison_dir/dpkg"
+
+    output=$(env -i PATH="$poison_dir" "$PREREQ_SCRIPT" --list-prerequisites --two-node 2>&1)
+    rc=$?
+    called=""
+    [[ -e "$marker" ]] && called=$(<"$marker")
+    rm -rf "$poison_dir"
+    if [[ $rc -ne 0 ]]; then
+        test_fail "Expected exit 0, got $rc: $output"
+        return
+    fi
+    if [[ -n "$called" ]]; then
+        test_fail "Listing consulted host tools: $called"
+        return
+    fi
+    test_pass
+}
+
+test_list_prerequisites_needs_no_root() {
+    test_start "--list-prerequisites runs without root"
+
+    if [[ $EUID -eq 0 ]]; then
+        test_skip "Runs as root here"
+        return
+    fi
+    local output rc
+    output=$("$PREREQ_SCRIPT" --list-prerequisites 2>&1)
+    rc=$?
+    if [[ $rc -ne 0 ]]; then
+        test_fail "Expected exit 0 without root, got $rc: $output"
+        return
+    fi
+    test_pass
+}
+
+test_other_modes_still_require_root() {
+    test_start "Modes other than the listing still refuse without root"
+
+    if [[ $EUID -eq 0 ]]; then
+        test_skip "Runs as root here"
+        return
+    fi
+    local output rc
+    output=$("$PREREQ_SCRIPT" --single-node 2>&1)
+    rc=$?
+    if [[ $rc -eq 0 || "$output" != *"Must run as root"* ]]; then
+        test_fail "Expected the root refusal, got rc=$rc: $output"
+        return
+    fi
+    test_pass
+}
+
+test_list_prerequisites_rejects_list_failures() {
+    test_start "--list-prerequisites cannot be combined with --list-failures"
+
+    local output rc
+    output=$("$PREREQ_SCRIPT" --list-prerequisites --list-failures 2>&1)
+    rc=$?
+    if [[ $rc -ne 1 || "$output" != *"cannot be combined"* ]]; then
+        test_fail "Expected a usage error, got rc=$rc: $output"
+        return
+    fi
+    test_pass
+}
+
+test_help_names_list_prerequisites() {
+    test_start "--help names --list-prerequisites and needs no root"
+
+    local output rc
+    output=$("$PREREQ_SCRIPT" --help 2>&1)
+    rc=$?
+    if [[ $rc -ne 0 || "$output" != *"--list-prerequisites"* ]]; then
+        test_fail "Expected usage with the listing mode, got rc=$rc: $output"
+        return
+    fi
+    test_pass
+}
+
 test_two_node_detection_stale_saveconfig_warns
 test_two_node_detection_dead_manifest_entry_warns
 test_two_node_detection_healthy_passes
@@ -1341,6 +1578,16 @@ test_two_node_identity_duplicate_import_candidate_warns
 test_two_node_identity_zvol_candidate_stays_silent
 test_two_node_identity_healthy_passes
 test_two_node_identity_findings_not_in_list_failures
+
+test_list_prerequisites_is_quartet_lines
+test_list_prerequisites_single_node_count
+test_list_prerequisites_two_node_adds_its_lines
+test_list_prerequisites_refuses_without_dpkg
+test_list_prerequisites_consults_no_host_tool
+test_list_prerequisites_needs_no_root
+test_other_modes_still_require_root
+test_list_prerequisites_rejects_list_failures
+test_help_names_list_prerequisites
 
 test_summary
 teardown_test_env

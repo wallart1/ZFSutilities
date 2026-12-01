@@ -11,6 +11,8 @@ that the strict-mode campaign touched:
 - the flipped leaf orchestrators driven live (zfssend, zfsfullcopy,
   zfsrestore) and the zfshold round trip,
 - restore-page payloads (manifest replay, receive-as-encrypted).
+- Migrate dialog Datasets-scope payloads (the dataset-migration
+  engine: in-place, kept, discarded, holding-pool, filesystem, encrypted).
 
 Mutation-level scenarios self-skip in unprivileged contexts; the ITF
 guest driver runs the full matrix.
@@ -27,7 +29,7 @@ from test_offsite_e2e import BackupRunnerExecutor, isolate_runner_state
 BACKUP_SCENARIOS = [
     pytest.param(name, fn, level, engine, id=name)
     for name, fn, level, engine in e2e.scenarios_matching(
-        ("backup-", "prune-", "restore-", "rsync-", "orch-", "holds-")
+        ("backup-", "prune-", "restore-", "rsync-", "orch-", "holds-", "migrate-")
     )
     if level != "none"
 ]
@@ -35,7 +37,7 @@ BACKUP_SCENARIOS = [
 NO_POOL_SCENARIOS = [
     pytest.param(name, fn, level, engine, id=name)
     for name, fn, level, engine in e2e.scenarios_matching(
-        ("backup-", "prune-", "restore-", "rsync-", "orch-", "holds-")
+        ("backup-", "prune-", "restore-", "rsync-", "orch-", "holds-", "migrate-")
     )
     if level == "none"
 ]

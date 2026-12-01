@@ -1,5 +1,115 @@
 # Changelog
 
+## 0.145.0
+
+*Released 2026-11-30*
+
+### Added
+
+- **Migrate… rewrites one dataset.** A dataset profile changes only
+  future writes: `zfs set` never rewrites existing blocks, and no send
+  stream changes a block size. The Migrate dialog has a new **Selected
+  datasets** scope. For each ticked dataset it builds a verified copy
+  with the profile applied to the data itself, then swaps the copy in
+  under the original name. A volume is copied device to device and
+  verified by checksum; a filesystem is copied file by file from the
+  read-only migration snapshot. Open it with **Migrate…** on the Datasets
+  tab, or from the Disks tab's **Migrate…** by switching scope.
+
+- **Two routes fit the copy.** **In place** builds the copy beside the
+  original, so the pool needs room for both until the swap. **Via a
+  holding pool** builds the copy on another pool; once the copy is
+  verified, the original is removed and the copy returns into the freed
+  space by a resumable `zfs send | zfs receive`. The pre-migrate copy is
+  discarded by default, snapshots included, or kept — renamed beside the
+  rewritten dataset, or replicated to the holding pool with its snapshots
+  and holds.
+
+- **Recovery of an interrupted migration.** Every migration records its
+  phase in a state file before anything destructive runs. The next
+  Migrate on the pool reports the unfinished migration and the state it
+  stopped in, then offers what that state allows: **Finish** once the
+  copy is verified, **Discard…** only while the original dataset is
+  intact, and **Roll back** to a kept pre-migrate copy.
+
+- **Prerequisite listing and the GitHub dependency graph.**
+  `check-prerequisites --list-prerequisites` prints the installers'
+  prerequisites one per line. A new workflow submits them to GitHub's
+  dependency graph on every push to `main`. Dependabot now proposes
+  version updates for pip packages and workflow actions; MkDocs stays
+  below version 2. The developer guide's Dependency Graph page describes
+  the route.
+
+- **Dataset migrations in the test matrix (test framework).** The payload
+  e2e matrix gains the dataset-migration scenarios: both routes, a kept
+  or discarded pre-migrate copy, encrypted datasets, and an interrupted
+  copy-back with its resume. Journey j21 measures five more ZFS
+  behaviours that the engine's design rests on.
+
+### Changed
+
+- **The Disks tab's button is Migrate…** It was "Migrate Pool…". The
+  dialog opens on the Whole pool scope as before; the Datasets tab's
+  **Migrate…** opens it on the Selected datasets scope with the selection
+  ticked.
+
+- **The way to a new block size is named.** `volblocksize` and
+  `recordsize` are fixed at creation. The Alignment view and the property
+  editor now point at Migrate… instead of at `move-vm-disk`, which only
+  renames.
+
+- **The GUI prerequisites are not optional.** `check-prerequisites`
+  fails without them, and the developer guide's heading now says so.
+
+### Fixed
+
+- **An interrupted copy-back could not be resumed.** Through a holding
+  pool, a copy-back that stopped leaves an incomplete dataset carrying a
+  receive resume token. The engine refused that state as unverified and
+  advised a discard. A discard at that point would have destroyed the
+  only complete copy. The rebuild now resumes the receive, finishes
+  without sending data again once the copy-back is complete, and refuses
+  a discard after the original is gone.
+
+- **A discard left the original out of service.** When a swap stopped
+  after it unplugged a VM disk's LUN or unmounted a filesystem, a discard
+  removed the state file without putting the original back. The discard
+  now re-exports the LUN and remounts the filesystem.
+
+- **Migrate… from the Datasets tab could be vetoed by the Disks tab.**
+  With the Disks tab's pool selector on the root pool or an empty pool,
+  Migrate… on a selected dataset refused with "Pool cannot be migrated"
+  for a pool that was never chosen. The selected datasets' pool is the
+  source.
+
+- **The recovery dialog offered Finish for an unverified copy.** A copy
+  still being built cannot be finished. The button now follows the
+  engine's recorded phase.
+
+- **A failed mount restore ended a swap silently.** The swap stopped
+  with no message. It now reports what it could not restore and returns
+  the resumable status.
+
+- **Two library defects.** `iscsi_rebuild_torn_down` split an export
+  record on colons although a target IQN always contains colons, so the
+  LUN came back under a scrambled name. `archive_create_parents` could
+  not hand its result to a caller variable named `created_root`, so the
+  parent rollback never fired.
+
+- **Print-once markers moved out of /tmp.** `zfscheckagainst` remembers
+  its once-per-run notes under the run directory now, where only root can
+  write, and the scripts that run it sweep the markers at exit.
+
+- **A typo in a suite's call list passed silently (test framework).** The
+  bash harness now fails a suite when a defined test never ran. Each
+  pytest-xdist worker also gets its own lock directory, and every private
+  Xvfb claims its display number under a lock, so parallel runs no longer
+  adopt each other's display or contend on fixture names.
+
+- **The prerequisite listing no longer guesses an architecture.** Without
+  dpkg the listing refuses, and a remediation row shows a placeholder
+  instead of `amd64`.
+
 ## 0.144.0
 
 *Released 2026-11-24*

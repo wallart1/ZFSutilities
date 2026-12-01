@@ -373,20 +373,23 @@ archive_hash_verify() {
 archive_create_parents() {
     local parent="$1" created_var="$2"
     local level="$parent"
-    local created_root=""
+    # Not named created_root: printf -v below assigns through dynamic
+    # scoping, and a local of this function that carries the caller's
+    # variable name would capture the assignment instead of the caller.
+    local created_level=""
     while [[ -n "$level" && "$level" != "." && "$level" != "/" ]]; do
         if zfs list -H -o name "$level" >/dev/null 2>&1; then
             break
         fi
-        created_root="$level"
+        created_level="$level"
         level=$(dirname "$level")
     done
-    if [[ -n "$created_root" ]]; then
+    if [[ -n "$created_level" ]]; then
         zfs create -p "$parent" || return 1
     fi
     # Dynamic scoping: the caller declares the variable local; printf -v
     # assigns it there without leaking an export into the environment.
-    printf -v "$created_var" '%s' "$created_root"
+    printf -v "$created_var" '%s' "$created_level"
     return 0
 }
 

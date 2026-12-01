@@ -760,7 +760,8 @@ EOF
             echo "$PPID" > "$mydir_test/inner_ppid"
             for _marker in fssalreadyprinted caabsentprinted canoentryprinted \
                 caallabsentprinted; do
-                touch "/tmp/${_marker}.$PPID" "/tmp/${_marker}.$$"
+                touch "$ZFSUTILITIES_CHECKAGAINST_MARKER_DIR/${_marker}.$PPID" \
+                    "$ZFSUTILITIES_CHECKAGAINST_MARKER_DIR/${_marker}.$$"
             done
             zfs() { return 0; }
             dryrun="Y"
@@ -771,17 +772,18 @@ EOF
     ) || rc=$?
 
     local _ipid _ippid _marker _pid _left=""
+    local _ca_dir="$ZFSUTILITIES_CHECKAGAINST_MARKER_DIR"
     _ipid=$(cat "$tmpdir/inner_pid")
     _ippid=$(cat "$tmpdir/inner_ppid")
     for _marker in fssalreadyprinted caabsentprinted canoentryprinted \
         caallabsentprinted; do
         for _pid in "$_ipid" "$_ippid"; do
-            if [[ -f "/tmp/${_marker}.${_pid}" ]]; then
-                _left+=" /tmp/${_marker}.${_pid}"
+            if [[ -f "${_ca_dir}/${_marker}.${_pid}" ]]; then
+                _left+=" ${_ca_dir}/${_marker}.${_pid}"
             fi
         done
     done
-    # A regression must not leave the planted markers behind in /tmp.
+    # A regression must not leave the planted markers behind.
     if [[ -n "$_left" ]]; then
         # shellcheck disable=SC2086
         rm -f $_left

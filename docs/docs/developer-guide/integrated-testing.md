@@ -104,7 +104,10 @@ tests/integrated/itf journey run <name> --rerun
 tests/integrated/itf journey run j21-zfs-probes --template ubuntu
                                     # start from a chosen baseline profile
                                     # (storage|compute|ubuntu|mint; default
-                                    # storage — supported by j21 and j22)
+                                    # storage — supported by j21 and j22).
+                                    # j11 reads the flag too, but refuses a
+                                    # baseline without a ZFSutilities install
+                                    # by name: only storage carries one
 tests/integrated/itf journey run j22-function-survey --template mint
                                     # the function survey on the mint
                                     # desktop baseline (two-node draw: the
@@ -243,7 +246,11 @@ instead of hand smoke tests. The scenarios live once in
 - **ITF guest** (journey `j11-payload-e2e`): a template clone with the
   j04 pool recipe and the current git working tree, running
   `tests/integrated/e2e/payload-e2e-driver.py` — the same matrix,
-  executed as real root in a disposable guest.
+  executed as real root in a disposable guest.  The journey runs on the
+  storage baseline only: every payload step reads the installed product's
+  `node.conf`, and the other baseline templates carry no install.  A
+  `--template` value that names one of them is refused by name before
+  anything is cloned.
 
 Scenario levels are declared per scenario (`none` / `read` /
 `mutation`) together with an engine mode:

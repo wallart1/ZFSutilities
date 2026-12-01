@@ -443,6 +443,42 @@ class TestUpdateButtonSensitivity(unittest.TestCase):
         app = self._make_app([])
         app._ds_snapshot_btn.set_sensitive.assert_called_once_with(False)
 
+    def test_single_dataset_enables_migrate(self):
+        # A filesystem and a volume are each a migration subject on their own.
+        for zfs_type in ("filesystem", "volume"):
+            with self.subTest(zfs_type=zfs_type):
+                app = self._make_app(
+                    [{"type": "dataset", "name": "tank/a", "zfs_type": zfs_type, "mounted": False}]
+                )
+                app._ds_migrate_btn.set_sensitive.assert_called_once_with(True)
+
+    def test_dataset_beside_a_pool_and_a_snapshot_enables_migrate(self):
+        # The page hands only the dataset rows to the dialog, so any dataset
+        # row in the selection enables it.
+        app = self._make_app(
+            [
+                {"type": "pool", "name": "tank", "zfs_type": "filesystem", "mounted": True},
+                {
+                    "type": "snapshot",
+                    "name": "snap",
+                    "dataset": "tank/a",
+                    "mounted": False,
+                },
+                {"type": "dataset", "name": "tank/a", "zfs_type": "filesystem", "mounted": True},
+            ]
+        )
+        app._ds_migrate_btn.set_sensitive.assert_called_once_with(True)
+
+    def test_migrate_disabled_without_a_dataset_row(self):
+        for items in (
+            [],
+            [{"type": "pool", "name": "tank", "zfs_type": "filesystem", "mounted": True}],
+            [{"type": "snapshot", "name": "snap", "dataset": "tank/a", "mounted": False}],
+        ):
+            with self.subTest(items=items):
+                app = self._make_app(items)
+                app._ds_migrate_btn.set_sensitive.assert_called_once_with(False)
+
     def test_single_snapshot_enables_rollback(self):
         app = self._make_app(
             [{"type": "snapshot", "name": "snap", "dataset": "tank/a", "mounted": True}]

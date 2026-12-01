@@ -28,6 +28,8 @@ old_mydir="$mydir"
 # zfsdailybackup left 2026-11-11: user-customizable orchestrator
 # templates set no strict mode (coding-policies.md orchestrator
 # exemption) — site edits must not be subjected to bash strictness.
+# zfs-migrate-dataset joined 2026-11-30: the Migrate dialog's dataset-scope
+# engine (sourceable, strict like zfs-send-receive).
 # Sourced libraries (zfslockmanager, zfs-diagnose-busy, zfssnapbuild,
 # zfsbuildfsarray) deliberately carry NO set line — strictness belongs
 # to the callers; the libraries are written to tolerate strict callers.
@@ -79,6 +81,7 @@ strict_scripts=(
     zfssendoffsite
     zfsfullcopy
     zfsrestore
+    zfs-migrate-dataset
 )
 
 test_migrated_scripts_keep_strict_mode() {

@@ -1076,7 +1076,7 @@ class TestDialogFlow(unittest.TestCase):
             patch.object(pmd, "create_scrolled_dialog", return_value=(fake, MagicMock())),
             patch.object(pmd, "scrub_blocks_pool_op", return_value=None),
         ):
-            return pmd.show_migrate_pool_dialog(app, state)
+            return pmd.show_migrate_dialog(app, state)
 
     def test_confirm_returns_request(self):
         pmd = _import_dialogs()
@@ -1108,6 +1108,30 @@ class TestDialogFlow(unittest.TestCase):
         request = self._run_dialog(pmd, _state(pmd), lambda pmd_, _st: pmd_.Gtk.ResponseType.CANCEL)
         self.assertIsNone(request)
 
+    def test_datasets_scope_returns_the_scope_request_without_a_scrub_gate(self):
+        """On the Datasets scope the scope owns the review and the request:
+        a confirmed dialog returns what the scope built, and the pool
+        scope's scrub gate is not consulted."""
+        pmd = _import_dialogs()
+        state = _state(pmd)
+        state.scope = pmd.SCOPE_DATASETS
+        request = object()
+        scope = MagicMock()
+        scope.problems = ()
+        scope.build_request.return_value = request
+        fake = MagicMock()
+        fake.run.side_effect = [pmd._RESPONSE_MIGRATE, pmd.Gtk.ResponseType.CANCEL]
+        app = MagicMock()
+        with (
+            patch.object(pmd, "create_scrolled_dialog", return_value=(fake, MagicMock())),
+            patch.object(pmd, "scrub_blocks_pool_op") as scrub,
+            patch.object(pmd, "build_dataset_scope", return_value=scope),
+        ):
+            self.assertIs(pmd.show_migrate_dialog(app, state), request)
+        scrub.assert_not_called()
+        scope.refresh.assert_called()
+        self.assertEqual(scope.build_request.call_count, 1)
+
     def test_scrub_blocked_shows_info_and_does_not_migrate(self):
         """A scrub blocker on the source/destination pool blocks Migrate.
 
@@ -1129,7 +1153,7 @@ class TestDialogFlow(unittest.TestCase):
             patch.object(pmd, "scrub_blocks_pool_op", return_value="scrub is running on pool1"),
             patch.object(pmd, "_show_info_dialog") as mock_info,
         ):
-            request = pmd.show_migrate_pool_dialog(app, state)
+            request = pmd.show_migrate_dialog(app, state)
 
         self.assertIsNone(request)
         mock_info.assert_called_once_with(fake, "scrub is running on pool1")
@@ -1150,7 +1174,7 @@ class TestDialogFlow(unittest.TestCase):
             patch.object(pmd, "create_scrolled_dialog", return_value=(fake, MagicMock())),
             patch.object(pmd, "scrub_blocks_pool_op", return_value=None),
         ):
-            request = pmd.show_migrate_pool_dialog(app, state)
+            request = pmd.show_migrate_dialog(app, state)
         self.assertIsNotNone(request)
 
         combo_texts = [
@@ -1455,7 +1479,7 @@ def _drive_handler(
     disruptive_confirm=True,
     export_ready=True,
 ):
-    """Run on_disks_migrate_pool with the dialog and cutover gates scripted.
+    """Run on_migrate with the dialog and cutover gates scripted.
 
     *written* seeds the quiesce oracle: None means quiesced (empty map);
     a mapping of dataset → bytes keeps those datasets "written since the
@@ -1478,7 +1502,7 @@ def _drive_handler(
         patch.object(pmd.tempfile, "mkstemp", _isolated_mkstemp_factory(holds_tmpdir, holds_files))
     )
     patches = [
-        patch.object(pmd, "show_migrate_pool_dialog", return_value=request),
+        patch.object(pmd, "show_migrate_dialog", return_value=request),
         patch.object(pmd, "_show_cutover_confirm", return_value=confirm_cutover),
         patch.object(pmd, "_written_since", return_value={} if written is None else written),
         patch.object(pmd, "_show_disruptive_confirm", return_value=disruptive_confirm),
@@ -1492,7 +1516,7 @@ def _drive_handler(
     stack.holds_files = holds_files
     try:
         with capture_logs():
-            pmd.on_disks_migrate_pool(app)
+            pmd.on_migrate(app)
     except BaseException:
         stack.close()
         raise
@@ -1510,10 +1534,10 @@ class TestHandlerGuards(unittest.TestCase):
         nc.is_storage_host.return_value = False
         with (
             patch.object(pmd, "node_config", nc),
-            patch.object(pmd, "show_migrate_pool_dialog") as dialog,
+            patch.object(pmd, "show_migrate_dialog") as dialog,
             capture_logs() as logs,
         ):
-            pmd.on_disks_migrate_pool(app)
+            pmd.on_migrate(app)
         dialog.assert_not_called()
         self.assertTrue(any("storage host" in m for m in logs))
 
@@ -1546,12 +1570,12 @@ class TestHandlerGuards(unittest.TestCase):
         nc = MagicMock()
         nc.is_two_node.return_value = False
         with (
-            patch.object(pmd, "show_migrate_pool_dialog", return_value=request),
+            patch.object(pmd, "show_migrate_dialog", return_value=request),
             patch.object(pmd, "node_config", nc),
             patch.object(pmd, "zlm", zlm),
             capture_logs() as logs,
         ):
-            pmd.on_disks_migrate_pool(app)
+            pmd.on_migrate(app)
         self.assertTrue(
             any(
                 "Migrate pool start failed for 'pool1'" in line and "script=zfsdailybackup" in line
@@ -1578,10 +1602,10 @@ class TestHandlerGuards(unittest.TestCase):
         app = _make_app(pools=("pool1",))
         app._disks_inventory_cache.get.return_value.topologies = {}
         with (
-            patch.object(pmd, "show_migrate_pool_dialog") as dialog,
+            patch.object(pmd, "show_migrate_dialog") as dialog,
             capture_logs() as logs,
         ):
-            pmd.on_disks_migrate_pool(app)
+            pmd.on_migrate(app)
         dialog.assert_not_called()
         self.assertTrue(any("No managed pools" in m for m in logs))
 
@@ -1589,11 +1613,11 @@ class TestHandlerGuards(unittest.TestCase):
         pmd = _import_dialogs()
         app = _make_app(pools=("pool1",), root_pool="pool1")
         with (
-            patch.object(pmd, "show_migrate_pool_dialog") as dialog,
+            patch.object(pmd, "show_migrate_dialog") as dialog,
             patch.object(pmd, "_show_info_dialog") as info,
             capture_logs(),
         ):
-            pmd.on_disks_migrate_pool(app)
+            pmd.on_migrate(app)
         dialog.assert_not_called()
         info.assert_called_once()
 
@@ -1602,8 +1626,8 @@ class TestHandlerGuards(unittest.TestCase):
         pmd = _import_dialogs()
         app = _make_app(pools=("pool1", "bootpool"))
         app.config = {"pools": [{"name": "pool1", "offsite_candidate": False}]}
-        with patch.object(pmd, "show_migrate_pool_dialog", return_value=None) as dialog:
-            pmd.on_disks_migrate_pool(app)
+        with patch.object(pmd, "show_migrate_dialog", return_value=None) as dialog:
+            pmd.on_migrate(app)
         dialog.assert_called_once()
         state = dialog.call_args[0][1]
         self.assertEqual(state.pools, ["pool1"])
@@ -1614,11 +1638,11 @@ class TestHandlerGuards(unittest.TestCase):
         app = _make_app(pools=("pool1", "pool2"))
         app._disks_pool_selector.get_active_text.return_value = "pool2"
         with (
-            patch.object(pmd, "show_migrate_pool_dialog", return_value=None) as dialog,
+            patch.object(pmd, "show_migrate_dialog", return_value=None) as dialog,
             patch.object(pmd, "_show_info_dialog") as info,
             capture_logs(),
         ):
-            pmd.on_disks_migrate_pool(app)
+            pmd.on_migrate(app)
         info.assert_not_called()
         state = dialog.call_args.args[1]
         self.assertEqual(state.pool_name, "pool2")
@@ -1634,11 +1658,11 @@ class TestHandlerGuards(unittest.TestCase):
             else [_dataset_row(pool), _dataset_row(f"{pool}/data")]
         )
         with (
-            patch.object(pmd, "show_migrate_pool_dialog") as dialog,
+            patch.object(pmd, "show_migrate_dialog") as dialog,
             patch.object(pmd, "_show_info_dialog") as info,
             capture_logs(),
         ):
-            pmd.on_disks_migrate_pool(app)
+            pmd.on_migrate(app)
         dialog.assert_not_called()
         info.assert_called_once()
         message = info.call_args.args[2]
@@ -1650,11 +1674,11 @@ class TestHandlerGuards(unittest.TestCase):
         app = _make_app(pools=("pool1", "pool2"), root_pool="pool1")
         app._disks_pool_selector.get_active_text.return_value = "pool1"
         with (
-            patch.object(pmd, "show_migrate_pool_dialog") as dialog,
+            patch.object(pmd, "show_migrate_dialog") as dialog,
             patch.object(pmd, "_show_info_dialog") as info,
             capture_logs(),
         ):
-            pmd.on_disks_migrate_pool(app)
+            pmd.on_migrate(app)
         dialog.assert_not_called()
         info.assert_called_once()
         self.assertIn("root filesystem", info.call_args.args[2])
@@ -1722,12 +1746,12 @@ class TestHandlerExecution(unittest.TestCase):
             created = []
             with (
                 patch.object(pmd.tempfile, "mkstemp", _isolated_mkstemp_factory(tmpdir, created)),
-                patch.object(pmd, "show_migrate_pool_dialog", return_value=request),
+                patch.object(pmd, "show_migrate_dialog", return_value=request),
                 patch.object(pmd, "node_config", nc),
                 patch.object(pmd, "zlm", zlm),
                 capture_logs() as logs,
             ):
-                pmd.on_disks_migrate_pool(app)
+                pmd.on_migrate(app)
             self.assertEqual(len(created), 1)
             self.assertFalse(os.path.exists(created[0]))
             self.assertTrue(any("start failed" in line for line in logs), logs)
@@ -1780,7 +1804,10 @@ class TestSourceLayoutRevalidation(unittest.TestCase):
         calls = {"n": 0}
 
         def listing(pool, depth=None):
-            calls["n"] += 1
+            # Only the handler's depth=1 listings advance the change; the
+            # unfinished-migration probe lists without a depth and must not.
+            if depth == 1:
+                calls["n"] += 1
             rows = [
                 _dataset_row(pool),
                 _dataset_row(f"{pool}/data"),
@@ -1805,13 +1832,13 @@ class TestSourceLayoutRevalidation(unittest.TestCase):
         nc = MagicMock()
         nc.is_two_node.return_value = False
         with (
-            patch.object(pmd, "show_migrate_pool_dialog", return_value=request),
+            patch.object(pmd, "show_migrate_dialog", return_value=request),
             patch.object(pmd, "_show_info_dialog") as info,
             patch.object(pmd, "node_config", nc),
             patch.object(pmd, "zlm", mock_zlm),
             capture_logs() as logs,
         ):
-            pmd.on_disks_migrate_pool(app)
+            pmd.on_migrate(app)
         mock_zlm.acquire.assert_not_called()
         self.assertEqual(app.dataset_runner.steps, [])
         self.assertFalse(app.dataset_runner.running)
@@ -1985,7 +2012,10 @@ class TestCutoverGates(unittest.TestCase):
         calls = {"n": 0}
 
         def listing(pool, depth=None):
-            calls["n"] += 1
+            # Only the handler's depth=1 listings advance the change; the
+            # unfinished-migration probe lists without a depth and must not.
+            if depth == 1:
+                calls["n"] += 1
             rows = [
                 _dataset_row(pool),
                 _dataset_row(f"{pool}/data"),
@@ -2347,6 +2377,163 @@ class TestIsolatedMkstempFactory(unittest.TestCase):
                 self.assertEqual(os.path.dirname(holds_path), inside)
                 self.assertEqual(created, [holds_path])
                 self.assertEqual(os.path.dirname(lock_path), outside)
+
+
+class TestDatasetScopeEntry(unittest.TestCase):
+    """The Migrate handler's Datasets-scope entry: preselection and recovery."""
+
+    def _finding(self):
+        import dataset_migrate as dm
+
+        return dm.InterruptedMigration(
+            dataset="pool1/data",
+            route=dm.ROUTE_IN_PLACE,
+            old_policy=dm.OLD_DISCARD,
+            phase="staged",
+            holding_pool="",
+            copy_name="pool1/data-migrating",
+            kept_name="pool1/data-replaced",
+            source_exists=True,
+            snap_bare="migrate-1",
+        )
+
+    def _open(self, app, dialog_result, findings=(), recovery=None, **handler_kwargs):
+        """Run on_migrate with its dialogs scripted; return the module and patches."""
+        pmd = _import_dialogs()
+        nc = MagicMock()
+        nc.is_two_node.return_value = False
+        stack = contextlib.ExitStack()
+        patches = {
+            "find": stack.enter_context(
+                patch.object(pmd, "find_interrupted_migrations", return_value=list(findings))
+            ),
+            "recovery": stack.enter_context(
+                patch.object(pmd, "show_recovery_dialog", return_value=recovery)
+            ),
+            "recover": stack.enter_context(patch.object(pmd, "run_recovery")),
+            "show": stack.enter_context(
+                patch.object(pmd, "show_migrate_dialog", return_value=dialog_result)
+            ),
+            "info": stack.enter_context(patch.object(pmd, "_show_info_dialog")),
+        }
+        stack.enter_context(patch.object(pmd, "node_config", nc))
+        stack.enter_context(patch.object(pmd, "zlm", MagicMock()))
+        stack.enter_context(capture_logs())
+        with stack:
+            pmd.on_migrate(app, **handler_kwargs)
+        return pmd, SimpleNamespace(**patches)
+
+    def test_selection_opens_the_datasets_scope(self):
+        pmd, seen = self._open(_make_app(), None, preselected_datasets=["pool1/data"])
+        state = seen.show.call_args.args[1]
+        self.assertEqual(state.scope, pmd.SCOPE_DATASETS)
+        self.assertEqual(state.pool_name, "pool1")
+        self.assertEqual(state.selected_datasets, ["pool1/data"])
+        self.assertEqual(state.dataset_facts, {})  # read lazily by the scope
+        self.assertEqual(state.pending_migrations, set())
+
+    def test_selection_never_reads_the_disks_page_selector(self):
+        # The Disks-page selector may name the root pool or an empty one:
+        # the Datasets page's pick is the user's, so nothing may veto it.
+        app = _make_app(pools=("pool1", "pool2"), root_pool="pool2")
+        app._disks_pool_selector.get_active_text.return_value = "pool2"
+        pmd, seen = self._open(app, None, preselected_datasets=["pool1/data"])
+        seen.info.assert_not_called()
+        app._disks_pool_selector.get_active_text.assert_not_called()
+        state = seen.show.call_args.args[1]
+        self.assertEqual(
+            (state.scope, state.pool_name, state.selected_datasets),
+            (pmd.SCOPE_DATASETS, "pool1", ["pool1/data"]),
+        )
+
+    def test_pool_scope_still_refuses_a_selector_on_the_root_pool(self):
+        app = _make_app(pools=("pool1", "pool2"), root_pool="pool2")
+        app._disks_pool_selector.get_active_text.return_value = "pool2"
+        _pmd, seen = self._open(app, None)
+        seen.show.assert_not_called()
+        self.assertIn("Pool cannot be migrated", seen.info.call_args.args[1])
+        self.assertIn("hosts the root filesystem", seen.info.call_args.args[2])
+
+    def test_without_a_selection_it_is_the_pool_scope(self):
+        pmd, seen = self._open(_make_app(), None)
+        state = seen.show.call_args.args[1]
+        self.assertEqual(state.scope, pmd.SCOPE_POOL)
+        self.assertEqual(state.selected_datasets, [])
+
+    def test_selection_on_a_pool_that_cannot_be_migrated(self):
+        _pmd, seen = self._open(_make_app(), None, preselected_datasets=["elsewhere/data"])
+        seen.show.assert_not_called()
+
+    def test_interrupted_migration_is_offered_recovery_first(self):
+        finding = self._finding()
+        app = _make_app()
+        _pmd, seen = self._open(app, MagicMock(), findings=[finding], recovery=("finish", False))
+        seen.recovery.assert_called_once()
+        self.assertEqual(seen.recovery.call_args.args[1], finding)
+        seen.recover.assert_called_once()
+        self.assertEqual(seen.recover.call_args.args[1:], (finding, "finish", False))
+        seen.show.assert_not_called()
+        self.assertFalse(app.dataset_runner.running)
+
+    def test_deferred_recovery_holds_the_dataset_back(self):
+        finding = self._finding()
+        _pmd, seen = self._open(_make_app(), None, findings=[finding], recovery=None)
+        state = seen.show.call_args.args[1]
+        self.assertEqual(state.pending_migrations, {"pool1/data"})
+        seen.recover.assert_not_called()
+
+    def test_a_dataset_request_runs_the_dataset_migration(self):
+        import dataset_migrate as dm
+
+        request = dm.DatasetMigrationRequest(
+            pool="pool1",
+            entries=(),
+            route=dm.ROUTE_IN_PLACE,
+            holding_pool="",
+            old_policy=dm.OLD_DISCARD,
+            profile_name=dm.MATCH_ORIGIN_DATASET,
+            profile=None,
+            snap_bare="migrate-1",
+        )
+        app = _make_app()
+        pmd = _import_dialogs()
+        nc = MagicMock()
+        nc.is_two_node.return_value = False
+        with (
+            patch.object(pmd, "node_config", nc),
+            patch.object(pmd, "zlm", MagicMock()),
+            patch.object(pmd, "show_migrate_dialog", return_value=request),
+            patch.object(pmd, "on_dataset_migrate") as run,
+        ):
+            pmd.on_migrate(app)
+        run.assert_called_once_with(app, request)
+        self.assertFalse(app.dataset_runner.running)  # the pool flow never started
+
+    def test_scope_toggle_handler(self):
+        pmd = _import_dialogs()
+        state = pmd._MigrateState(
+            pools=[],
+            holding_pools=[],
+            pool_name="",
+            mode=pmd.MIGRATE_NEW_DISKS,
+            datasets_by_pool={},
+            pool_alloc={},
+            pool_free={},
+            eligibility=[],
+            disks=[],
+            topologies={},
+            existing_names=set(),
+            snap_name="@migrate-x",
+        )
+        changes = []
+        radio = MagicMock()
+        radio.get_active.return_value = True
+        pmd._on_scope_toggled(radio, pmd.SCOPE_DATASETS, state, lambda: changes.append(1))
+        self.assertEqual(state.scope, pmd.SCOPE_DATASETS)
+        radio.get_active.return_value = False  # the other radio's deactivation
+        pmd._on_scope_toggled(radio, pmd.SCOPE_POOL, state, lambda: changes.append(1))
+        self.assertEqual(state.scope, pmd.SCOPE_DATASETS)
+        self.assertEqual(len(changes), 1)
 
 
 if __name__ == "__main__":
