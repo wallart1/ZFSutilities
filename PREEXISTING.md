@@ -118,3 +118,28 @@ Red-proof: run the two items back to back ten times against a kept lab.
 Found 2026-11-30 during the pool-resident temporary-mount work.
 
 ---
+
+## `tests/test-zfs-migrate-send`: `_mock_zfs_snapshots` is not declared associative (two clone tests abort on division by 0)
+
+`tests/test-zfs-migrate-send` resets `_mock_zfs_snapshots=()` inside
+`reset_state()` without a `declare -gA _mock_zfs_snapshots=()` declaration
+anywhere in the suite or `tests/test-lib.sh`. Bash therefore creates an
+indexed array. In `test_clone_source_two_step_copy` (Test 11) and
+`test_clone_full_step_skipped_when_dest_has_oldest` (Test 14),
+`_mock_zfs_snapshots[pool/src/ds]="migrate-0 migrate-1"` evaluates
+`pool/src/ds` as an integer arithmetic expression (`0 / 0 / 0`), prints
+`pool/src/ds: division by 0 (error token is "src/ds")`, and aborts both
+test functions immediately before `zfs_migrate_send` or any assertion
+executes. Because neither `test_pass` nor `test_fail` runs, `test_summary`
+reports 0 failures and the suite passes silently.
+
+Fix shape: declare `declare -gA _mock_zfs_snapshots=()` at top level in
+`tests/test-zfs-migrate-send` (and re-clear with `declare -gA
+_mock_zfs_snapshots=()` in `reset_state`), quote the dataset key
+(`["pool/src/ds"]`), and verify both tests run their assertions and fail
+when broken.
+
+Found 2026-12-01 while auditing the full `--with-soak` test log during the
+0.145.0 wrap-up.
+
+---
