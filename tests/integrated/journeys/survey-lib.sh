@@ -1612,14 +1612,16 @@ _survey_busy_lock_refusal() {
 # _survey_rc_for <rcs-map> <profile> -> expected rc ("*" = any)
 _survey_rc_for() {
     local map="$1" profile="$2"
-    local pair
+    local pair fallback='*'
     for pair in ${map//;;/ }; do
         if [[ "${pair%%=*}" == "$profile" ]]; then
             printf '%s' "${pair#*=}"
             return
+        elif [[ "${pair%%=*}" == "*" ]]; then
+            fallback="${pair#*=}"
         fi
     done
-    printf '*'
+    printf '%s' "$fallback"
 }
 
 # _survey_resolve <string> — substitute {PLACEHOLDER} tokens from the
@@ -1692,6 +1694,18 @@ timeout 300 ./bin/$resolved"
         > "$log" 2>&1
     local rc=$?
     itf_artifact "item-$id" "$log"
+
+    # Restarting iSCSI services can leave the compute guest refusing SSH for
+    # ~45s afterwards; wait for compute SSH to answer again before dispatching
+    # the next item so subsequent compute items do not hit a transient refusal.
+    if [[ "$command" == "restart-iscsi-services" ]] \
+            && [[ -f "$ITF_RUN_DIR/guest-compute.txt" ]]; then
+        local compute_ip=""
+        compute_ip="$(itf_survey_compute_ip 2>/dev/null || true)"
+        if [[ -n "$compute_ip" ]]; then
+            itf_wait_ssh "$compute_ip" 90 || true
+        fi
+    fi
 
     local ok=0 why=""
     if [[ "$expected_rc" == "*" ]]; then

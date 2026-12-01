@@ -54,7 +54,7 @@ def _dynamic_blockers(blocker):
     """
     state = {"blockers": [blocker]}
 
-    def collect(_dataset, repo=None):
+    def collect(_dataset, repo=None, **_kw):
         return list(state["blockers"])
 
     def clear():
@@ -730,7 +730,7 @@ class TestOnPoolsExport(unittest.TestCase):
         # only when the stalled export is diagnosed.
         collect_calls = {"n": 0}
 
-        def collect_blockers(_dataset, repo=None):
+        def collect_blockers(_dataset, repo=None, **_kw):
             collect_calls["n"] += 1
             return [] if collect_calls["n"] == 1 else [blocker]
 
@@ -795,7 +795,7 @@ class TestOnPoolsExport(unittest.TestCase):
         # Invisible to the proactive scan; found by the stall diagnosis.
         collect_calls = {"n": 0}
 
-        def collect_blockers(_dataset, repo=None):
+        def collect_blockers(_dataset, repo=None, **_kw):
             collect_calls["n"] += 1
             return [] if collect_calls["n"] == 1 else [blocker]
 
@@ -1097,9 +1097,10 @@ class TestOnPoolsExport(unittest.TestCase):
         )
         collect, clear = _dynamic_blockers(blocker)
 
-        def qm_stop(*_args, **_kwargs):
-            clear()  # stopping the VM resolves the holder
-            return SimpleNamespace(returncode=0, stderr="")
+        def qm_stop(cmd, *_args, **_kwargs):
+            if cmd[:2] == ["qm", "stop"]:
+                clear()  # stopping the VM resolves the holder
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
 
         with (
             patch.object(pa, "refresh_pools_page") as mock_refresh,
@@ -1140,6 +1141,7 @@ class TestOnPoolsExport(unittest.TestCase):
                 text=True,
                 errors="replace",
                 check=False,
+                timeout=60,
             )
             self.assertEqual(mock_export.call_count, 1)
             mock_refresh.assert_called_once_with(app)
@@ -1238,13 +1240,10 @@ class TestOnPoolsExport(unittest.TestCase):
         )
         collect, clear = _dynamic_blockers(blocker)
 
-        targetcli_calls = {"n": 0}
-
-        def targetcli(*_args, **_kwargs):
-            targetcli_calls["n"] += 1
-            if targetcli_calls["n"] == 2:
+        def targetcli(cmd, *_args, **_kwargs):
+            if cmd[:3] == ["targetcli", "/backstores/block", "delete"]:
                 clear()  # the backstore removal releases the zvol
-            return MagicMock(returncode=0, stderr="")
+            return MagicMock(returncode=0, stdout="", stderr="")
 
         with (
             patch.object(pa, "refresh_pools_page") as mock_refresh,
@@ -1288,6 +1287,7 @@ class TestOnPoolsExport(unittest.TestCase):
                 text=True,
                 errors="replace",
                 check=False,
+                timeout=30,
             )
             mock_run.assert_any_call(
                 ["targetcli", "/backstores/block", "delete", "vm-105-disk-0"],
@@ -1295,6 +1295,7 @@ class TestOnPoolsExport(unittest.TestCase):
                 text=True,
                 errors="replace",
                 check=False,
+                timeout=30,
             )
             self.assertEqual(mock_export.call_count, 1)
             mock_refresh.assert_called_once_with(app)
@@ -1612,7 +1613,7 @@ class TestPreparePoolsPageExport(unittest.TestCase):
                 return [SimpleNamespace(name="tank/data", ds_type="filesystem", mounted="no")]
             return []
 
-        def collect(dataset, repo=None):
+        def collect(dataset, repo=None, **_kw):
             if dataset == "tank/data":
                 return [
                     _fake_reason(
@@ -1684,6 +1685,309 @@ class TestLogPoolMountState(unittest.TestCase):
         with patch.object(pa, "log_msg") as mock_log:
             pa._log_pool_mount_state(repo, "tank")
         mock_log.assert_not_called()
+
+
+class TestExportRegressionGuards(unittest.TestCase):
+    """Regressions from the z40tb export lockup & empty-blocker-modal incident."""
+
+    def _make_app(self, pa, selected_names):
+        app = _make_app([{"name": n, "offsite_candidate": False} for n in selected_names])
+        app.ctx = MagicMock()
+        app.ctx.zfs_repository = MagicMock()
+        app._export_in_progress = False
+        app._pools_export_btn = MagicMock()
+        model = MagicMock()
+        model.get_iter.side_effect = lambda p: p
+        model.get_value.side_effect = lambda it, col: (
+            selected_names[it] if col == pa.COL_NAME else "ONLINE"
+        )
+        app.pool_view.get_selection.return_value.get_selected_rows.return_value = (
+            model,
+            list(range(len(selected_names))),
+        )
+        return app
+
+    def test_show_export_blockers_dialog_never_shows_empty_list(self):
+        """Empty blockers render the concrete error or fallback instead of a dangling colon."""
+        pa = _import_pool_actions()
+        app = MagicMock()
+
+        msg_dialog = MagicMock()
+        pa.Gtk.MessageDialog = msg_dialog
+        pa._show_export_blockers_dialog(app, "z40tb", [], error="zfs list exited 1")
+        body_with_err = msg_dialog.return_value.format_secondary_text.call_args[0][0]
+        self.assertIn("zfs list exited 1", body_with_err)
+        self.assertNotIn("following blockers remain", body_with_err)
+
+        msg_dialog.reset_mock()
+        pa._show_export_blockers_dialog(app, "z40tb", [])
+        body_fallback = msg_dialog.return_value.format_secondary_text.call_args[0][0]
+        self.assertIn("no specific blockers could be identified", body_fallback)
+        self.assertNotIn("following blockers remain", body_fallback)
+
+    def test_already_exported_pool_during_unmount_logs_info_without_modal(self):
+        """When a pool is exported externally mid-preparation, log INFO and show no blocker modal."""
+        pa = _import_pool_actions()
+        app = self._make_app(pa, ["z40tb"])
+        repo = app.ctx.zfs_repository
+        repo.list_export_dataset_props.return_value = [
+            {
+                "name": "z40tb",
+                "ds_type": "filesystem",
+                "mounted": "yes",
+                "mountpoint": "/z40tb",
+                "sharenfs": "off",
+                "sharesmb": "off",
+            }
+        ]
+        # Simulate external CLI `zpool export z40tb` happening before unmount runs.
+        repo.list_datasets.side_effect = subprocess.CalledProcessError(1, ["sudo", "zfs", "list"])
+        repo.list_pools.return_value = [SimpleNamespace(name="threeamigos")]
+
+        msg_dialog = MagicMock()
+        msg_dialog.return_value.run.return_value = pa.Gtk.ResponseType.YES
+
+        with (
+            patch.object(pa, "refresh_pools_page") as mock_refresh,
+            patch.object(pa, "refresh_scrub_table"),
+            patch.object(pa, "schedule_scrub_refresh_burst"),
+            patch.object(pa, "_show_export_blockers_dialog") as mock_blocker_dialog,
+            patch.object(pa, "log_msg") as mock_log,
+            patch.object(repo, "export_pool_detailed") as mock_export,
+            patch.object(
+                pa,
+                "collect_dataset_busy_reasons",
+                return_value=[
+                    _fake_reason(
+                        category="mounted",
+                        dataset="z40tb",
+                        detail="Dataset is mounted at /z40tb.",
+                        resolvable=True,
+                    )
+                ],
+            ),
+        ):
+            pa.Gtk.MessageDialog = msg_dialog
+            pa.on_pools_export(app)
+
+        mock_export.assert_not_called()
+        mock_blocker_dialog.assert_not_called()
+        mock_refresh.assert_called_once_with(app)
+        msgs = [c.args[0] for c in mock_log.call_args_list]
+        self.assertIn("INFO: Pool 'z40tb' is already exported", msgs)
+        self.assertFalse(any("Auto-unmount of filesystems failed" in m for m in msgs))
+
+    def test_already_exported_pool_during_initial_scan_logs_info_without_modal(self):
+        """An external export before the first blocker scan logs INFO with no error dialog."""
+        pa = _import_pool_actions()
+        app = self._make_app(pa, ["z40tb"])
+        repo = app.ctx.zfs_repository
+        repo.list_export_dataset_props.side_effect = subprocess.CalledProcessError(
+            1, ["sudo", "zfs", "list"]
+        )
+        repo.list_pools.return_value = [SimpleNamespace(name="threeamigos")]
+
+        msg_dialog = MagicMock()
+        msg_dialog.return_value.run.return_value = pa.Gtk.ResponseType.YES
+
+        with (
+            patch.object(pa, "refresh_pools_page"),
+            patch.object(pa, "refresh_scrub_table"),
+            patch.object(pa, "schedule_scrub_refresh_burst"),
+            patch.object(pa, "_show_export_blockers_dialog") as mock_blocker_dialog,
+            patch.object(pa, "log_msg") as mock_log,
+            patch.object(repo, "export_pool_detailed") as mock_export,
+        ):
+            pa.Gtk.MessageDialog = msg_dialog
+            pa.on_pools_export(app)
+
+        mock_export.assert_not_called()
+        mock_blocker_dialog.assert_not_called()
+        msgs = [c.args[0] for c in mock_log.call_args_list]
+        self.assertIn("INFO: Pool 'z40tb' is already exported", msgs)
+
+    def test_export_reentrancy_guard_blocks_overlapping_click(self):
+        """A second Export click while an export is already running is ignored with a WARN."""
+        pa = _import_pool_actions()
+        app = self._make_app(pa, ["z40tb"])
+        app._export_in_progress = True
+
+        with patch.object(pa, "log_msg") as mock_log:
+            pa.on_pools_export(app)
+
+        mock_log.assert_called_once_with("WARN: A pool export is already in progress")
+
+    def test_bounded_export_pumps_gtk_events_while_waiting(self):
+        """Waiting on a slow export pumps pending GTK events so the window stays responsive."""
+        pa = _import_pool_actions()
+        release = threading.Event()
+        pumped = {"count": 0}
+
+        def slow_export(_pool):
+            release.wait(timeout=5)
+            return (True, "")
+
+        def events_pending():
+            if pumped["count"] < 2:
+                return True
+            release.set()
+            return False
+
+        def main_iteration(_blocking):
+            pumped["count"] += 1
+            return False
+
+        repo = MagicMock()
+        repo.export_pool_detailed.side_effect = slow_export
+
+        pa.Gtk.events_pending = events_pending
+        pa.Gtk.main_iteration_do = main_iteration
+        with patch.object(pa, "_GTK_PUMP_INTERVAL_S", 0.01):
+            finished, ok, err = pa._BoundedExport(repo, "tank").wait(2.0)
+
+        self.assertTrue(finished)
+        self.assertTrue(ok)
+        self.assertEqual(err, "")
+        self.assertGreaterEqual(pumped["count"], 2)
+
+    def _prepare_with_scan(self, pa, app, scan_result):
+        """Run _prepare_pools_page_export with one canned blocker-scan result."""
+        repo = app.ctx.zfs_repository
+        msg_dialog = MagicMock()
+        msg_dialog.return_value.run.return_value = pa.Gtk.ResponseType.YES
+        pa.Gtk.MessageDialog = msg_dialog
+        with (
+            patch.object(pa, "log_msg") as mock_log,
+            patch.object(pa, "_show_export_blockers_dialog") as mock_blocker_dialog,
+            patch.object(
+                pa, "_collect_export_blockers_checked", return_value=scan_result
+            ) as mock_scan,
+        ):
+            ready = pa._prepare_pools_page_export(app, "z40tb")
+        return ready, mock_log, mock_blocker_dialog, mock_scan, repo
+
+    def test_scan_failure_on_still_imported_pool_warns_and_shows_error(self):
+        """A failed scan on a pool that is still imported is an error, not a clean skip."""
+        pa = _import_pool_actions()
+        app = self._make_app(pa, ["z40tb"])
+        app.ctx.zfs_repository.list_pools.return_value = [SimpleNamespace(name="z40tb")]
+        ready, mock_log, mock_blocker_dialog, _mock_scan, _repo = self._prepare_with_scan(
+            pa, app, (False, [], "zfs list exited 1")
+        )
+
+        self.assertFalse(ready)
+        mock_blocker_dialog.assert_called_once()
+        self.assertEqual(mock_blocker_dialog.call_args.kwargs.get("error"), "zfs list exited 1")
+        msgs = [c.args[0] for c in mock_log.call_args_list]
+        self.assertTrue(any("Could not inspect export blockers" in m for m in msgs), msgs)
+        self.assertFalse(any("already exported" in m for m in msgs), msgs)
+
+    def test_scan_timeout_refuses_with_timeout_message(self):
+        """A blocker scan that exceeds its wait limit refuses the export with a clear reason."""
+        pa = _import_pool_actions()
+        app = self._make_app(pa, ["z40tb"])
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def slow_scan(_repo, _pool):
+            release.wait(timeout=10)
+            return (True, [], "")
+
+        msg_dialog = MagicMock()
+        msg_dialog.return_value.run.return_value = pa.Gtk.ResponseType.YES
+        pa.Gtk.MessageDialog = msg_dialog
+        with (
+            patch.object(pa, "EXPORT_PREP_TIMEOUT_S", 0.05),
+            patch.object(pa, "log_msg") as mock_log,
+            patch.object(pa, "_show_export_blockers_dialog") as mock_blocker_dialog,
+            patch.object(pa, "_collect_export_blockers_checked", side_effect=slow_scan),
+        ):
+            ready = pa._prepare_pools_page_export(app, "z40tb")
+
+        self.assertFalse(ready)
+        mock_blocker_dialog.assert_called_once()
+        self.assertIn("Timed out", mock_blocker_dialog.call_args.kwargs.get("error", ""))
+        msgs = [c.args[0] for c in mock_log.call_args_list]
+        self.assertTrue(any("Timed out checking export blockers" in m for m in msgs), msgs)
+
+    def test_unmount_timeout_refuses_with_timeout_message(self):
+        """An unmount that exceeds its wait limit refuses the export and names the blockers."""
+        pa = _import_pool_actions()
+        app = self._make_app(pa, ["z40tb"])
+        release = threading.Event()
+        self.addCleanup(release.set)
+        blocker = _fake_reason(
+            category="mounted",
+            dataset="z40tb/data",
+            detail="Dataset is mounted at /z40tb/data.",
+            resolvable=True,
+        )
+
+        def slow_unmount(_repo, _pool, _blockers):
+            release.wait(timeout=10)
+            return (True, "")
+
+        msg_dialog = MagicMock()
+        msg_dialog.return_value.run.return_value = pa.Gtk.ResponseType.YES
+        pa.Gtk.MessageDialog = msg_dialog
+        with (
+            patch.object(pa, "EXPORT_PREP_TIMEOUT_S", 0.05),
+            patch.object(pa, "log_msg"),
+            patch.object(pa, "_show_export_blockers_dialog") as mock_blocker_dialog,
+            patch.object(
+                pa, "_collect_export_blockers_checked", return_value=(True, [blocker], "")
+            ),
+            patch.object(pa, "_unmount_pool_filesystems", side_effect=slow_unmount),
+        ):
+            ready = pa._prepare_pools_page_export(app, "z40tb")
+
+        self.assertFalse(ready)
+        mock_blocker_dialog.assert_called_once()
+        self.assertEqual(mock_blocker_dialog.call_args.args[2], [blocker])
+        self.assertIn("Timed out", mock_blocker_dialog.call_args.kwargs.get("error", ""))
+
+    def test_pool_is_imported_distinguishes_missing_from_unverifiable(self):
+        """_pool_is_imported answers False only when the pool list is readable and excludes it."""
+        pa = _import_pool_actions()
+        repo = MagicMock()
+        repo.list_pools.return_value = [SimpleNamespace(name="threeamigos")]
+        self.assertIs(pa._pool_is_imported(repo, "z40tb"), False)
+        repo.list_pools.return_value = [SimpleNamespace(name="z40tb")]
+        self.assertIs(pa._pool_is_imported(repo, "z40tb"), True)
+        # An unreadable list is not evidence of an export.
+        repo.list_pools.side_effect = subprocess.CalledProcessError(1, "zpool")
+        self.assertIsNone(pa._pool_is_imported(repo, "z40tb"))
+        bare = MagicMock(spec=[])
+        self.assertIsNone(pa._pool_is_imported(bare, "z40tb"))
+
+    def test_preparing_export_logs_progress_and_restores_button(self):
+        """Export logs a progress line, disables the button, and restores it even on refusal."""
+        pa = _import_pool_actions()
+        app = self._make_app(pa, ["z40tb"])
+        app._pools_export_btn = MagicMock()
+        blocker = _fake_reason(
+            category="other", dataset="z40tb/data", detail="held", resolvable=False
+        )
+        msg_dialog = MagicMock()
+        msg_dialog.return_value.run.return_value = pa.Gtk.ResponseType.YES
+        with (
+            patch.object(pa, "refresh_pools_page"),
+            patch.object(pa, "refresh_scrub_table"),
+            patch.object(pa, "schedule_scrub_refresh_burst"),
+            patch.object(pa, "log_msg") as mock_log,
+            patch.object(pa, "_show_export_blockers_dialog"),
+            patch.object(
+                pa, "_collect_export_blockers_checked", return_value=(True, [blocker], "")
+            ),
+        ):
+            pa.Gtk.MessageDialog = msg_dialog
+            pa.on_pools_export(app)
+
+        msgs = [c.args[0] for c in mock_log.call_args_list]
+        self.assertIn("INFO: Preparing export of 'z40tb'...", msgs)
+        app._pools_export_btn.set_sensitive.assert_any_call(False)
+        app._pools_export_btn.set_sensitive.assert_any_call(True)
+        self.assertFalse(app._export_in_progress)
 
 
 if __name__ == "__main__":

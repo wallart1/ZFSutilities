@@ -1,5 +1,68 @@
 # Changelog
 
+## 0.145.1
+
+*Released 2026-12-01*
+
+### Fixed
+
+- **Exporting a backup pool no longer freezes the window.** Export on the
+  Pools tab froze the GUI for minutes on a pool that holds replicated
+  copies of VM disks, and the freeze came back after a restart. The
+  holder check now reads the whole pool in a few commands instead of one
+  command per dataset, and it runs in the background, so the window
+  answers while the pool is prepared and exported. The **Export** button
+  stays disabled until the export finishes, and the log reports
+  `Preparing export of ...` at once.
+
+- **A backup copy is not a live holder.** Replicated VM disks on a
+  backup pool were mistaken for the production iSCSI LUNs and running
+  VMs they are named after, because a holder was matched by name. An
+  iSCSI backstore now counts only when its device is the dataset's own
+  `/dev/zvol/...` path, and a running VM counts only when its
+  configuration names the dataset. Approving a removal can therefore
+  never reach a production LUN. The Migrate Pool running-VM warning is
+  matched the same way.
+
+- **No empty "Pool export blocked" dialog.** When a pool was exported
+  from the command line while the GUI was preparing it, the GUI showed a
+  blocker dialog with an empty list. It now reports that the pool is
+  already exported and refreshes the table. A real failure with no
+  specific holder shows its error instead of a blank list.
+
+- **Only export blockers block an export.** The check no longer stops on
+  a clone or on a dormant receive-resume token; those block a destroy,
+  not an export. An active `zfs send` or `zfs receive` still does.
+
+- **`zfs-diagnose-busy` finds backstores without `targetcli`.** The
+  fallback that reads the kernel's configfs looked one directory level
+  too shallow and found nothing on a real host. It now reads
+  `iblock_*/<name>/udev_path`.
+
+- **Two clone tests in the migrate-send suite ran no assertions.** A
+  snapshot fixture was an indexed array, so the two tests aborted before
+  their first assertion and the suite still passed. The fixture is an
+  associative array, and both tests now fail when the send is wrong.
+
+### Changed
+
+- **`VERB:` and `DEBUG:` lines stay off the terminal.** Twenty-one
+  `VERB:` lines in eight scripts and four `DEBUG:` lines in three scripts
+  reached the terminal and the cron log of every run, because they were
+  logged without a level gate. They now go through `log_verb` and
+  `log_debug`: off the terminal by default, kept in the session log, and
+  shown in the GUI log viewers under the level filter. Set
+  `ZFSUTILITIES_MSG_LEVEL` to `VERB` or `DEBUG` to see them in a
+  terminal.
+
+- **The function survey's rows each check a result (test framework).**
+  Seven survey rows passed on any exit code and any output. Each now
+  expects an exit code and, where the command prints one, an output
+  line; a `*=N` wildcard covers the profiles a row does not name. A
+  check in `test_survey_sample.py` rejects a row that expects nothing.
+  After `restart-iscsi-services` the survey waits for the compute guest
+  to answer SSH again before the next item.
+
 ## 0.145.0
 
 *Released 2026-11-30*

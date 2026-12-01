@@ -160,10 +160,46 @@ test_bookmarks_are_never_enumerated() {
     test_pass
 }
 
+test_missing_tools_debug_line_is_gated() {
+    test_start "Missing Proxmox tools DEBUG line stays off stderr unless DEBUG is enabled"
+    local repo_root="$mydir"
+    local quiet_out debug_out
+    quiet_out=$(
+        unset ZFSUTILITIES_MSG_LEVEL
+        source "$repo_root/bin/bashinit"
+        source "$repo_root/bin/zfscheckrunningvms"
+        command() {
+            if [[ "$1" == "-v" && ("$2" == "qm" || "$2" == "pct") ]]; then
+                return 1
+            fi
+            builtin command "$@"
+        }
+        checkrunningvms "pool/ds" 2>&1 || true
+    )
+    debug_out=$(
+        export ZFSUTILITIES_MSG_LEVEL=DEBUG
+        source "$repo_root/bin/bashinit"
+        source "$repo_root/bin/zfscheckrunningvms"
+        command() {
+            if [[ "$1" == "-v" && ("$2" == "qm" || "$2" == "pct") ]]; then
+                return 1
+            fi
+            builtin command "$@"
+        }
+        checkrunningvms "pool/ds" 2>&1 || true
+    )
+    if [[ "$quiet_out" == *"DEBUG:"* ]]; then
+        test_fail "DEBUG line leaked to default output: $quiet_out"
+        return
+    fi
+    assert_contains "$debug_out" "DEBUG: Proxmox tools (qm/pct) not found"
+}
+
 test_returns_two_when_tools_missing
 test_returns_two_for_empty_argument
 test_returns_zero_when_no_running_vms
 test_bookmarks_are_never_enumerated
+test_missing_tools_debug_line_is_gated
 
 test_summary
 teardown_test_env

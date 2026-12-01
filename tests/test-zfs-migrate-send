@@ -36,6 +36,7 @@ set +e +u +o pipefail
 
 _zfs_capture_file="$_mock_zfs_state_dir/migrate_zfs_calls"
 _pv_capture_file="$_mock_zfs_state_dir/migrate_pv_calls"
+declare -gA _mock_zfs_snapshots=()
 
 zfs() {
     echo "zfs $*" >> "$_zfs_capture_file"
@@ -137,7 +138,8 @@ reset_state() {
     : > "$_zfs_capture_file"
     : > "$_pv_capture_file"
     _mock_zfs_datasets=()
-    _mock_zfs_snapshots=()
+    unset -v _mock_zfs_snapshots
+    declare -gA _mock_zfs_snapshots=()
     _mock_zfs_origin=""
     _mock_zfs_compression=""
     _mock_resume_token=""
@@ -324,7 +326,7 @@ test_clone_source_two_step_copy() {
     test_start "clone source copies origin-free: plain full of @oldest then -w -I to snap, never -R"
     reset_state
     _mock_zfs_origin="pool/orig@base"
-    _mock_zfs_snapshots[pool/src/ds]="migrate-0 migrate-1"
+    _mock_zfs_snapshots["pool/src/ds"]="migrate-0 migrate-1"
     zfs_migrate_send 2>/dev/null
     assert_rc 0 "$?"
     local calls log
@@ -383,7 +385,7 @@ test_clone_full_step_skipped_when_dest_has_oldest() {
     test_start "clone re-run skips the full step when the destination holds @oldest"
     reset_state
     _mock_zfs_origin="pool/orig@base"
-    _mock_zfs_snapshots[pool/src/ds]="migrate-0 migrate-1"
+    _mock_zfs_snapshots["pool/src/ds"]="migrate-0 migrate-1"
     _mock_zfs_datasets["pool/dest/ds@migrate-0"]=1
     zfs_migrate_send 2>/dev/null
     assert_rc 0 "$?"

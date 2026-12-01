@@ -518,9 +518,9 @@ test_diagnose_configfs_fallback() {
     reset_mocks
     local root _saved_targetcli
     root=$(mktemp -d)
-    mkdir -p "$root/target/core/block_backup-disk-7"
+    mkdir -p "$root/target/core/iblock_0/backup-disk-7"
     printf '%s\n' "/dev/zvol/pool/proxmox/backup-disk-7" \
-        > "$root/target/core/block_backup-disk-7/udev_path"
+        > "$root/target/core/iblock_0/backup-disk-7/udev_path"
     BUSY_CONFIGFS_ROOT="$root"
     # Hide targetcli for this test (restore after — unset -f would delete
     # the recording mock for every later test).

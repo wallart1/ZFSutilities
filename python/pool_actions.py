@@ -16,6 +16,7 @@ from gi.repository import Gtk
 from gui_helpers import (
     add_scrolled_text_view,
     attach_cell_tooltips,
+    build_export_scan_cache,
     capped_treeview_scroll,
     collect_dataset_busy_reasons,
     configure_treeview_column,
@@ -50,21 +51,85 @@ from scrub_manager import (
 # cannot reclaim a D-state child — so the fence is a worker thread the
 # UI stops waiting on, never a kill.
 EXPORT_STALL_WARN_S = int(os.environ.get("ZFSUTILITIES_EXPORT_STALL_WARN_S", "120"))
+EXPORT_PREP_TIMEOUT_S = int(os.environ.get("ZFSUTILITIES_EXPORT_PREP_TIMEOUT_S", "120"))
+_GTK_PUMP_INTERVAL_S = 0.05
+_GTK_PUMP_MAX_PER_TICK = 32
+_monotonic = time.monotonic
+
+
+def _pump_gtk_events():
+    """Drain a bounded batch of pending GTK events so the window stays responsive.
+
+    Uses a strict ``isinstance(..., bool)`` check so ``mock_gtk``'s truthy
+    MagicMock never loops indefinitely during unit tests.
+    """
+    events_pending = getattr(Gtk, "events_pending", None)
+    main_iteration = getattr(Gtk, "main_iteration_do", None)
+    if not callable(events_pending) or not callable(main_iteration):
+        return
+    for _ in range(_GTK_PUMP_MAX_PER_TICK):
+        pending = events_pending()
+        if not (isinstance(pending, bool) and pending):
+            break
+        main_iteration(False)
+
+
+def _run_worker_pumping_gtk(fn, *args, timeout_s=None, **kwargs):
+    """Run *fn* in a daemon worker thread while keeping the GTK main loop alive.
+
+    Returns ``(finished, result)``. Any exception raised by *fn* is re-raised
+    on the calling thread. When *timeout_s* expires before *fn* finishes,
+    returns ``(False, None)`` instead of blocking forever. The timeout is
+    resolved at call time (``EXPORT_PREP_TIMEOUT_S`` when omitted) so a test
+    can patch the constant.
+    """
+    if timeout_s is None:
+        timeout_s = EXPORT_PREP_TIMEOUT_S
+    done = threading.Event()
+    box = {"result": None, "exc": None}
+
+    def _target():
+        try:
+            box["result"] = fn(*args, **kwargs)
+        except BaseException as exc:  # pragma: no cover - propagated below
+            box["exc"] = exc
+        finally:
+            done.set()
+
+    worker = threading.Thread(target=_target, daemon=True)
+    worker.start()
+
+    deadline = _monotonic() + max(0.0, float(timeout_s))
+    while not done.is_set():
+        remaining = deadline - _monotonic()
+        if remaining <= 0:
+            break
+        done.wait(min(_GTK_PUMP_INTERVAL_S, remaining))
+        if not done.is_set():
+            _pump_gtk_events()
+
+    if not done.is_set():
+        return False, None
+    if box["exc"] is not None:
+        raise box["exc"]
+    return True, box["result"]
 
 
 class _BoundedExport:
     """One `zpool export` with a hard UI-side deadline (F-051).
 
     The export runs in a daemon worker thread; the UI thread never waits
-    on it past the deadline.  A D-state ioctl cannot be killed — after a
-    stall the worker lingers until the kernel releases it (holder
-    removal may let it complete on its own), so the caller keeps the
-    object and can poll `wait` again after resolving holders.
+    on it past the deadline and pumps pending GTK events while waiting.
+    A D-state ioctl cannot be killed — after a stall the worker lingers
+    until the kernel releases it (holder removal may let it complete on
+    its own), so the caller keeps the object and can poll `wait` again
+    after resolving holders.
     """
 
     def __init__(self, repo, pool_name):
         self._repo = repo
         self._pool = pool_name
+        self._done_event = threading.Event()
         self._outcome = {"done": False, "success": False, "stderr": ""}
         self._worker = threading.Thread(
             target=self._work, daemon=True, name=f"pool-export-{pool_name}"
@@ -78,10 +143,18 @@ class _BoundedExport:
             )
         finally:
             self._outcome["done"] = True
+            self._done_event.set()
 
     def wait(self, timeout_s):
-        """Wait up to *timeout_s*; return ``(finished, success, stderr)``."""
-        self._worker.join(timeout_s)
+        """Wait up to *timeout_s* while pumping GTK events; return ``(finished, success, stderr)``."""
+        deadline = _monotonic() + max(0.0, float(timeout_s))
+        while not self._done_event.is_set():
+            remaining = deadline - _monotonic()
+            if remaining <= 0:
+                break
+            self._done_event.wait(min(_GTK_PUMP_INTERVAL_S, remaining))
+            if not self._done_event.is_set():
+                _pump_gtk_events()
         return self._outcome["done"], self._outcome["success"], self._outcome["stderr"]
 
 
@@ -394,6 +467,10 @@ def on_pools_export(app):
     attempted); failures and stalls still get the reactive diagnosis
     and recovery as the backstop.
     """
+    if getattr(app, "_export_in_progress", False) is True:
+        log_msg("WARN: A pool export is already in progress")
+        return
+
     selected = [n for n, h in _get_selected_rows(app)]
     if not selected:
         log_msg("WARN: Select at least one pool to export")
@@ -417,29 +494,40 @@ def on_pools_export(app):
     if response != Gtk.ResponseType.YES:
         return
 
-    for pool_name in selected:
-        if not _prepare_pools_page_export(app, pool_name):
-            continue
-        export = _BoundedExport(app.ctx.zfs_repository, pool_name)
-        finished, success, stderr = export.wait(EXPORT_STALL_WARN_S)
-        if finished and success:
-            log_msg(f"INFO: Pool '{pool_name}' exported successfully")
-            continue
+    app._export_in_progress = True
+    export_btn = getattr(app, "_pools_export_btn", None)
+    if export_btn is not None and callable(getattr(export_btn, "set_sensitive", None)):
+        export_btn.set_sensitive(False)
+    try:
+        for pool_name in selected:
+            log_msg(f"INFO: Preparing export of '{pool_name}'...")
+            if not _prepare_pools_page_export(app, pool_name):
+                continue
+            export = _BoundedExport(app.ctx.zfs_repository, pool_name)
+            finished, success, stderr = export.wait(EXPORT_STALL_WARN_S)
+            if finished and success:
+                log_msg(f"INFO: Pool '{pool_name}' exported successfully")
+                continue
 
-        if not finished:
-            _log_export_stall(pool_name, EXPORT_STALL_WARN_S)
-            if _recover_stalled_export(app, pool_name, export):
+            if not finished:
+                _log_export_stall(pool_name, EXPORT_STALL_WARN_S)
+                if _recover_stalled_export(app, pool_name, export):
+                    log_msg(
+                        f"INFO: Pool '{pool_name}' exported successfully after resolving blockers"
+                    )
+                continue
+
+            log_msg(f"WARN: Error exporting pool '{pool_name}'")
+            if _try_export_with_recovery(app, pool_name, stderr):
                 log_msg(f"INFO: Pool '{pool_name}' exported successfully after resolving blockers")
-            continue
-
-        log_msg(f"WARN: Error exporting pool '{pool_name}'")
-        if _try_export_with_recovery(app, pool_name, stderr):
-            log_msg(f"INFO: Pool '{pool_name}' exported successfully after resolving blockers")
-
-    _invalidate_importable_cache(app)
-    refresh_pools_page(app)
-    refresh_scrub_table(app)
-    schedule_scrub_refresh_burst(app)
+    finally:
+        app._export_in_progress = False
+        if export_btn is not None and callable(getattr(export_btn, "set_sensitive", None)):
+            export_btn.set_sensitive(True)
+        _invalidate_importable_cache(app)
+        refresh_pools_page(app)
+        refresh_scrub_table(app)
+        schedule_scrub_refresh_burst(app)
 
 
 def on_pools_remove(app):
@@ -635,16 +723,48 @@ def _extract_unmount_failure(stderr):
     return None
 
 
-def _collect_export_blockers(repo, pool):
-    """Return BusyReason objects for every dataset in *pool* that blocks export."""
+def _pool_is_imported(repo, pool):
+    """Return True/False if *pool* is currently imported, or None if unverifiable."""
+    list_pools = getattr(repo, "list_pools", None)
+    if not callable(list_pools):
+        return None
+    try:
+        pools = list_pools()
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        return None
+    if not isinstance(pools, list):
+        return None
+    names = []
+    for entry in pools:
+        name = getattr(entry, "name", None)
+        if isinstance(name, str):
+            names.append(name)
+        else:
+            return None
+    return pool in names
+
+
+def _collect_export_blockers_checked(repo, pool):
+    """Collect export blockers for *pool*, distinguishing query failures from clean pools.
+
+    Returns ``(ok, blockers, error_message)``.
+    """
     blockers = []
     try:
-        datasets = [r.name for r in repo.list_datasets(pool=pool)]
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        return blockers
+        cache = build_export_scan_cache(repo, pool)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError) as exc:
+        return False, blockers, str(exc)
 
-    for dataset in datasets:
-        blockers.extend(collect_dataset_busy_reasons(dataset, repo=repo))
+    for dataset in cache.datasets:
+        blockers.extend(
+            collect_dataset_busy_reasons(dataset, repo=repo, for_export=True, scan_cache=cache)
+        )
+    return True, blockers, ""
+
+
+def _collect_export_blockers(repo, pool):
+    """Return BusyReason objects for every dataset in *pool* that blocks export."""
+    _ok, blockers, _err = _collect_export_blockers_checked(repo, pool)
     return blockers
 
 
@@ -718,9 +838,18 @@ def _approve_and_stop_vms(app, blockers):
         dialog.destroy()
         if response != Gtk.ResponseType.YES:
             return False
-        result = subprocess.run(
-            ["qm", "stop", vmid], capture_output=True, text=True, errors="replace", check=False
-        )
+        try:
+            result = subprocess.run(
+                ["qm", "stop", vmid],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                check=False,
+                timeout=60,
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            log_msg(f"WARN: Failed to stop VM {vmid}: {exc}")
+            return False
         if result.returncode != 0:
             log_msg(f"WARN: Failed to stop VM {vmid}: {result.stderr.strip()}")
             return False
@@ -766,13 +895,18 @@ def _approve_and_remove_iscsi(app, blockers):
             m = re.search(r"(iqn\.\S+)\s*\(LUN\s*(\d+)\)", lun_info)
             if m:
                 iqn, lun_num = m.groups()
-                result = subprocess.run(
-                    ["targetcli", f"/iscsi/{iqn}/tpg1/luns", "delete", f"lun{lun_num}"],
-                    capture_output=True,
-                    text=True,
-                    errors="replace",
-                    check=False,
-                )
+                try:
+                    result = subprocess.run(
+                        ["targetcli", f"/iscsi/{iqn}/tpg1/luns", "delete", f"lun{lun_num}"],
+                        capture_output=True,
+                        text=True,
+                        errors="replace",
+                        check=False,
+                        timeout=30,
+                    )
+                except (subprocess.TimeoutExpired, OSError) as exc:
+                    log_msg(f"WARN: Failed to remove LUN {lun_num} from {iqn}: {exc}")
+                    return False
                 if result.returncode != 0:
                     log_msg(
                         f"WARN: Failed to remove LUN {lun_num} from {iqn}: {result.stderr.strip()}"
@@ -782,13 +916,20 @@ def _approve_and_remove_iscsi(app, blockers):
                 log_msg(f"INFO: Removed LUN {lun_num} from {iqn}")
 
         # Some backstores have no LUN mapping; still try to remove the backstore.
-        result = subprocess.run(
-            ["targetcli", "/backstores/block", "delete", bsname],
-            capture_output=True,
-            text=True,
-            errors="replace",
-            check=False,
-        )
+        try:
+            result = subprocess.run(
+                ["targetcli", "/backstores/block", "delete", bsname],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                check=False,
+                timeout=30,
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            if not removed_lun:
+                log_msg(f"WARN: Failed to remove iSCSI backstore {bsname}: {exc}")
+                return False
+            continue
         if result.returncode != 0 and not removed_lun:
             log_msg(f"WARN: Failed to remove iSCSI backstore {bsname}: {result.stderr.strip()}")
             return False
@@ -895,13 +1036,22 @@ def _pid_exists(pid):
         return False
 
 
-def _show_export_blockers_dialog(app, pool, blockers):
+def _show_export_blockers_dialog(app, pool, blockers, error=""):
     """Show a non-actionable summary of why the pool export failed."""
-    lines = [f"Pool '{pool}' cannot be exported because the following blockers remain:\n"]
-    for reason in blockers:
-        lines.append(f"• {reason.dataset}: {reason.detail}")
-        if reason.action:
-            lines.append(f"  → {reason.action}")
+    if blockers:
+        lines = [f"Pool '{pool}' cannot be exported because the following blockers remain:\n"]
+        for reason in blockers:
+            lines.append(f"• {reason.dataset}: {reason.detail}")
+            if reason.action:
+                lines.append(f"  → {reason.action}")
+        body = "\n".join(lines)
+    elif error:
+        body = f"Pool '{pool}' cannot be exported:\n\n{error}"
+    else:
+        body = (
+            f"Pool '{pool}' cannot be exported, and no specific blockers "
+            "could be identified. Check the GUI log for details."
+        )
     dialog = Gtk.MessageDialog(
         transient_for=app,
         modal=True,
@@ -909,9 +1059,35 @@ def _show_export_blockers_dialog(app, pool, blockers):
         buttons=Gtk.ButtonsType.OK,
         text="Pool export blocked",
     )
-    dialog.format_secondary_text("\n".join(lines))
+    dialog.format_secondary_text(body)
     run_dialog(dialog)
     dialog.destroy()
+
+
+def _scan_blockers_or_report(app, repo, pool_name):
+    """Run a pool export blocker scan off the UI thread and report any failure.
+
+    Returns ``(ok, blockers)``. When *ok* is False, the pool is either already
+    exported (logged as INFO) or could not be inspected (logged as WARN and
+    shown in the blocker dialog).
+    """
+    finished, scan_result = _run_worker_pumping_gtk(
+        _collect_export_blockers_checked, repo, pool_name
+    )
+    if not finished:
+        msg = f"Timed out checking export blockers for '{pool_name}'"
+        log_msg(f"WARN: {msg}")
+        _show_export_blockers_dialog(app, pool_name, [], error=msg)
+        return False, []
+    scan_ok, blockers, scan_err = scan_result
+    if not scan_ok:
+        if _pool_is_imported(repo, pool_name) is False:
+            log_msg(f"INFO: Pool '{pool_name}' is already exported")
+            return False, []
+        log_msg(f"WARN: Could not inspect export blockers for '{pool_name}': {scan_err}")
+        _show_export_blockers_dialog(app, pool_name, [], error=scan_err)
+        return False, []
+    return True, blockers
 
 
 def _prepare_pools_page_export(app, pool_name):
@@ -926,14 +1102,35 @@ def _prepare_pools_page_export(app, pool_name):
     """
     repo = app.ctx.zfs_repository
 
-    blockers = _collect_export_blockers(repo, pool_name)
+    ok, blockers = _scan_blockers_or_report(app, repo, pool_name)
+    if not ok:
+        return False
+
     if blockers:
-        unmount_ok, unmount_err = _unmount_pool_filesystems(repo, pool_name, blockers)
-        if not unmount_ok:
-            log_msg(f"WARN: Auto-unmount of filesystems failed: {unmount_err}")
-            _show_export_blockers_dialog(app, pool_name, _collect_export_blockers(repo, pool_name))
+        unmount_done, unmount_result = _run_worker_pumping_gtk(
+            _unmount_pool_filesystems, repo, pool_name, blockers
+        )
+        if not unmount_done:
+            msg = f"Timed out unmounting filesystems in '{pool_name}'"
+            log_msg(f"WARN: {msg}")
+            _show_export_blockers_dialog(app, pool_name, blockers, error=msg)
             return False
-        blockers = _collect_export_blockers(repo, pool_name)
+        unmount_ok, unmount_err = unmount_result
+        if not unmount_ok:
+            if _pool_is_imported(repo, pool_name) is False:
+                log_msg(f"INFO: Pool '{pool_name}' is already exported")
+                return False
+            log_msg(f"WARN: Auto-unmount of filesystems failed: {unmount_err}")
+            recheck_done, recheck_blockers = _run_worker_pumping_gtk(
+                _collect_export_blockers, repo, pool_name
+            )
+            remaining = recheck_blockers if recheck_done else []
+            _show_export_blockers_dialog(app, pool_name, remaining, error=unmount_err)
+            return False
+
+        ok, blockers = _scan_blockers_or_report(app, repo, pool_name)
+        if not ok:
+            return False
     if not blockers:
         return True
 
@@ -949,7 +1146,9 @@ def _prepare_pools_page_export(app, pool_name):
         log_msg(f"INFO: Export of '{pool_name}' cancelled by user")
         return False
 
-    remaining = _collect_export_blockers(repo, pool_name)
+    ok, remaining = _scan_blockers_or_report(app, repo, pool_name)
+    if not ok:
+        return False
     if remaining:
         _show_export_blockers_dialog(app, pool_name, remaining)
         log_msg(f"WARN: Export of '{pool_name}' skipped — blockers remain after resolution")

@@ -92,7 +92,7 @@ zfs_migrate_send() {
                 transfer_abort_resume_token "$destfs"
             else
                 local datatosend=$resumedata
-                log_msg "VERB: datatosend=$datatosend"
+                log_verb "datatosend=$datatosend"
                 log_msg "INFO: Remaining data to transfer:" \
                     "$(echo "$datatosend" | numfmt --to=iec-i)."
                 # Mirrors zfs-send-receive's resume receive: verbose, but no

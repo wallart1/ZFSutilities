@@ -117,8 +117,18 @@ function log_msg {
         prefix="zfsutilities:"
     fi
     local _ts
-    _ts=$(date '+%Y-%m-%d %H:%M:%S')
+    _ts=$(date '+Y-%m-%d %H:%M:%S')
     echo -e "${_ts}  ${prefix} $*" >> "${_TEST_LOG_FILE}" 2>/dev/null || true
+}
+
+# Harness stand-in for bashinit's log_verb, so a suite that skips sourcing
+# bashinit (to keep the log_msg mock above) can still exercise a product
+# script that routes its VERB lines through log_verb. It simply forwards to
+# the mock log_msg: the harness log carries every message and applies no
+# message-level gate, so assertions on "VERB:" text keep working. A suite
+# that does source bashinit replaces this with the real helper.
+function log_verb {
+    log_msg "VERB: $*"
 }
 
 # Return the path to the current test's redirected log file.

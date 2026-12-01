@@ -195,11 +195,11 @@ busy_backstore_devs() {
             done
         return 0
     fi
-    for d in "$cfgroot"/target/core/block_*/; do
+    for d in "$cfgroot"/target/core/iblock_*/*/; do
         [[ -d "$d" ]] || continue
         udev=$(cat "${d}udev_path" 2>/dev/null) || continue
-        name="${d%/*}"
-        name="${name##*block_}"
+        name="${d%/}"
+        name="${name##*/}"
         [[ "$udev" == /* ]] || continue
         printf '%s %s\n' "$name" "$udev"
     done

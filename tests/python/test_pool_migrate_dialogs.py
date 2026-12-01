@@ -1968,6 +1968,47 @@ class TestRunningVmsOnPool(unittest.TestCase):
         self.assertEqual(sub.calls, [])
         self.assertTrue(any("skipping the running check" in line for line in logs), logs)
 
+    def test_single_node_backup_zvol_excluded_when_qm_config_points_elsewhere(self):
+        pmd = _import_dialogs()
+        repo = self._repo(["z40tb/threeamigos/proxmox/vm-100-disk-0"])
+        with (
+            patch.object(pmd, "node_config", self._node_config()),
+            patch.object(
+                pmd,
+                "_load_pve_zfspool_map",
+                return_value={"live-zfs": "threeamigos/proxmox"},
+            ),
+            mock_subprocess() as sub,
+        ):
+            sub.set_command_handler(
+                r"^qm status 100$", lambda cmd, **kw: sub._completed("status: running\n")
+            )
+            sub.set_command_handler(
+                r"^qm config 100$",
+                lambda cmd, **kw: sub._completed("scsi0: live-zfs:vm-100-disk-0,size=32G\n"),
+            )
+            running = pmd._running_vms_on_pool(repo, "z40tb")
+        self.assertEqual(running, {})
+
+    def test_two_node_backup_zvol_excluded_when_lio_backstores_point_elsewhere(self):
+        pmd = _import_dialogs()
+        backup_repo = self._repo(["z40tb/threeamigos/proxmox/vm-100-disk-0"])
+        live_repo = self._repo(["threeamigos/proxmox/vm-100-disk-0"])
+        backstores = {"/dev/zvol/threeamigos/proxmox/vm-100-disk-0": "vm-100-disk-0"}
+        with (
+            patch.object(
+                pmd, "node_config", self._node_config(two_node=True, compute_host="tweety")
+            ),
+            patch.object(pmd, "_collect_lio_backstores", return_value=backstores),
+            mock_subprocess() as sub,
+        ):
+            sub.set_command_handler(r"^ssh ", lambda cmd, **kw: sub._completed("status: running\n"))
+            self.assertEqual(pmd._running_vms_on_pool(backup_repo, "z40tb"), {})
+            self.assertEqual(
+                pmd._running_vms_on_pool(live_repo, "threeamigos"),
+                {"100": ["threeamigos/proxmox/vm-100-disk-0"]},
+            )
+
 
 class TestRunningVmsWarning(unittest.TestCase):
     def _run(self, pmd, response, running):
@@ -2265,7 +2306,9 @@ class TestPreparePoolExport(unittest.TestCase):
             capture_logs() as logs,
         ):
             self.assertFalse(pmd._prepare_pool_export(app, repo, "pool1"))
-        blockers_dialog.assert_called_once()
+        blockers_dialog.assert_called_once_with(
+            app, "pool1", [blocker], error="umount: target is busy"
+        )
         self.assertTrue(any("could not unmount" in line for line in logs), logs)
 
     def test_hard_blockers_surviving_sweep_refuse(self):

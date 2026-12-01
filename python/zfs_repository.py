@@ -1674,6 +1674,45 @@ class ZfsRepository:
         result = self._run(self._zfs("list", "-rH", "-t", "volume", "-o", "name", pool))
         return [line for line in result.stdout.strip().split("\n") if line]
 
+    def list_export_dataset_props(
+        self, pool: str, timeout: int | None = 30
+    ) -> list[dict[str, str]]:
+        """Return export-relevant properties for every dataset in *pool* in one call.
+
+        Runs ``zfs list -H -r -t filesystem,volume -o
+        name,type,mounted,mountpoint,sharenfs,sharesmb <pool>`` so export
+        blocker collection avoids per-dataset ``zfs get`` subprocesses.
+        """
+        cmd = self._zfs(
+            "list",
+            "-H",
+            "-r",
+            "-t",
+            "filesystem,volume",
+            "-o",
+            "name,type,mounted,mountpoint,sharenfs,sharesmb",
+            pool,
+        )
+        result = self._run(cmd, timeout=timeout)
+        rows: list[dict[str, str]] = []
+        for line in result.stdout.strip().split("\n"):
+            if not line:
+                continue
+            parts = line.split("\t")
+            if len(parts) < 6:
+                continue
+            rows.append(
+                {
+                    "name": parts[0],
+                    "ds_type": parts[1],
+                    "mounted": parts[2],
+                    "mountpoint": parts[3],
+                    "sharenfs": parts[4],
+                    "sharesmb": parts[5],
+                }
+            )
+        return rows
+
     def datasets_written_since(self, pool: str, snapshot_bare: str) -> dict[str, int | None]:
         """Return bytes written per dataset since *snapshot_bare* (recursive).
 

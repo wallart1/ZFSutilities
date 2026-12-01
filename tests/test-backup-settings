@@ -1593,6 +1593,36 @@ test_run_fails_closed_when_the_lock_manager_is_unavailable() {
     test_pass
 }
 
+test_verb_lines_stay_off_default_stderr_and_reach_session_log() {
+    test_start "Optional-file skip, missing-profiles skip, and prune VERB lines stay off default stderr"
+    make_settings
+    rm -rf "$_state/profiles"
+    reset_mocks
+    register_online_pool threeamigos
+    local old_dir
+    old_dir="$(pool_backup_root threeamigos)/20200101T000000"
+    mkdir -p "$old_dir"
+    local logfile out rc=0
+    logfile=$(mktemp)
+    unset ZFSUTILITIES_MSG_LEVEL
+    export ZFSUTILITIES_LOG_FILE="$logfile" ZFSUTILITIES_LOG_INHERIT=N
+    out=$(main 2>&1) || rc=$?
+    unset ZFSUTILITIES_LOG_FILE ZFSUTILITIES_LOG_INHERIT
+    [[ $rc -eq 0 ]] || { rm -f "$logfile"; test_fail "backup should succeed (rc=$rc): $out"; }
+    if grep -q "VERB:" <<< "$out"; then
+        rm -f "$logfile"
+        test_fail "VERB lines must not reach default stderr: $out"
+    fi
+    grep -qF "VERB: smtp-credentials.json not present — skipped" "$logfile" \
+        || { rm -f "$logfile"; test_fail "expected optional-file VERB in session log"; }
+    grep -qF "VERB: No profiles directory — skipped" "$logfile" \
+        || { rm -f "$logfile"; test_fail "expected missing-profiles VERB in session log"; }
+    grep -qF "VERB: Pruned 20200101T000000" "$logfile" \
+        || { rm -f "$logfile"; test_fail "expected prune VERB in session log"; }
+    rm -f "$logfile"
+    test_pass
+}
+
 # ------------------------------------------------------------------
 # Suite bootstrap
 # ------------------------------------------------------------------
@@ -1645,6 +1675,7 @@ test_failed_unmount_is_reported_and_the_lock_released
 test_unmount_of_an_unmounted_dataset_counts_as_done
 test_exit_trap_is_armed_once
 test_run_fails_closed_when_the_lock_manager_is_unavailable
+test_verb_lines_stay_off_default_stderr_and_reach_session_log
 
 [[ -n "$_mock_pools_root" && -d "$_mock_pools_root" ]] && rm -rf "$_mock_pools_root"
 rm -f "$_mock_zfs_ops_log"

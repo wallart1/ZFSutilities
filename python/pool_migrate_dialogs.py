@@ -80,6 +80,9 @@ from disks_page import (
 from feature_config import get_pool_profiles, get_workload_profiles
 from gi.repository import Gtk
 from gui_helpers import (
+    _collect_lio_backstores,
+    _load_pve_zfspool_map,
+    _vm_config_references_dataset,
     combo_text,
     create_dialog,
     create_scrolled_dialog,
@@ -1890,7 +1893,9 @@ def _prepare_pool_export(app, repository, pool: str) -> bool:
         all_ok, error = _unmount_pool_filesystems(repository, pool, blockers)
         if not all_ok:
             log_msg(f"WARN: Migrate cutover could not unmount '{pool}': {error}")
-            _show_export_blockers_dialog(app, pool, _collect_export_blockers(repository, pool))
+            _show_export_blockers_dialog(
+                app, pool, _collect_export_blockers(repository, pool), error=error
+            )
             return False
         log_msg(f"INFO: Unmounted '{pool}' filesystems for the migration export")
         blockers = _collect_export_blockers(repository, pool)
@@ -1963,7 +1968,7 @@ def _running_vms_on_pool(repository, source_pool: str) -> dict[str, list[str]]:
         compute_host = node_config.load_node_config().get("compute_host") or ""
     except Exception as exc:  # pragma: no cover - defensive
         log_msg(f"WARN: Could not read the node configuration: {exc}")
-    running: dict[str, list[str]] = {}
+    running_candidates: dict[str, list[str]] = {}
     for vmid, disks in vmids_from_zvols(zvols).items():
         try:
             if two_node:
@@ -1993,7 +1998,47 @@ def _running_vms_on_pool(repository, source_pool: str) -> dict[str, list[str]]:
             log_msg(f"WARN: Could not check the status of VM {vmid}: {exc}")
             continue
         if "status: running" in (result.stdout or ""):
-            running[vmid] = disks
+            running_candidates[vmid] = disks
+
+    if not running_candidates:
+        return {}
+
+    running: dict[str, list[str]] = {}
+    if two_node:
+        backstores = _collect_lio_backstores()
+        for vmid, disks in running_candidates.items():
+            if backstores:
+                matched = [d for d in disks if f"/dev/zvol/{d}" in backstores]
+            else:
+                matched = disks
+            if matched:
+                running[vmid] = matched
+        return running
+
+    zfspool_map = _load_pve_zfspool_map()
+    for vmid, disks in running_candidates.items():
+        config_text = ""
+        try:
+            cfg = subprocess.run(
+                ["qm", "config", vmid],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                check=False,
+                timeout=30,
+            )
+            if cfg.returncode == 0 and (cfg.stdout or "").strip():
+                config_text = cfg.stdout
+        except (OSError, subprocess.SubprocessError):
+            config_text = ""
+        if config_text:
+            matched = [
+                d for d in disks if _vm_config_references_dataset(config_text, d, zfspool_map)
+            ]
+        else:
+            matched = disks
+        if matched:
+            running[vmid] = matched
     return running
 
 

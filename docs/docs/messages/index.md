@@ -1890,6 +1890,7 @@ Parallel scrub scheduler with pause/resume modes tracked in a state file.
 | -------------- | ------- | -------- |
 | `INFO: Pausing all running scrubs.` | Pause mode selected; every pool is scanned for a scrub in progress | Informational |
 | `INFO: Pausing scrub on ...` | This pool has a scrub in progress; `zpool scrub -p` is issued | Informational |
+| `DEBUG: issuing zpool scrub command: ...` | The exact scrub command about to run (pause and start modes) | Off the terminal unless the gate is `DEBUG`; kept in the session log and shown in the GUI log viewers under the level filter |
 | `INFO: No scrubs in progress to pause.` | The pause scan found nothing | Informational |
 | `INFO: Skipping ... (already completed).` | Resume mode: the state file lists this pool as already scrubbed | Pool skipped |
 | `INFO: No pools to scrub.` | Resume mode: no paused or pending pools remain | Informational |
@@ -2113,6 +2114,11 @@ GUI Pools tab actions: watch windows, details dump, registry add/remove/save/rev
 | `INFO: Added '...' to pool registry (unsaved)` | Registry list updated, not yet saved to JSON | Use Save to persist |
 | `INFO: Pool '...' imported successfully` | `zfs import` succeeded | Pages refreshed |
 | `WARN: Error importing pool '...'` | Import failed | That import aborted; others continue |
+| `WARN: A pool export is already in progress` | Export was clicked again while an earlier export is still running | Duplicate click ignored |
+| `INFO: Preparing export of '...'...` | Export preparation started off the UI thread (scanning export blockers and unmounting unblocked filesystems) | Informational; wait for preparation or approval dialogs |
+| `INFO: Pool '...' is already exported` | The pool is no longer imported (for example, it was exported from the command line while preparation ran) | That pool skipped; Pools tab refreshes |
+| `WARN: Timed out checking export blockers for '...'` / `Timed out unmounting filesystems in '...'` | A background preparation step exceeded its wait limit | That pool is not exported; shown in the blocker dialog |
+| `WARN: Could not inspect export blockers for '...': ...` | Listing the pool's datasets failed while the pool was still imported | That pool is not exported; the blocker dialog shows the error |
 | `INFO: Pool '...' exported successfully` | Export succeeded after the Yes/No confirm (the proactive gate found the pool blocker-free, or its blockers were resolved first) | Informational |
 | `WARN: Export of '...' skipped — resolve the blockers and retry` | The pre-export gate found a holder it cannot remove (each is WARNed above and named in the blocker dialog) | That pool is not exported; others continue |
 | `WARN: Export of '...' skipped — blockers remain after resolution` | The gate's approvals ran but a holder survived them (the blocker dialog names what remains) | That pool is not exported; others continue |

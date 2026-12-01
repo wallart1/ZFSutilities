@@ -235,7 +235,7 @@ prune_settings_entries() {
         if [[ "$name" < "$deadline" ]]; then
             if rm -rf -- "$entry"; then
                 removed=$((removed + 1))
-                log_msg "VERB: Pruned ${name} from ${dir} (older than ${retention} days)"
+                log_verb "Pruned ${name} from ${dir} (older than ${retention} days)"
             else
                 log_msg "WARN: Could not prune ${entry}"
             fi
@@ -402,7 +402,7 @@ stage_settings_set() {
                     log_msg "WARN: ${live} not found — not backed up"
                     ;;
                 *)
-                    log_msg "VERB: ${name} not present — skipped"
+                    log_verb "${name} not present — skipped"
                     ;;
             esac
             continue
@@ -428,7 +428,7 @@ stage_settings_set() {
         done < <(find "${ZFSUTILITIES_PROFILES_DIR}" -mindepth 1 -maxdepth 1 \
             -type f -name '*.json' -printf '%f\n' | sort)
     else
-        log_msg "VERB: No profiles directory — skipped"
+        log_verb "No profiles directory — skipped"
     fi
 
     # Emit the manifest OUTSIDE the staging tree, then install it in: a
@@ -624,7 +624,7 @@ restore_settings_files() {
             mkdir -p "$(dirname "$dest")"
             if install_settings_file "${backup_dir}/${name}" "$dest"; then
                 restored=$((restored + 1))
-                log_msg "VERB: Restored ${name} -> ${dest}"
+                log_verb "Restored ${name} -> ${dest}"
             fi
         fi
     done
@@ -638,7 +638,7 @@ restore_settings_files() {
             if install_settings_file "${backup_dir}/profiles/${pf}" \
                 "${ZFSUTILITIES_PROFILES_DIR}/${pf}"; then
                 restored=$((restored + 1))
-                log_msg "VERB: Restored profile ${pf}"
+                log_verb "Restored profile ${pf}"
             fi
         done < <(find "${backup_dir}/profiles" -mindepth 1 -maxdepth 1 \
             -type f -name '*.json' -printf '%f\n' | sort)

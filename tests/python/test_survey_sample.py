@@ -138,6 +138,24 @@ def test_exclusions_are_subset_of_documented():
     assert not stray, f"exclusion table names non-documented entries: {stray}"
 
 
+def test_non_bespoke_rows_assert_an_outcome():
+    """Every non-bespoke row must check an exit code, an output pattern, or both."""
+    rows, _ = _manifest_rows()
+    vacuous = [
+        row["id"]
+        for row in rows
+        if row["depth"] != "bespoke" and row["rcs"] == "-" and row["assert"] == "-"
+    ]
+    assert not vacuous, f"non-bespoke rows check neither rcs nor assert: {vacuous}"
+
+
+def test_manifest_invokes_omit_bin_prefix():
+    """survey-lib.sh prepends ./bin/ to every generic invoke; rows must not double it."""
+    rows, _ = _manifest_rows()
+    doubled = [row["id"] for row in rows if row["invoke"].startswith("./bin/")]
+    assert not doubled, f"invoke must not carry a leading ./bin/ prefix: {doubled}"
+
+
 # ---------------------------------------------------------------------------
 # Sampling: determinism, floor, profiles
 # ---------------------------------------------------------------------------

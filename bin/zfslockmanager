@@ -799,13 +799,13 @@ _zfslock_remote_acquire() {
                     "$(printf '%q' "$type") $(printf '%q' "$description")" 2>/dev/null) \
                 && [[ "$convert_output" == CONVERTED\ * ]]; then
                 _zfslock_remote_types[$remote_lockfile]="$type"
-                log_msg "VERB: Converted remote lock on $dataset from" \
+                log_verb "Converted remote lock on $dataset from" \
                     "'${held_type:-?}' to '$type'."
             else
                 # Older agent or convert refusal: keep the held (weaker)
                 # lock — the fence never drops, it just stays at the
                 # previous strength until both nodes run this version.
-                log_msg "VERB: Remote agent cannot convert lock on $dataset" \
+                log_verb "Remote agent cannot convert lock on $dataset" \
                     "to '$type'; keeping held '${held_type:-?}'."
             fi
         fi
@@ -978,7 +978,7 @@ zfslock_acquire() {
                 log_msg "WARN: Failed to convert lock $zfslock_reentry to type '$type'."
                 return 2
             fi
-            log_msg "VERB: Converted lock on $dataset from '${reentry_type:-?}' to '$type'."
+            log_verb "Converted lock on $dataset from '${reentry_type:-?}' to '$type'."
             # A real lock again: release works normally and the pidfile
             # already lists this path from the original acquisition.
             zfslock_id="$zfslock_reentry"

@@ -68,8 +68,9 @@ test_scrub_runs_selected_pool() {
 
     poolarray=(testpool)
     parallel=2
-    local output
-    output=$(do_start 2>&1)
+    local output debug_output
+    output=$(unset ZFSUTILITIES_MSG_LEVEL; do_start 2>&1)
+    debug_output=$(ZFSUTILITIES_MSG_LEVEL=DEBUG do_start 2>&1)
 
     test_start "Runs zpool scrub -w on selected pool"
     if [[ -f "$ZFSLOCK_TEST_SCRUB_LOG" ]] && grep -q '^testpool$' "$ZFSLOCK_TEST_SCRUB_LOG"; then
@@ -80,9 +81,13 @@ test_scrub_runs_selected_pool() {
         test_fail "Expected scrub log to contain 'testpool', got $_log"
     fi
 
-    test_start "Logs DEBUG message before issuing zpool scrub -w"
-    assert_contains "$output" \
-        "DEBUG: issuing zpool scrub command: ionice -c3 zpool scrub -w testpool"
+    test_start "Hides DEBUG scrub command by default and emits it under DEBUG level"
+    if [[ "$output" == *"DEBUG: issuing zpool scrub command:"* ]]; then
+        test_fail "DEBUG line leaked to default output: $output"
+    else
+        assert_contains "$debug_output" \
+            "DEBUG: issuing zpool scrub command: ionice -c3 zpool scrub -w testpool"
+    fi
 }
 
 test_resume_skips_completed_pools() {
@@ -128,8 +133,9 @@ test_pause_scrubs_in_progress() {
 
     source "$old_mydir/bin/zfsscruball"
 
-    local output
-    output=$(do_pause 2>&1)
+    local output debug_output
+    output=$(unset ZFSUTILITIES_MSG_LEVEL; do_pause 2>&1)
+    debug_output=$(ZFSUTILITIES_MSG_LEVEL=DEBUG do_pause 2>&1)
 
     test_start "Pauses pools with an in-progress scrub"
     if [[ -f "$ZFSLOCK_TEST_PAUSE_LOG" ]] && grep -q '^activepool$' "$ZFSLOCK_TEST_PAUSE_LOG"; then
@@ -140,9 +146,13 @@ test_pause_scrubs_in_progress() {
         test_fail "Expected pause log to contain 'activepool', got $_log"
     fi
 
-    test_start "Logs DEBUG message before issuing zpool scrub -p"
-    assert_contains "$output" \
-        "DEBUG: issuing zpool scrub command: zpool scrub -p activepool"
+    test_start "Hides DEBUG pause command by default and emits it under DEBUG level"
+    if [[ "$output" == *"DEBUG: issuing zpool scrub command:"* ]]; then
+        test_fail "DEBUG line leaked to default output: $output"
+    else
+        assert_contains "$debug_output" \
+            "DEBUG: issuing zpool scrub command: zpool scrub -p activepool"
+    fi
 }
 
 # ---------------------------------------------------------------------------

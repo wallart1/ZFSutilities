@@ -212,7 +212,7 @@ function _zfswipe_labelclear {
     for node in "${_lc_nodes[@]}"; do
         zpool labelclear -f "$node" >/dev/null 2>&1
         rc=$?
-        log_msg "VERB: zpool labelclear -f ${node} returned rc=${rc}"
+        log_verb "zpool labelclear -f ${node} returned rc=${rc}"
     done
 }
 
@@ -226,7 +226,7 @@ function _zfswipe_wipefs {
     fi
     wipefs -a "$target" >/dev/null 2>&1
     rc=$?
-    log_msg "VERB: wipefs -a ${target} returned rc=${rc}"
+    log_verb "wipefs -a ${target} returned rc=${rc}"
     return "$rc"
 }
 
@@ -247,7 +247,7 @@ function _zfswipe_dd {
         fi
         tail_seek=$(( (size - _ZFSWIPE_EDGE_BYTES) / _ZFSWIPE_SECTOR ))
         tail_count=$(( size / _ZFSWIPE_SECTOR - tail_seek ))
-        log_msg "VERB: dd zeroing the first and last 1 MiB of ${node}"
+        log_verb "dd zeroing the first and last 1 MiB of ${node}"
         dd if=/dev/zero of="$node" bs="$_ZFSWIPE_SECTOR" count=2048 conv=fsync \
             >/dev/null 2>&1 || return $?
         dd if=/dev/zero of="$node" bs="$_ZFSWIPE_SECTOR" seek="$tail_seek" \

@@ -1908,6 +1908,67 @@ class TestParseLsblkPartitions(unittest.TestCase):
             ],
         )
 
+
+class TestListExportDatasetProps(unittest.TestCase):
+    """ZfsRepository.list_export_dataset_props batches export-relevant properties."""
+
+    def test_parses_filesystems_and_volumes_in_single_zfs_list(self):
+        repo = ZfsRepository(sudo=True)
+        captured = []
+
+        def fake_run(cmd, check=True, timeout=None):
+            captured.append((list(cmd), check, timeout))
+            stdout = (
+                "z40tb\tfilesystem\tno\t/z40tb\toff\toff\n"
+                "z40tb/proxmox/vm-206-disk-0\tvolume\t-\t-\t-\t-\n"
+            )
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=stdout, stderr="")
+
+        repo._run = fake_run
+        rows = repo.list_export_dataset_props("z40tb")
+        self.assertEqual(
+            captured,
+            [
+                (
+                    [
+                        "sudo",
+                        "zfs",
+                        "list",
+                        "-H",
+                        "-r",
+                        "-t",
+                        "filesystem,volume",
+                        "-o",
+                        "name,type,mounted,mountpoint,sharenfs,sharesmb",
+                        "z40tb",
+                    ],
+                    True,
+                    30,
+                )
+            ],
+        )
+        self.assertEqual(
+            rows,
+            [
+                {
+                    "name": "z40tb",
+                    "ds_type": "filesystem",
+                    "mounted": "no",
+                    "mountpoint": "/z40tb",
+                    "sharenfs": "off",
+                    "sharesmb": "off",
+                },
+                {
+                    "name": "z40tb/proxmox/vm-206-disk-0",
+                    "ds_type": "volume",
+                    "mounted": "-",
+                    "mountpoint": "-",
+                    "sharenfs": "-",
+                    "sharesmb": "-",
+                },
+            ],
+        )
+
     def test_bare_device_with_filesystem_becomes_single_entry(self):
         raw = """
         {

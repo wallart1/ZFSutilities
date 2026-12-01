@@ -112,7 +112,7 @@
 
 id	command	lab	node	depth	invoke	profiles	rcs	feeds	assert	busy
 cli-backup-settings	backup-settings	single	storage	bespoke	-	-	-	-	-	-
-cli-check-prerequisites	check-prerequisites	single	storage	deep	./bin/check-prerequisites --single-node	-	-	-	-	-
+cli-check-prerequisites	check-prerequisites	single	storage	deep	check-prerequisites --single-node	-	*=0	-	Pass:	-
 cli-startdocserver	startdocserver	single	storage	bespoke	-	-	-	-	-	-
 cli-watchall	watchall	single	storage	bespoke	-	-	-	-	-	-
 cli-watchit	watchit	single	storage	bespoke	-	-	-	-	-	-
@@ -123,20 +123,20 @@ cli-zfsdelfs	zfsdelfs	single	storage	deep	zfsdelfs {DS2}	accept,decline	accept=0
 cli-zfsdelholds	zfsdelholds	single	storage	deep	zfsdelholds {DS} survey	accept	accept=0	accept=\n	-	refuse-ok
 cli-zfsholds	zfsholds	single	storage	deep	zfsholds {DS}	-	-	-	INFO	-
 cli-zfslistkeys	zfslistkeys	single	storage	deep	zfslistkeys	-	-	-	Keys for pool	-
-cli-zfslockctl	zfslockctl	single	storage	deep	zfslockctl list	-	-	-	-	-
+cli-zfslockctl	zfslockctl	single	storage	deep	zfslockctl list	-	*=0	-	No active locks found|active lock\(s\)	-
 cli-zfsmassdelsnaps	zfsmassdelsnaps	single	storage	deep	zfsmassdelsnaps	accept,decline	accept=0;;decline=0	accept=y\n;;decline=n\n	INFO|FATAL	-
 cli-zfsmount	zfsmount	single	storage	deep	zfsmount mount {DS}	accept	accept=0	accept=\n	INFO|FATAL	refuse-ok
 cli-zfsreadthru	zfsreadthru	single	storage	deep	zfsreadthru {DS}	-	-	-	INFO|FATAL	-
-cli-zfsreapplyholds	zfsreapplyholds	single	storage	deep	zfsreapplyholds --capture {DS} {WORK}/holds.tsv	-	-	-	-	-
+cli-zfsreapplyholds	zfsreapplyholds	single	storage	deep	zfsreapplyholds --capture {DS} {WORK}/holds.tsv	-	*=0	-	-	refuse-ok
 cli-zfsreplayprops	zfsreplayprops	single	storage	bespoke	-	-	-	-	-	-
 cli-zfsrestore	zfsrestore	single	storage	bespoke	-	-	-	-	-	-
 cli-zfsrestoresendstream	zfsrestoresendstream	single	storage	bespoke	-	-	-	-	-	-
 cli-zfsresume	zfsresume	single	storage	bespoke	-	accept,invalid	-	-	-	-
-cli-zfsscruball	zfsscruball	single	storage	deep	zfsscruball pause	-	-	-	-	-
+cli-zfsscruball	zfsscruball	single	storage	deep	zfsscruball pause	-	*=0	-	Pausing all running scrubs	-
 cli-zfssend	zfssend	single	storage	bespoke	-	-	-	-	-	-
 cli-zfssendoffsite	zfssendoffsite	single	storage	deep	zfssendoffsite	accept,decline	accept=0;;decline=0	accept=\n;;decline=\n	INFO|FATAL	refuse-ok
-cli-zfsshowbigstuff	zfsshowbigstuff	single	storage	deep	zfsshowbigstuff {DS} largest 5	-	-	-	-	-
-cli-zfsunmount	zfsunmount	single	storage	deep	zfsunmount {DS}	-	-	-	-	-
+cli-zfsshowbigstuff	zfsshowbigstuff	single	storage	deep	zfsshowbigstuff {DS} largest 5	-	*=0	-	Sorted by: largest	-
+cli-zfsunmount	zfsunmount	single	storage	deep	zfsunmount {DS}	-	*=0	-	-	refuse-ok
 cli-zfswipe	zfswipe	single	storage	argcheck	zfswipe	invalid	invalid=8	invalid=-	FATAL	-
 cli-zfs-migrate-send	zfs-migrate-send	single	storage	argcheck	zfs-migrate-send	-	-	-	FATAL|Usage|INFO	-
 cli-zfs-migrate-dataset	zfs-migrate-dataset	single	storage	argcheck	zfs-migrate-dataset	-	-	-	FATAL	-
@@ -150,7 +150,7 @@ cli-enroll-iscsi-pool	enroll-iscsi-pool	two	storage	deep	enroll-iscsi-pool --dry
 cli-enroll-proxmox-pool	enroll-proxmox-pool	two	storage	deep	enroll-proxmox-pool --dry-run {POOL} surveypve	-	-	-	INFO|Usage	-
 cli-ensure-restored-vm-iscsi	ensure-restored-vm-iscsi	two	storage	argcheck	ensure-restored-vm-iscsi	invalid	invalid=1	invalid=-	Usage	-
 cli-export-iscsi-state	export-iscsi-state	two	storage	deep	export-iscsi-state --check	-	-	-	INFO|DRIFT|OK	-
-cli-iscsi-add-encrypted-luns	iscsi-add-encrypted-luns	two	storage	deep	iscsi-add-encrypted-luns	-	-	-	-	-
+cli-iscsi-add-encrypted-luns	iscsi-add-encrypted-luns	two	storage	deep	iscsi-add-encrypted-luns	-	*=0	-	-	-
 cli-iscsi-recover-encrypted-luns	iscsi-recover-encrypted-luns	two	storage	deep	iscsi-recover-encrypted-luns	-	-	-	INFO|FATAL|Usage	-
 cli-iscsi-restore-luns	iscsi-restore-luns	two	storage	deep	iscsi-restore-luns	-	-	-	INFO|FATAL|Usage	-
 cli-list-vm-disks	list-vm-disks	two	compute	deep	list-vm-disks	-	-	-	INFO|zvol|LUN	-

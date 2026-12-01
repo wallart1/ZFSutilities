@@ -71,6 +71,21 @@ rate with the one parser every transfer uses and then emits whole KiB
 place only: an rsync step whose both endpoints sit on other hosts, where
 the pacer cannot sit in the stream.
 
+## blocker
+
+Something that holds a dataset or pool and stops it from being exported
+or destroyed: a running VM, an iSCSI [backstore](#backstore) serving one
+of its zvols, an NFS or SMB share, a busy process on a mountpoint, or an
+active `zfs send`/`receive`. The Pools page collects a pool's blockers
+before any export and offers to remove each one with approval. A holder
+is matched by what it really serves, never by name: an iSCSI backstore
+counts only when its device is this dataset's own `/dev/zvol/...` path,
+and a running VM counts only when its configuration names this dataset.
+A backup pool that holds replicated copies of VM disks therefore reports
+no blockers for the live VMs and LUNs those copies are named after. Only
+conditions that block an export are collected — a clone or a dormant
+receive-resume token blocks a destroy, not an export.
+
 ## campaign (campaign plan)
 
 A campaign is one phase of the integrated-testing roadmap that groups

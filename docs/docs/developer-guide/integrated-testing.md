@@ -401,6 +401,19 @@ deterministic snapshot sequence.
     reports its elapsed time so the cost of richer worlds stays visible
     per run.
 
+    Every non-bespoke row in `universe.tsv` must check something: an
+    expected exit code in `rcs`, an output pattern in `assert`, or both.
+    A row that names an invoke but carries `-` for both passes on any
+    exit code and any output, so only a crash or a timeout can fail it;
+    `tests/python/test_survey_sample.py` rejects that shape. The `rcs`
+    map may carry a `*=N` wildcard that applies to every profile the row
+    does not name, so a single-profile row still checks its exit code
+    under the other profiles. The invoke is the command word and its
+    arguments — the survey prepends `./bin/` itself. One row needs a
+    settle after it runs: `restart-iscsi-services` can leave the compute
+    guest refusing SSH for a short while, so the survey waits for the
+    compute guest to answer again before the next item.
+
     After the clock walk, the lived-in world also seeds **config rows**, so the
     GUI pages and config-reading commands meet populated state instead of
     cold-start emptiness. The pinned payload

@@ -161,7 +161,7 @@ function send-receive {
             zfslock_release "$lock_source"; zfslock_release "$lock_dest"; exit 8
         fi
 
-        log_msg "VERB: Verified $dest_snap — GUID matches source."
+        log_verb "Verified $dest_snap — GUID matches source."
     }
 
     transfer_step() {
@@ -175,7 +175,7 @@ function send-receive {
             pvcommand=''
         fi
         if [[ $receive_s_option != 's' && $_step_datatosend -gt $resumablethreshold ]]; then
-            log_msg "VERB: Data to send is more than" \
+            log_verb "Data to send is more than" \
                 "$(echo "$resumablethreshold" | numfmt --to=iec-i) bytes." \
                 "Making transfer of $destfs$restorefs resumeable."
             receive_s_option='s'
@@ -227,8 +227,8 @@ function send-receive {
         [[ ${#_enc_opts[@]} -gt 0 ]] \
             && receiveoptions="${_enc_opts[*]} $receiveoptions"
 
-        log_msg "VERB: zfs send $sendoptions $fs$nextsnap"
-        log_msg "VERB: zfs receive $receiveoptions $destfs$restorefs"
+        log_verb "zfs send $sendoptions $fs$nextsnap"
+        log_verb "zfs receive $receiveoptions $destfs$restorefs"
 
         if [[ $dryrun != 'N' ]]; then
             local _tt='' _od='' _sz=''
@@ -264,7 +264,7 @@ function send-receive {
         local dest="$1" vm_check_rc=0
         checkrunningvms "$dest" || vm_check_rc=$?
         if [[ $vm_check_rc -eq 2 ]]; then
-            log_msg "DEBUG: Proxmox tools not available - cannot check for running VMs."
+            log_debug "Proxmox tools not available - cannot check for running VMs."
             return 0
         fi
         [[ $vm_check_rc -ne 1 ]] && return 0
@@ -554,7 +554,7 @@ function send-receive {
         local _origin
         _origin=$(zfs list -H -o origin "${fsarray[$i]}" 2>/dev/null || true)
         if [[ "$_origin" != "-" && -n "$_origin" ]]; then
-            log_msg "VERB: Dataset ${fsarray[$i]} is a ZFS clone." \
+            log_verb "Dataset ${fsarray[$i]} is a ZFS clone." \
                 "It will be backed up as a regular dataset."
         fi
     done
@@ -702,11 +702,11 @@ function send-receive {
                         fi
                     fi
                 else
-                    log_msg "VERB: resumedata=$resumedata"
+                    log_verb "resumedata=$resumedata"
                     # transfer_validate_resume_token already extracted the
                     # remaining byte count (awk '/^size/ {print $2}').
                     datatosend=$resumedata
-                    log_msg "VERB: datatosend=$datatosend"
+                    log_verb "datatosend=$datatosend"
                     log_msg "INFO: Remaining data to transfer:" \
                         "$(echo "$datatosend" | numfmt --to=iec-i)."
                     if [[ $datatosend -gt $pvthreshold ]]; then
@@ -739,10 +739,10 @@ function send-receive {
             local _src_type
             _src_type=$(zfs get -H -o value type "$fs" 2>/dev/null || true)
             if [[ "$_src_type" == "volume" ]] || [[ $_src_encrypted -eq 1 ]]; then
-                log_msg "VERB: $destfs$restorefs will be created by the receive itself" \
+                log_verb "$destfs$restorefs will be created by the receive itself" \
                     "(source $fs is a volume or encrypted — no destination pre-create)."
             elif [[ ${receive_encryption:-N} = 'Y' ]]; then
-                log_msg "VERB: $destfs$restorefs will be created by the receive itself" \
+                log_verb "$destfs$restorefs will be created by the receive itself" \
                     "as an encrypted dataset (receive_encryption='Y' — no destination" \
                     "pre-create)."
             else
@@ -827,7 +827,7 @@ function send-receive {
             [[ $force = "Y" ]] && do_prepare=1
         else
             incremental=""; receive_s_option='s'
-            log_msg "VERB: Full copy — transfer of $destfs$restorefs will be resumable."
+            log_verb "Full copy — transfer of $destfs$restorefs will be resumable."
             do_prepare=1
         fi
 

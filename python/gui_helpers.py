@@ -4,9 +4,10 @@ Shared GTK helper utilities used by multiple page modules.
 
 import os
 import re
+import shutil
 import subprocess
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import gi
 
@@ -1503,6 +1504,9 @@ def get_snapshot_mountpoint(dataset, snap_name, repo=None):
     return f"{mountpoint}/.zfs/snapshot/{snap_name}"
 
 
+_BUSY_PROBE_TIMEOUT_S = 30
+
+
 def get_busy_processes(path):
     """Return a list of (pid, name) tuples for processes using *path*."""
     pids = set()
@@ -1513,11 +1517,12 @@ def get_busy_processes(path):
             text=True,
             errors="replace",
             check=True,
+            timeout=_BUSY_PROBE_TIMEOUT_S,
         )
         for line in result.stdout.strip().splitlines():
             if ":" in line:
                 pids.update(line.split(":", 1)[1].strip().split())
-    except (subprocess.CalledProcessError, FileNotFoundError):
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError, OSError):
         pass
 
     if not pids:
@@ -1528,9 +1533,15 @@ def get_busy_processes(path):
                 text=True,
                 errors="replace",
                 check=True,
+                timeout=_BUSY_PROBE_TIMEOUT_S,
             )
             pids.update(result.stdout.strip().split())
-        except (subprocess.CalledProcessError, FileNotFoundError):
+        except (
+            subprocess.CalledProcessError,
+            subprocess.TimeoutExpired,
+            FileNotFoundError,
+            OSError,
+        ):
             pass
 
     processes = []
@@ -1542,11 +1553,12 @@ def get_busy_processes(path):
                 text=True,
                 errors="replace",
                 check=True,
+                timeout=_BUSY_PROBE_TIMEOUT_S,
             )
             name = ps.stdout.strip()
             if name:
                 processes.append((pid, name))
-        except subprocess.CalledProcessError:
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
             continue
     return processes
 
@@ -1563,61 +1575,404 @@ class BusyReason:
     data: dict | None = None
 
 
-def collect_dataset_busy_reasons(target, repo=None):
+@dataclass
+class ExportScanCache:
+    """Pool-scoped snapshot of ZFS, LIO, transfer, and VM state for export scans.
+
+    Built once per pool by :func:`build_export_scan_cache` so checking every
+    dataset in a pool avoids O(N) subprocesses (per-zvol ``targetcli`` calls,
+    per-dataset ``zfs get`` calls, and per-dataset ``pgrep`` calls).
+    """
+
+    datasets: list[str]
+    props_by_dataset: dict[str, dict[str, str]]
+    backstores_by_dev: dict[str, str]
+    transfer_cmds: list[str]
+    qm_available: bool
+    zfspool_map: dict[str, str]
+    lun_map: dict[str, str] | None = None
+    vm_running: dict[str, bool] = field(default_factory=dict)
+    vm_configs: dict[str, str | None] = field(default_factory=dict)
+
+
+def _parse_lio_backstores(raw: str) -> dict[str, str]:
+    """Map backing device paths to block backstore names from ``targetcli`` output.
+
+    Matches leaf lines such as
+    ``o- vm-101-disk-0 .... [/dev/zvol/threeamigos/proxmox/vm-101-disk-0 (...)]``
+    so callers match zvols by their full ``/dev/zvol/<dataset>`` device path
+    rather than by basename — backup zvols on another pool never match live
+    production iSCSI backstores.
+    """
+    by_dev: dict[str, str] = {}
+    for line in (raw or "").splitlines():
+        if "o- " not in line or " [/dev/" not in line:
+            continue
+        after_node = line.split("o- ", 1)[1].strip()
+        if not after_node:
+            continue
+        bsname = after_node.split()[0]
+        dev_part = line.split(" [/dev/", 1)[1]
+        dev_token = dev_part.split()[0].rstrip("]")
+        dev_path = f"/dev/{dev_token}"
+        if bsname and dev_path.startswith("/dev/"):
+            by_dev[dev_path] = bsname
+    return by_dev
+
+
+def _collect_lio_backstores() -> dict[str, str]:
+    """Return ``{dev_path: bsname}`` for every active LIO block backstore."""
+    try:
+        result = subprocess.run(
+            ["targetcli", "/backstores/block", "ls"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            check=False,
+            timeout=_BUSY_PROBE_TIMEOUT_S,
+        )
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        return {}
+    if result.returncode != 0:
+        return {}
+    return _parse_lio_backstores(getattr(result, "stdout", "") or "")
+
+
+def _extract_lun_entry(line: str) -> tuple[str, str] | None:
+    """Return ``(bsname, lun_num)`` from one ``targetcli`` LUN listing line, or None."""
+    if "mapped_lun" in line or "block/" not in line or "lun" not in line:
+        return None
+    # Regex: \blun(\d+)\b.*block/([^\s\])]+)
+    # Matches a targetcli TPG LUN line (e.g. "o- lun3 .... [block/vm-105-disk-0 (/dev/zvol/...)]").
+    # Group 1 captures the numeric LUN index; group 2 captures the backstore name
+    # immediately after "block/" up to the first whitespace or closing bracket/paren.
+    match = re.search(r"\blun(\d+)\b.*block/([^\s\])]+)", line)
+    if not match:
+        return None
+    return match.group(2), match.group(1)
+
+
+def _collect_lio_lun_map() -> dict[str, str]:
+    """Return ``{bsname: '<iqn> (LUN <n>)'}`` for every mapped LIO iSCSI LUN.
+
+    Parses the full tree printed by ``targetcli /iscsi ls`` directly when LUN
+    lines are present; falls back to per-target ``/iscsi/<iqn>/tpg1/luns ls``
+    when the ``/iscsi ls`` output only lists target IQNs.
+    """
+    try:
+        iscsi_out = subprocess.run(
+            ["targetcli", "/iscsi", "ls"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            check=True,
+            timeout=_BUSY_PROBE_TIMEOUT_S,
+        ).stdout
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        return {}
+
+    lun_map: dict[str, str] = {}
+    targets: list[str] = []
+    has_tpg_markers = "[TPGs:" in iscsi_out
+    current_target = ""
+    for line in iscsi_out.splitlines():
+        # Regex: iqn\.[^\s\[\]]+
+        # Extracts an iSCSI Qualified Name (the "iqn." prefix plus the
+        # run of non-whitespace, non-bracket characters that follows) from
+        # a targetcli /iscsi ls line. \s and \[ are escaped inside the
+        # character class because a targetcli tree renders each target as
+        # "o- <iqn> ... [TPGs: n]" and each ACL initiator as
+        # "o- <initiator-iqn> ... [Mapped LUNs: n]" — stopping at the
+        # first bracket or whitespace keeps the IQN free of the tree
+        # decoration. Group 0 is the whole IQN.
+        iqn_match = re.search(r"iqn\.[^\s\[\]]+", line)
+        if iqn_match:
+            iqn = iqn_match.group(0)
+            is_acl = "[Mapped LUNs:" in line or "mapped_lun" in line
+            if not is_acl and (not has_tpg_markers or "[TPGs:" in line):
+                current_target = iqn
+                if iqn not in targets:
+                    targets.append(iqn)
+            continue
+        if current_target:
+            entry = _extract_lun_entry(line)
+            if entry is not None:
+                bsname, lun_num = entry
+                lun_map.setdefault(bsname, f"{current_target} (LUN {lun_num})")
+
+    if lun_map:
+        return lun_map
+
+    for iqn in targets:
+        try:
+            luns_out = subprocess.run(
+                ["targetcli", f"/iscsi/{iqn}/tpg1/luns", "ls"],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                check=True,
+                timeout=_BUSY_PROBE_TIMEOUT_S,
+            ).stdout
+        except (
+            subprocess.CalledProcessError,
+            subprocess.TimeoutExpired,
+            FileNotFoundError,
+            OSError,
+        ):
+            continue
+        for line in luns_out.splitlines():
+            entry = _extract_lun_entry(line)
+            if entry is not None:
+                bsname, lun_num = entry
+                lun_map.setdefault(bsname, f"{iqn} (LUN {lun_num})")
+    return lun_map
+
+
+def _load_pve_zfspool_map(storage_cfg_path: str = "/etc/pve/storage.cfg") -> dict[str, str]:
+    """Map Proxmox ``zfspool`` storage IDs to their backing ZFS dataset paths."""
+    if not os.path.isfile(storage_cfg_path):
+        return {}
+    mapping: dict[str, str] = {}
+    current_id: str | None = None
+    try:
+        with open(storage_cfg_path, encoding="utf-8", errors="replace") as handle:
+            for raw_line in handle:
+                stripped = raw_line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                if not raw_line[0].isspace():
+                    if ":" in stripped:
+                        kind, rest = stripped.split(":", 1)
+                        current_id = rest.strip() if kind.strip() == "zfspool" else None
+                    else:
+                        current_id = None
+                    continue
+                if current_id is not None:
+                    parts = stripped.split(None, 1)
+                    if len(parts) == 2 and parts[0] == "pool":
+                        mapping[current_id] = parts[1].strip().strip("/")
+    except OSError:
+        return {}
+    return mapping
+
+
+def _vm_config_references_dataset(
+    config_text: str, target: str, zfspool_map: dict[str, str]
+) -> bool:
+    """Return True if ``qm config`` output references *target* as a VM disk."""
+    bsname = target.split("/")[-1]
+    parent_ds = target.rsplit("/", 1)[0] if "/" in target else ""
+    pool_name = target.split("/", 1)[0]
+
+    for line in config_text.splitlines():
+        if ": " not in line:
+            continue
+        key, value = line.split(": ", 1)
+        if not key or not key[0].islower() or ":" not in value:
+            continue
+        storage_id, rest = value.split(":", 1)
+        storage_id = storage_id.strip()
+        volname = rest.split(",", 1)[0].strip()
+        if volname != bsname:
+            continue
+        if storage_id in zfspool_map:
+            if f"{zfspool_map[storage_id]}/{bsname}" == target:
+                return True
+        elif not zfspool_map and storage_id in (pool_name, parent_ds):
+            return True
+    return False
+
+
+def _vm_uses_dataset(
+    vmid: str, target: str, is_iscsi_backed: bool, scan_cache: ExportScanCache | None = None
+) -> bool:
+    """Confirm that VM *vmid* actually references *target*, not a backup copy.
+
+    When ``qm config`` cannot be read (non-Proxmox/test environment or transient
+    error), returns True conservatively so a real holder is never missed.
+    """
+    if is_iscsi_backed:
+        return True
+    if scan_cache is not None and vmid in scan_cache.vm_configs:
+        config_text = scan_cache.vm_configs[vmid]
+    else:
+        config_text = None
+        try:
+            result = subprocess.run(
+                ["qm", "config", vmid],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                check=False,
+                timeout=_BUSY_PROBE_TIMEOUT_S,
+            )
+            if result.returncode == 0 and result.stdout.strip():
+                config_text = result.stdout
+        except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+            config_text = None
+        if scan_cache is not None:
+            scan_cache.vm_configs[vmid] = config_text
+
+    if not config_text:
+        return True
+    zfspool_map = scan_cache.zfspool_map if scan_cache is not None else _load_pve_zfspool_map()
+    return _vm_config_references_dataset(config_text, target, zfspool_map)
+
+
+def _collect_active_zfs_transfers() -> list[str]:
+    """Return command lines of active ``zfs send`` or ``zfs receive`` processes."""
+    try:
+        result = subprocess.run(
+            ["ps", "-eo", "args="],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            check=False,
+            timeout=_BUSY_PROBE_TIMEOUT_S,
+        )
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        return []
+    if result.returncode != 0:
+        return []
+    cmds: list[str] = []
+    for line in (getattr(result, "stdout", "") or "").splitlines():
+        tokens = line.split()
+        if not tokens:
+            continue
+        has_zfs = any(os.path.basename(tok) == "zfs" for tok in tokens[:3])
+        if has_zfs and any(tok in ("send", "receive", "recv") for tok in tokens):
+            cmds.append(line)
+    return cmds
+
+
+def _dataset_active_transfers(target: str, transfer_cmds: list[str]) -> tuple[bool, bool]:
+    """Return ``(has_send, has_receive)`` for *target* from active command lines."""
+    has_send = False
+    has_recv = False
+    for cmdline in transfer_cmds:
+        tokens = [tok.strip("\"'") for tok in cmdline.split()]
+        mentions_target = any(
+            tok == target or tok.startswith((f"{target}@", f"{target}/")) for tok in tokens
+        )
+        if not mentions_target:
+            continue
+        if "send" in tokens:
+            has_send = True
+        if "receive" in tokens or "recv" in tokens:
+            has_recv = True
+    return has_send, has_recv
+
+
+def build_export_scan_cache(repo, pool: str) -> ExportScanCache:
+    """Collect pool-wide ZFS, LIO, transfer, and VM facts once for an export scan.
+
+    Raises ``subprocess.CalledProcessError`` or ``FileNotFoundError`` if the
+    pool cannot be listed (for example, when the pool is no longer imported).
+    """
+    props_by_dataset: dict[str, dict[str, str]] = {}
+    datasets: list[str] = []
+
+    batched = None
+    if callable(getattr(repo, "list_export_dataset_props", None)):
+        candidate = repo.list_export_dataset_props(pool)
+        if isinstance(candidate, list):
+            batched = candidate
+
+    if batched is not None:
+        for row in batched:
+            name = row["name"]
+            datasets.append(name)
+            props_by_dataset[name] = row
+        has_volumes = any(row.get("ds_type") == "volume" for row in batched)
+    else:
+        rows = repo.list_datasets(pool=pool)
+        datasets = [r.name for r in rows]
+        has_volumes = any(getattr(r, "ds_type", None) != "filesystem" for r in rows)
+
+    backstores_by_dev = _collect_lio_backstores() if has_volumes else {}
+    transfer_cmds = _collect_active_zfs_transfers()
+    qm_available = shutil.which("qm") is not None
+    zfspool_map = _load_pve_zfspool_map() if qm_available else {}
+
+    return ExportScanCache(
+        datasets=datasets,
+        props_by_dataset=props_by_dataset,
+        backstores_by_dev=backstores_by_dev,
+        transfer_cmds=transfer_cmds,
+        qm_available=qm_available,
+        zfspool_map=zfspool_map,
+    )
+
+
+def collect_dataset_busy_reasons(target, repo=None, *, for_export=False, scan_cache=None):
     """Return structured reasons why *target* cannot be destroyed or exported.
 
     This is the non-logging counterpart to ``diagnose_dataset_busy``. Callers
     that need to act on the reasons (for example, pool export recovery) can
     iterate the returned list; callers that only need human-readable output
     should call ``diagnose_dataset_busy`` instead.
+
+    When *for_export* is True, destroy-only conditions (intra-pool clones,
+    snapshot holds, dormant ``receive_resume_token`` properties) are skipped.
+    When *scan_cache* (from :func:`build_export_scan_cache`) is provided,
+    pool-wide queries are reused instead of spawning subprocesses per dataset.
     """
     repo = repo or get_default_repository()
     reasons = []
     is_snapshot = "@" in target
+    cached_props = scan_cache.props_by_dataset.get(target) if scan_cache is not None else None
+    ds_type = cached_props.get("ds_type", "") if cached_props is not None else ""
+    if not is_snapshot and not ds_type:
+        try:
+            ds_type = repo.get_property(target, "type")
+        except (subprocess.CalledProcessError, FileNotFoundError):
+            ds_type = ""
+
     # Regex: vm-(\d+)-disk-\d+
     # Used with re.fullmatch, so it must match the ENTIRE base name, not a
     # substring. Purpose: recognize a Proxmox-style zvol base name
-    # ("vm-<vmid>-disk-<disknum>", e.g. "vm-207-disk-2") so we can check the
-    # targetcli block backstores for an iSCSI LUN still exposing this zvol
-    # and detect whether the owning VM is running. Group 1 captures the VM ID
+    # ("vm-<vmid>-disk-<disknum>", e.g. "vm-207-disk-2") so the owning VM
+    # can be checked for a running state. Group 1 captures the VM ID
     # (e.g. "207"). A match means "this zvol follows the Proxmox naming
     # convention and might belong to a VM"; non-conforming base names skip
-    # the iSCSI and VM-running checks entirely.
+    # the VM-running check entirely (the iSCSI check is keyed on the device
+    # path and no longer depends on this pattern).
     bsname = target.split("/")[-1]
     vmid_match = re.fullmatch(r"vm-(\d+)-disk-\d+", bsname)
 
-    # 1. Clone dependents
-    if is_snapshot:
-        try:
-            clones = repo.get_property(target, "clones")
-            if clones and clones != "-":
-                reasons.append(
-                    BusyReason(
-                        category="clone",
-                        dataset=target,
-                        detail=f"Snapshot has clone dependents: {clones}",
-                        action=("Use 'sever-vm-clone' to sever the dependencies first."),
+    # 1. Clone dependents (blocks destroy, never pool export)
+    if not for_export:
+        if is_snapshot:
+            try:
+                clones = repo.get_property(target, "clones")
+                if clones and clones != "-":
+                    reasons.append(
+                        BusyReason(
+                            category="clone",
+                            dataset=target,
+                            detail=f"Snapshot has clone dependents: {clones}",
+                            action=("Use 'sever-vm-clone' to sever the dependencies first."),
+                        )
                     )
-                )
-        except (subprocess.CalledProcessError, FileNotFoundError):
-            pass
-    else:
-        try:
-            clone_snaps = repo.get_recursive_snapshot_clones(target)
-            if clone_snaps:
-                reasons.append(
-                    BusyReason(
-                        category="clone",
-                        dataset=target,
-                        detail=f"One or more snapshots of {target} have clone dependents.",
-                        action=("Use 'sever-vm-clone' to sever the dependencies first."),
+            except (subprocess.CalledProcessError, FileNotFoundError):
+                pass
+        else:
+            try:
+                clone_snaps = repo.get_recursive_snapshot_clones(target)
+                if clone_snaps:
+                    reasons.append(
+                        BusyReason(
+                            category="clone",
+                            dataset=target,
+                            detail=f"One or more snapshots of {target} have clone dependents.",
+                            action=("Use 'sever-vm-clone' to sever the dependencies first."),
+                        )
                     )
-                )
-        except (subprocess.CalledProcessError, FileNotFoundError):
-            pass
+            except (subprocess.CalledProcessError, FileNotFoundError):
+                pass
 
-    # 2. ZFS holds (snapshots only)
-    if is_snapshot:
+    # 2. ZFS holds (snapshots only; blocks destroy, never pool export)
+    if not for_export and is_snapshot:
         try:
             holds = repo.list_holds(target)
             if holds:
@@ -1635,10 +1990,18 @@ def collect_dataset_busy_reasons(target, repo=None):
 
     # 3. Mounted / open files
     try:
-        mounted = repo.get_property(target, "mounted")
+        if cached_props is not None:
+            mounted = cached_props.get("mounted", "no")
+            mountpoint = cached_props.get("mountpoint", "-")
+        else:
+            mounted = repo.get_property(target, "mounted")
+            mountpoint = repo.get_property(target, "mountpoint") if mounted == "yes" else "-"
         if mounted == "yes":
-            mountpoint = repo.get_property(target, "mountpoint")
-            procs = get_busy_processes(mountpoint)
+            procs = (
+                get_busy_processes(mountpoint)
+                if mountpoint not in ("", "-", "none", "legacy")
+                else []
+            )
             reasons.append(
                 BusyReason(
                     category="mounted",
@@ -1670,109 +2033,141 @@ def collect_dataset_busy_reasons(target, repo=None):
     except (subprocess.CalledProcessError, FileNotFoundError):
         pass
 
-    # 4. Active send / receive
-    try:
-        token = repo.get_property(target, "receive_resume_token")
-        if token and token != "-":
-            reasons.append(
-                BusyReason(
-                    category="receive_token",
-                    dataset=target,
-                    detail="Dataset has an active or interrupted receive (resume token present).",
-                    action="Abort with 'zfs receive -A <dataset>' or allow it to complete.",
-                )
-            )
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        pass
-
-    try:
-        result = subprocess.run(
-            ["pgrep", "-f", f"zfs send.*{target}"],
-            capture_output=True,
-            text=True,
-            errors="replace",
-            check=False,
-        )
-        if result.returncode == 0 and result.stdout.strip():
-            reasons.append(
-                BusyReason(
-                    category="send",
-                    dataset=target,
-                    detail="An active 'zfs send' involving this dataset is running.",
-                    action="Wait for it to complete before destroying.",
-                )
-            )
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        pass
-
-    # 5. iSCSI LUN exposure (zvols only)
-    if vmid_match:
+    # 4. Active send / receive (dormant resume tokens block destroy, not export)
+    if not for_export:
         try:
-            result = subprocess.run(
-                ["targetcli", "/backstores/block", "ls"],
-                capture_output=True,
-                text=True,
-                errors="replace",
-                check=False,
-            )
-            if result.returncode == 0 and f" {bsname} " in result.stdout:
-                lun_info = ""
-                try:
-                    iscsi_out = subprocess.run(
-                        ["targetcli", "/iscsi", "ls"],
-                        capture_output=True,
-                        text=True,
-                        errors="replace",
-                        check=True,
-                    ).stdout
-                    for t in re.findall(r"iqn\.\S+", iscsi_out):
-                        try:
-                            luns = subprocess.run(
-                                ["targetcli", f"/iscsi/{t}/tpg1/luns", "ls"],
-                                capture_output=True,
-                                text=True,
-                                errors="replace",
-                                check=True,
-                            ).stdout
-                            if bsname in luns:
-                                m = re.search(rf"lun(\d+).*?{re.escape(bsname)}", luns)
-                                if m:
-                                    lun_info = f"{t} (LUN {m.group(1)})"
-                                    break
-                        except (subprocess.CalledProcessError, FileNotFoundError):
-                            continue
-                except (subprocess.CalledProcessError, FileNotFoundError):
-                    pass
-
-                if lun_info:
-                    detail = f"Zvol is exposed as an iSCSI LUN on {lun_info}."
-                else:
-                    detail = f"Zvol has an iSCSI backstore ({bsname}) but no LUN mapping."
+            token = repo.get_property(target, "receive_resume_token")
+            if token and token != "-":
                 reasons.append(
                     BusyReason(
-                        category="iscsi",
+                        category="receive_token",
                         dataset=target,
-                        detail=detail,
-                        resolvable=True,
-                        action="Use 'remove-vm-disk' or targetcli to tear down iSCSI first.",
-                        data={"bsname": bsname, "lun_info": lun_info},
+                        detail="Dataset has an active or interrupted receive (resume token present).",
+                        action="Abort with 'zfs receive -A <dataset>' or allow it to complete.",
                     )
                 )
         except (subprocess.CalledProcessError, FileNotFoundError):
             pass
 
-    # 6. Running VM using the zvol
-    if vmid_match:
-        vmid = vmid_match.group(1)
+    if scan_cache is not None:
+        has_send, has_recv = _dataset_active_transfers(target, scan_cache.transfer_cmds)
+    else:
+        has_send = False
+        has_recv = False
         try:
             result = subprocess.run(
-                ["qm", "status", vmid],
+                ["pgrep", "-f", f"zfs send.*{target}"],
                 capture_output=True,
                 text=True,
                 errors="replace",
-                check=True,
+                check=False,
+                timeout=_BUSY_PROBE_TIMEOUT_S,
             )
-            if "running" in result.stdout:
+            has_send = result.returncode == 0 and bool(result.stdout.strip())
+        except (
+            subprocess.CalledProcessError,
+            subprocess.TimeoutExpired,
+            FileNotFoundError,
+            OSError,
+        ):
+            pass
+        try:
+            result = subprocess.run(
+                ["pgrep", "-f", f"zfs (receive|recv).*{target}"],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                check=False,
+                timeout=_BUSY_PROBE_TIMEOUT_S,
+            )
+            has_recv = result.returncode == 0 and bool(result.stdout.strip())
+        except (
+            subprocess.CalledProcessError,
+            subprocess.TimeoutExpired,
+            FileNotFoundError,
+            OSError,
+        ):
+            pass
+
+    if has_send:
+        reasons.append(
+            BusyReason(
+                category="send",
+                dataset=target,
+                detail="An active 'zfs send' involving this dataset is running.",
+                action="Wait for it to complete before proceeding.",
+            )
+        )
+    if has_recv:
+        reasons.append(
+            BusyReason(
+                category="receive",
+                dataset=target,
+                detail="An active 'zfs receive' involving this dataset is running.",
+                action="Wait for it to complete before proceeding.",
+            )
+        )
+
+    # 5. iSCSI LUN exposure (zvols only — matched by backing device path, never basename)
+    is_iscsi_backed = False
+    if not is_snapshot and ds_type != "filesystem":
+        backstores = (
+            scan_cache.backstores_by_dev if scan_cache is not None else _collect_lio_backstores()
+        )
+        matched_bsname = backstores.get(zvol_device_path(target))
+        if matched_bsname:
+            is_iscsi_backed = True
+            if scan_cache is not None:
+                if scan_cache.lun_map is None:
+                    scan_cache.lun_map = _collect_lio_lun_map()
+                lun_info = scan_cache.lun_map.get(matched_bsname, "")
+            else:
+                lun_info = _collect_lio_lun_map().get(matched_bsname, "")
+
+            if lun_info:
+                detail = f"Zvol is exposed as an iSCSI LUN on {lun_info}."
+            else:
+                detail = f"Zvol has an iSCSI backstore ({matched_bsname}) but no LUN mapping."
+            reasons.append(
+                BusyReason(
+                    category="iscsi",
+                    dataset=target,
+                    detail=detail,
+                    resolvable=True,
+                    action="Use 'remove-vm-disk' or targetcli to tear down iSCSI first.",
+                    data={"bsname": matched_bsname, "lun_info": lun_info},
+                )
+            )
+
+    # 6. Running VM using the zvol (verified against qm config when readable)
+    if not is_snapshot and ds_type != "filesystem" and vmid_match:
+        vmid = vmid_match.group(1)
+        if scan_cache is None or scan_cache.qm_available:
+            if scan_cache is not None and vmid in scan_cache.vm_running:
+                vm_is_running = scan_cache.vm_running[vmid]
+            else:
+                vm_is_running = False
+                try:
+                    result = subprocess.run(
+                        ["qm", "status", vmid],
+                        capture_output=True,
+                        text=True,
+                        errors="replace",
+                        check=True,
+                        timeout=_BUSY_PROBE_TIMEOUT_S,
+                    )
+                    vm_is_running = "running" in result.stdout
+                except (
+                    subprocess.CalledProcessError,
+                    subprocess.TimeoutExpired,
+                    FileNotFoundError,
+                    OSError,
+                ):
+                    vm_is_running = False
+                if scan_cache is not None:
+                    scan_cache.vm_running[vmid] = vm_is_running
+
+            if vm_is_running and _vm_uses_dataset(vmid, target, is_iscsi_backed, scan_cache):
                 reasons.append(
                     BusyReason(
                         category="vm",
@@ -1783,19 +2178,29 @@ def collect_dataset_busy_reasons(target, repo=None):
                         data={"vmid": vmid},
                     )
                 )
-        except (subprocess.CalledProcessError, FileNotFoundError):
-            pass
 
     # 7. NFS / SMB shares
-    for prop, label in [("sharenfs", "NFS"), ("sharesmb", "SMB")]:
-        try:
-            value = subprocess.run(
-                ["zfs", "get", "-H", "-o", "value", prop, target],
-                capture_output=True,
-                text=True,
-                errors="replace",
-                check=True,
-            ).stdout.strip()
+    if not is_snapshot and ds_type != "volume":
+        for prop, label in [("sharenfs", "NFS"), ("sharesmb", "SMB")]:
+            if cached_props is not None:
+                value = cached_props.get(prop, "-")
+            else:
+                try:
+                    value = subprocess.run(
+                        ["zfs", "get", "-H", "-o", "value", prop, target],
+                        capture_output=True,
+                        text=True,
+                        errors="replace",
+                        check=True,
+                        timeout=_BUSY_PROBE_TIMEOUT_S,
+                    ).stdout.strip()
+                except (
+                    subprocess.CalledProcessError,
+                    subprocess.TimeoutExpired,
+                    FileNotFoundError,
+                    OSError,
+                ):
+                    value = "-"
             if value and value != "off" and value != "-":
                 reasons.append(
                     BusyReason(
@@ -1807,8 +2212,6 @@ def collect_dataset_busy_reasons(target, repo=None):
                         data={"prop": prop, "value": value},
                     )
                 )
-        except (subprocess.CalledProcessError, FileNotFoundError):
-            pass
 
     return reasons
 

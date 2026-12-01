@@ -132,23 +132,37 @@ test_reapplyholds_apply_tolerates_already_present_tag() {
     printf 'pool/dest@snap1\tkept-tag\n' > "$_in"
 
     # log_msg here is bashinit's real one (the helper re-sources it), so
-    # the assertions read captured stderr, not the test-log file.
+    # the assertions read captured stderr, not the test-log file. The
+    # already-present line is a log_verb line: it stays off the terminal
+    # unless the gate is opened, so the run below opens it at VERB.
     local _err
     _err="$_mock_zfs_state_dir/apply_present.err"
-    reapplyholds_apply "pool/dest" "$_in" 2>"$_err"
+    ZFSUTILITIES_MSG_LEVEL=VERB reapplyholds_apply "pool/dest" "$_in" 2>"$_err"
     local rc=$?
     assert_rc 0 "$rc"
 
     assert_contains "${_mock_zfs_holds[pool/dest@snap1]}" "kept-tag"
     local log
     log=$(cat "$_err")
-    assert_contains "$log" "Hold kept-tag already present on pool/dest@snap1"
+    assert_contains "$log" "VERB: Hold kept-tag already present on pool/dest@snap1"
     assert_contains "$log" "Reapplied 0 holds on pool/dest (1 already present, 0 skipped)"
     if [[ "$log" == *"Failed to apply hold"* ]]; then
         test_fail "An already-present tag must not WARN"
     else
         test_pass
     fi
+
+    # With no gate set (the cron default) the VERB line stays off the
+    # terminal; the INFO summary still reports the hold as present.
+    local _quiet
+    _quiet="$_mock_zfs_state_dir/apply_present.quiet"
+    reapplyholds_apply "pool/dest" "$_in" 2>"$_quiet"
+    local _quiet_log
+    _quiet_log=$(cat "$_quiet")
+    if [[ "$_quiet_log" == *"already present on pool/dest@snap1"* ]]; then
+        test_fail "VERB already-present line leaked to the default terminal: $_quiet_log"
+    fi
+    assert_contains "$_quiet_log" "Reapplied 0 holds on pool/dest (1 already present, 0 skipped)"
 }
 
 test_reapplyholds_apply_warns_on_genuine_failure() {

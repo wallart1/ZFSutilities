@@ -715,7 +715,7 @@ zfs_migrate_dataset_pin() {
         [[ "$value" == "-" || "$source" == "local" ]] && continue
         if ! outcome=$(zfs set "$prop=$value" "$dest" 2>&1); then
             if [[ "$outcome" == *"does not apply to datasets of this type"* ]]; then
-                log_msg "VERB: $prop does not apply to $dest; not carried."
+                log_verb "$prop does not apply to $dest; not carried."
                 continue
             fi
             log_msg "FATAL: Could not carry $prop=$value onto $dest — $outcome"

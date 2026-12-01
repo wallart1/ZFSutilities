@@ -1995,6 +1995,49 @@ test_guest_ip_skips_p2p_pair() {
     test_pass
 }
 
+test_survey_rc_wildcard_profile() {
+    test_start "_survey_rc_for honors *=N wildcard when no profile key matches"
+    local root run out
+    root="$(make_itf_root "$tmp_root/root_rcwild")"
+    run="$tmp_root/run_rcwild"; mkdir -p "$run"
+    out="$(_source_survey "$root" "$run" '
+        echo "wild=$(_survey_rc_for "*=0" "decline")"
+        echo "exact=$(_survey_rc_for "*=0;;invalid=1" "invalid")"
+        echo "fallback=$(_survey_rc_for "*=0;;invalid=1" "cancel")"
+    ')"
+    assert_contains "$out" "wild=0"
+    assert_contains "$out" "exact=1"
+    assert_contains "$out" "fallback=0"
+    test_pass
+}
+
+test_restart_iscsi_waits_for_compute_ssh() {
+    test_start "cli-restart-iscsi-services waits for compute-guest SSH before returning"
+    local root run out
+    root="$(make_itf_root "$tmp_root/root_iscsi_wait")"
+    run="$tmp_root/run_iscsi_wait"; mkdir -p "$run"
+    printf 'base 9002 10.0.0.99\n' > "$run/guest-compute.txt"
+    out="$(_source_survey "$root" "$run" '
+        WAIT_CALLS=""
+        itf_guest_exec_feed() {
+            printf "INFO: Cancelled.\n"
+            return 0
+        }
+        itf_wait_ssh() {
+            WAIT_CALLS+="$1:$2 "
+            return 0
+        }
+        itf_survey_run_cli_item 10.0.0.1 cli-restart-iscsi-services restart-iscsi-services \
+            deep "restart-iscsi-services" "decline" "decline=0" "decline=n\n" "INFO|FATAL" \
+            "decline" "storage" "-"
+        itf_survey_run_cli_item 10.0.0.1 cli-zfsholds zfsholds \
+            deep "zfsholds zfstest1" "-" "*=0" "-" "INFO" "accept" "storage" "-"
+        echo "WAIT_CALLS=$WAIT_CALLS"
+    ')"
+    assert_contains "$out" "WAIT_CALLS=10.0.0.99:90"
+    test_pass
+}
+
 test_select_new_creates_archive_and_half_sample
 test_select_new_deterministic
 test_select_replay_reproduces_the_list
@@ -2036,6 +2079,8 @@ test_site_pair_render_shapes
 test_full_function_stage_gating
 test_full_function_zfscleanup_verdict
 test_full_function_zfsdailybackup_verdict
+test_survey_rc_wildcard_profile
+test_restart_iscsi_waits_for_compute_ssh
 
 rm -rf "$tmp_root"
 teardown_test_env

@@ -1818,6 +1818,36 @@ test_full_copy_keeps_dest_lock_in_dryrun
 test_full_copy_releases_locks_on_zfsdelfs_failure
 test_two_step_full_copy_multiple_snaps
 test_two_step_full_copy_single_snap
+test_missing_proxmox_tools_uses_log_debug() {
+    test_start "check_running_vms_or_skip routes missing-Proxmox-tools message through log_debug"
+    local repo_root quiet_out debug_out
+    repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+    quiet_out=$(
+        unset ZFSUTILITIES_MSG_LEVEL
+        builtin source "$repo_root/bin/bashinit"
+        checkrunningvms() { return 2; }
+        local _fn
+        _fn=$(sed -n '/^    check_running_vms_or_skip()/,/^    }/p' "$repo_root/bin/zfs-send-receive")
+        eval "$_fn"
+        check_running_vms_or_skip "dest/ds" 2>&1
+    )
+    debug_out=$(
+        export ZFSUTILITIES_MSG_LEVEL=DEBUG
+        builtin source "$repo_root/bin/bashinit"
+        checkrunningvms() { return 2; }
+        local _fn
+        _fn=$(sed -n '/^    check_running_vms_or_skip()/,/^    }/p' "$repo_root/bin/zfs-send-receive")
+        eval "$_fn"
+        check_running_vms_or_skip "dest/ds" 2>&1
+    )
+    if [[ "$quiet_out" == *"DEBUG:"* ]]; then
+        test_fail "DEBUG line leaked to default stderr: $quiet_out"
+        return
+    fi
+    assert_contains "$debug_out" "DEBUG: Proxmox tools not available"
+}
+
 test_two_step_full_copy_oldest_common_snap
+test_missing_proxmox_tools_uses_log_debug
 
 test_summary
