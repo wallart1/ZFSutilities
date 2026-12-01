@@ -249,11 +249,23 @@ An enclosure cap applies even when the operation itself has no rate
 configured. With no cap configured, every transfer behaves exactly as it
 did before caps existed.
 
+Backup pull steps (rsync) follow the same rule. A pull consults the caps of
+the pools its local endpoints sit on — the destination of a pull, the source
+of a push — and the pacer enforces the result inside rsync's connection, in
+both directions. See
+[Daily Backup — Rate Limiting Pull Steps](daily-backup.md#rate-limiting-pull-steps).
+
 Known limitations:
 
 - **ZFSutilities does not have a way to control the absolute I/O rate to any
   device.** These limits control only the rate at which ZFSutilities scripts
   issue I/Os at the program level.
+- **An rsync step between two other hosts is not paced.** When both endpoints
+  sit on remote hosts, this host only starts rsync on the source host and
+  carries none of the data. rsync's own `--bwlimit` applies there. That
+  limiter keeps an average rate with block-sized writes, so short bursts
+  above the limit can occur, and it cannot pace below 1 KiB/s. The session log
+  names such a step.
 - **Scrubs, resilvers, and destroys are monitored only.** Their I/O is
   kernel-driven on OpenZFS and cannot be throttled from userland; scrubs
   keep their `ionice -c3` idle-class priority and the pause controls. The

@@ -76,6 +76,57 @@ class NullSink:
         pass
 
 
+class PieceSrc:
+    """Source yielding queued pieces through read1, logging each read request.
+
+    Pieces come back whole whatever the requested size, the way a pipe read
+    returns only what has arrived. An optional clock stall precedes a piece.
+    """
+
+    def __init__(self, pieces, events, clock=None, stalls=None):
+        self.pieces = list(pieces)
+        self.events = events
+        self.clock = clock
+        self.stalls = stalls or {}
+
+    def read1(self, size):
+        self.events.append(("read", size))
+        if not self.pieces:
+            return b""
+        if self.clock is not None and len(self.pieces) in self.stalls:
+            self.clock.stall(self.stalls[len(self.pieces)])
+        data = self.pieces.pop(0)
+        self.events.append(("piece", len(data)))
+        return data
+
+
+class RecordingSink:
+    """Sink logging each write; optionally charging time per byte written.
+
+    *after_write*, when given, is called with the sink after every write —
+    a hook for invariant checks at each point of the schedule.
+    """
+
+    def __init__(self, events, clock=None, cost_ratio=0.0, rate=1, after_write=None):
+        self.events = events
+        self.clock = clock
+        self.cost_ratio = cost_ratio
+        self.rate = rate
+        self.after_write = after_write
+        self.bytes = 0
+
+    def write(self, data):
+        self.events.append(("write", len(data)))
+        self.bytes += len(data)
+        if self.clock is not None:
+            self.clock.now += len(data) / self.rate * self.cost_ratio
+        if self.after_write is not None:
+            self.after_write(self)
+
+    def flush(self):
+        pass
+
+
 class TestParseRate(unittest.TestCase):
     def setUp(self):
         self.pacer = load_pacer()
@@ -142,6 +193,109 @@ class TestPacedCopy(unittest.TestCase):
         self.assertEqual(sink.bytes, 3 * 4 * 1024**2)
         self.assertEqual(len(clock.sleeps), 2)  # chunk 2 spent 5s: no sleep
         self.assertGreater(clock.sleeps[1], budget * 0.9)
+
+
+class TestRelayPacing(unittest.TestCase):
+    """The transparent-relay contract that lets the pacer sit in rsync's path."""
+
+    KIB = 1024
+    MIB = 1024**2
+
+    def setUp(self):
+        self.pacer = load_pacer()
+        self.clock = FakeClock()
+        self.pacer._monotonic = self.clock.monotonic
+        self.pacer._sleep = self.clock.sleep
+        self.events = []
+
+    def _relay(self, pieces, rate, cost_ratio=0.0, stalls=None):
+        src = PieceSrc(pieces, self.events, clock=self.clock, stalls=stalls)
+        sink = RecordingSink(self.events, clock=self.clock, cost_ratio=cost_ratio, rate=rate)
+        self.pacer.paced_copy(src, sink, rate)
+        return sink
+
+    def test_small_message_goes_out_before_the_next_read(self):
+        # Each piece is written as soon as it is read; nothing waits for a
+        # full chunk. 100 bytes at 1 MiB/s cost 95 us, under MIN_SLEEP, so a
+        # run of small messages never sleeps at all.
+        sink = self._relay([b"a" * 100, b"b" * 100, b"c" * 100], self.MIB)
+        self.assertEqual(
+            self.events,
+            [
+                ("read", 64 * self.KIB),
+                ("piece", 100),
+                ("write", 100),
+                ("read", 64 * self.KIB),
+                ("piece", 100),
+                ("write", 100),
+                ("read", 64 * self.KIB),
+                ("piece", 100),
+                ("write", 100),
+                ("read", 64 * self.KIB),
+            ],
+        )
+        self.assertEqual(sink.bytes, 300)
+        self.assertEqual(self.clock.sleeps, [])
+
+    def test_read_requests_never_exceed_one_pipe_buffer(self):
+        # 8 GiB/s paces in 16 MiB chunks, but a read still asks for 64 KiB:
+        # larger requests cost a fresh allocation of that size per read.
+        self._relay([b"x" * 65536] * 3, 8 * 1024**3)
+        requested = [size for kind, size in self.events if kind == "read"]
+        self.assertEqual(requested, [64 * self.KIB] * 4)  # three pieces + EOF
+
+    def test_each_read_is_charged_its_own_bytes(self):
+        # 48 pipe-sized reads at 100 MiB/s cost 0.625 ms each: too little to
+        # sleep on alone, so the lead accumulates and is slept off in
+        # installments of at least MIN_SLEEP. Total sleep = the bytes' cost
+        # minus whatever lead is still owed at the end.
+        self._relay([b"x" * 65536] * 48, 100 * self.MIB)
+        total_cost = 48 * 65536 / (100 * self.MIB)
+        slept = sum(self.clock.sleeps)
+        self.assertGreaterEqual(len(self.clock.sleeps), 3)
+        self.assertLessEqual(len(self.clock.sleeps), 6)
+        for duration in self.clock.sleeps:
+            self.assertGreaterEqual(duration, self.pacer.MIN_SLEEP)
+        self.assertGreater(slept, total_cost - 0.006)
+        self.assertLessEqual(slept, total_cost + 1e-9)  # float sum of 48 reads
+
+    def test_two_chunk_bound_holds_under_variable_reads_and_stalls(self):
+        # Whatever the read sizes and whenever the source stalls, bytes
+        # written never exceed rate x elapsed + two chunks.
+        import random
+
+        rng = random.Random(20261130)
+        pieces = [b"x" * rng.randint(1, 65536) for _ in range(400)]
+        stalls = {len(pieces) - n: rng.uniform(0.0, 0.3) for n in (5, 60, 150, 260)}
+        for rate in (self.MIB, 100 * self.MIB, 8 * 1024**3):
+            with self.subTest(rate=rate):
+                self.clock.now = 1000.0
+                self.clock.sleeps = []
+                self.events = []
+                chunk = self.pacer.chunk_size_for(rate)
+                started = self.clock.now
+
+                def check_bound(sink, started=started, rate=rate, chunk=chunk):
+                    self.assertLessEqual(sink.bytes, rate * (self.clock.now - started) + 2 * chunk)
+
+                sink = RecordingSink(
+                    self.events,
+                    clock=self.clock,
+                    cost_ratio=0.1,
+                    rate=rate,
+                    after_write=check_bound,
+                )
+                src = PieceSrc(pieces, self.events, clock=self.clock, stalls=stalls)
+                self.pacer.paced_copy(src, sink, rate)
+                self.assertEqual(sink.bytes, sum(len(p) for p in pieces))
+
+    def test_source_without_read1_still_works(self):
+        # Plain file-like objects expose only read(); the relay falls back.
+        src = ChunkSrc([1000, 1000])
+        src.clock = self.clock
+        sink = RecordingSink(self.events, clock=self.clock)
+        self.pacer.paced_copy(src, sink, self.MIB)
+        self.assertEqual(sink.bytes, 2000)
 
 
 class TestCli(unittest.TestCase):
@@ -212,6 +366,27 @@ class TestCli(unittest.TestCase):
             ["bash", "-c", script], capture_output=True, timeout=15, check=False
         )
         self.assertEqual(result.returncode, 141)
+
+    def test_small_message_on_an_open_pipe_is_forwarded(self):
+        # The relay property end to end: bytes go out while the pipe stays
+        # open. (A loop that reads a full chunk before writing would hold
+        # these five bytes until EOF — and deadlock a request/response peer.)
+        import select
+
+        proc = subprocess.Popen(
+            [sys.executable, str(PACER_PATH), "1K"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+        )
+        try:
+            proc.stdin.write(b"hello")
+            proc.stdin.flush()
+            ready, _, _ = select.select([proc.stdout], [], [], 2.0)
+            self.assertTrue(ready, "five bytes were not forwarded within 2 s")
+            self.assertEqual(os.read(proc.stdout.fileno(), 16), b"hello")
+        finally:
+            proc.stdin.close()
+            self.assertEqual(proc.wait(timeout=10), 0)
 
 
 if __name__ == "__main__":

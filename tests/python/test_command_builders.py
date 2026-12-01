@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 REPO_ROOT = os.path.realpath(os.path.join(os.path.dirname(__file__), "../.."))
 PYTHON_SRC = os.path.join(REPO_ROOT, "python")
@@ -65,7 +65,98 @@ class TestParseRsyncEndpoint(unittest.TestCase):
         self.assertEqual(path, "/mnt/backup")
 
 
+class TestRsyncBwlimit(unittest.TestCase):
+    """rsync_bwlimit: the pacer grammar translated into rsync's --bwlimit."""
+
+    def test_empty_rate_adds_no_limit(self):
+        for text in ("", "   ", None):
+            with self.subTest(text=text):
+                self.assertEqual(command_builders.rsync_bwlimit(text), "")
+
+    def test_rates_are_re_emitted_in_whole_kib(self):
+        # rsync forwards --bwlimit to the remote side as a whole KiB/s count,
+        # so the translation speaks that unit too; suffix rates keep size.
+        cases = {
+            "1K": "--bwlimit=1K",
+            "500KiB": "--bwlimit=500K",
+            "100M": "--bwlimit=102400K",
+            "150M": "--bwlimit=153600K",
+            "1G": "--bwlimit=1048576K",
+            "1T": "--bwlimit=1073741824K",
+        }
+        for rate, argument in cases.items():
+            with self.subTest(rate=rate):
+                self.assertEqual(command_builders.rsync_bwlimit(rate), argument)
+
+    def test_bare_digits_stay_bytes_per_second(self):
+        # Bare digits are bytes/s in the pacer grammar; handed to rsync raw
+        # they would be read as KiB/s (4096 -> 4 MiB/s instead of 4 KiB/s).
+        self.assertEqual(command_builders.rsync_bwlimit("4096"), "--bwlimit=4K")
+        self.assertEqual(command_builders.rsync_bwlimit("1024"), "--bwlimit=1K")
+
+    def test_b_suffix_stays_1024_based(self):
+        # "100MB" is 1024-based here; rsync would read the raw string as
+        # 1000-based (97656 KiB/s), ~5% slower than the configured rate.
+        self.assertEqual(command_builders.rsync_bwlimit("100MB"), "--bwlimit=102400K")
+        self.assertEqual(command_builders.rsync_bwlimit("100MiB"), "--bwlimit=102400K")
+
+    def test_surrounding_space_and_case_are_tolerated(self):
+        self.assertEqual(command_builders.rsync_bwlimit("  200m  "), "--bwlimit=204800K")
+
+    def test_sub_kib_rates_are_floored_never_rounded_up(self):
+        # 1500 B/s -> 1 KiB/s: a pull never runs above the configured rate.
+        self.assertEqual(command_builders.rsync_bwlimit("1500"), "--bwlimit=1K")
+
+    def test_below_rsync_minimum_runs_at_the_minimum(self):
+        for rate in ("1", "511", "512", "600", "1023"):
+            with self.subTest(rate=rate):
+                self.assertEqual(command_builders.rsync_bwlimit(rate), "--bwlimit=1K")
+
+    def test_above_rsync_ceiling_is_clamped_to_it(self):
+        # rsync forwards a KiB count above 2^31-1 as a negative limit or
+        # drops the option; the ceiling itself is ~2 TiB/s.
+        for rate in ("2T", "2E", "1P"):
+            with self.subTest(rate=rate):
+                self.assertEqual(command_builders.rsync_bwlimit(rate), "--bwlimit=2147483647K")
+
+    def test_invalid_grammar_is_refused(self):
+        # Zero included: rsync reads 0 as "no limit".
+        for rate in ("0", "00", "10oM", "MB", "1.5m", "abc", "-5", "1EiB/s"):
+            with self.subTest(rate=rate):
+                with self.assertRaises(ValueError):
+                    command_builders.rsync_bwlimit(rate)
+
+
+# Every command shape build_rsync_command can produce: (source, dest,
+# remote log path). A rate reaches whichever command line this host builds.
+RSYNC_SHAPES = (
+    ("remote:/src", "/dst", None),  # plain pull
+    ("remote:/src", "/dst", "/var/log/zfsutilities/rsync-pull.log"),  # log-wrapped pull
+    ("/src", "/dst", None),  # plain local copy
+    ("/src", "/dst", "/var/log/zfsutilities/rsync-pull.log"),  # log-wrapped local
+    ("/src", "remote:/dst", None),  # push
+    ("srchost:/src", "dsthost:/dst", None),  # rsync run on the source host
+)
+
+# A machine-independent stand-in for lib/rsync-paced-rsh (tests patch it).
+HELPER = "/LIB/rsync-paced-rsh"
+PACED = f"--rsh={HELPER} 100M"
+PACED_LOCAL = f"--rsh={HELPER} --local 100M"
+
+
+def _log_message(line):
+    """Strip the ``file:line: `` location prefix log_msg puts on each line."""
+    return line.split(": ", 1)[-1]
+
+
 class TestBuildRsyncCommand(unittest.TestCase):
+    def setUp(self):
+        # The paced transport's helper, pinned to a fixed path so command
+        # assertions stay machine-independent.
+        patcher = patch.object(command_builders, "paced_rsh_path", return_value=HELPER)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_local_rsync(self):
         step = command_builders.build_rsync_command("/src", "/dst")
         self.assertIsInstance(step, BashStep)
@@ -231,6 +322,81 @@ class TestBuildRsyncCommand(unittest.TestCase):
         user_idx = step.command.index("--exclude=*.tmp")
         self.assertLess(gvfs_idx, user_idx)
         self.assertLess(cache_idx, user_idx)
+
+    def test_rate_limit_puts_the_pacer_in_the_transport(self):
+        step = command_builders.build_rsync_command("remote:/src", "/dst", rate_limit="100M")
+        self.assertEqual(step.command[:5], ["rsync", "--delete", "--progress", "-rav", PACED])
+        self.assertEqual(step.command[5], "--exclude=**/.gvfs/")
+
+    def test_rate_limit_reaches_every_command_shape(self):
+        # Every shape this host streams carries the paced transport; only the
+        # remote-to-remote shape (rsync runs on the source host) keeps rsync's
+        # own limiter.
+        for source, dest, remote_log_path in RSYNC_SHAPES:
+            label = f"{source} -> {dest} log={bool(remote_log_path)}"
+            with self.subTest(shape=label):
+                step = command_builders.build_rsync_command(
+                    source, dest, remote_log_path=remote_log_path, rate_limit="100M"
+                )
+                text = " ".join(step.command)
+                if ":" in source and ":" in dest:
+                    self.assertEqual(text.count("--bwlimit=102400K"), 1)
+                    self.assertNotIn("--rsh=", text)
+                else:
+                    # A local copy takes the helper's --local transport.
+                    option = PACED_LOCAL if ":" not in source and ":" not in dest else PACED
+                    self.assertEqual(text.count(option), 1)
+                    self.assertNotIn("--bwlimit", text)
+                    self.assertLess(text.index(option), text.index("--exclude="))
+
+    def test_local_copy_goes_through_the_local_transport(self):
+        # rsync has no transport hook for a local copy, so the step is
+        # presented remote-style: a localhost destination, and --whole-file,
+        # which keeps the copy rsync makes between local paths.
+        log = "/var/log/zfsutilities/rsync-pull.log"
+        plain = command_builders.build_rsync_command("/src", "/dst", rate_limit="100M")
+        wrapped = command_builders.build_rsync_command(
+            "/src", "/dst", remote_log_path=log, rate_limit="100M"
+        )
+        self.assertEqual(plain.command[-2:], ["/src", "localhost:/dst"])
+        self.assertIn("--whole-file", plain.command)
+        self.assertIn(PACED_LOCAL, plain.command)
+        self.assertIn("'" + PACED_LOCAL + "'", wrapped.command[2])
+        self.assertIn(" /src localhost:/dst ", wrapped.command[2])
+        self.assertIn("--whole-file", wrapped.command[2])
+
+    def test_no_rate_limit_adds_no_transport_or_bwlimit(self):
+        # Unset, empty, and blank all mean "no limit" — and no transport.
+        for source, dest, remote_log_path in RSYNC_SHAPES:
+            for kwargs in ({}, {"rate_limit": ""}, {"rate_limit": "   "}):
+                label = f"{source} -> {dest} {kwargs}"
+                with self.subTest(shape=label):
+                    step = command_builders.build_rsync_command(
+                        source, dest, remote_log_path=remote_log_path, **kwargs
+                    )
+                    text = " ".join(step.command)
+                    self.assertNotIn("--bwlimit", text)
+                    self.assertNotIn("--rsh=", text)
+                    self.assertNotIn("localhost:", text)
+                    self.assertNotIn("--whole-file", text)
+
+    def test_missing_helper_fails_the_build_loudly(self):
+        # Never silently unlimited: a paced shape cannot be built without
+        # the helper, while the shape that never uses it still builds.
+        with patch.object(command_builders, "paced_rsh_path", return_value=None):
+            with self.assertRaises(RuntimeError):
+                command_builders.build_rsync_command("/src", "/dst", rate_limit="100M")
+            step = command_builders.build_rsync_command("a:/src", "b:/dst", rate_limit="100M")
+        self.assertIn("--bwlimit=102400K", step.command[2])
+
+    def test_helper_path_needing_quotes_is_quoted_for_rsync(self):
+        # rsync splits the --rsh string shell-style, so single quotes hold
+        # a path with spaces or parentheses together as one word.
+        helper = "/opt/lib (x)/rsync-paced-rsh"
+        with patch.object(command_builders, "paced_rsh_path", return_value=helper):
+            step = command_builders.build_rsync_command("/src", "/dst", rate_limit="100M")
+        option = next(arg for arg in step.command if arg.startswith("--rsh="))
+        self.assertEqual(option, "--rsh='/opt/lib (x)/rsync-paced-rsh' --local 100M")
 
 
 class TestRsyncLogWrapperBehavior(unittest.TestCase):
@@ -678,8 +844,190 @@ class TestPrepareRsyncDestination(unittest.TestCase):
             with mock_subprocess() as m:
                 self._fake_mount_rows(m, [("tank", "/elsewhere", "yes")])
                 ok = command_builders.prepare_rsync_destination("/etc/", dest, False)
-            self.assertTrue(ok)
-            self.assertFalse(os.path.isdir(dest))
+                self.assertTrue(ok)
+                self.assertFalse(os.path.isdir(dest))
+
+
+class TestResolveRsyncRate(unittest.TestCase):
+    """resolve_rsync_rate: the lower of the activity rate and enclosure caps."""
+
+    PULL = ("remote:/src", "/tank/dst")
+    BETWEEN = ("srchost:/src", "dsthost:/dst")  # rsync runs on the source host
+    AVERAGE = "INFO: Step streams between other hosts; rsync's average limiter applies the rate"
+
+    def setUp(self):
+        patcher = patch.object(command_builders, "paced_rsh_path", return_value=HELPER)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _resolve(self, source, dest, activity_rate, effective, pools_on=None):
+        """Resolve with a fake pool lookup and a fake resolver seam.
+
+        *pools_on* maps a local endpoint path to its pool (a path missing
+        from it is off ZFS); *effective* is what the resolver seam answers.
+        Returns (rate, logged messages, repository mock).
+        """
+        repository = MagicMock()
+        repository.effective_transfer_rate.side_effect = lambda pools, rate: effective
+        pools_on = pools_on if pools_on is not None else {"/tank/dst": "tank"}
+        with patch.object(
+            command_builders, "pool_covering_path", side_effect=lambda p: pools_on.get(p)
+        ):
+            with capture_logs() as logs:
+                rate = command_builders.resolve_rsync_rate(source, dest, activity_rate, repository)
+        return rate, [_log_message(msg) for msg in logs], repository
+
+    def test_pull_resolves_against_the_destination_pool(self):
+        rate, logs, repository = self._resolve(*self.PULL, "100M", "100M")
+        self.assertEqual(rate, "100M")
+        repository.effective_transfer_rate.assert_called_once_with(["tank"], "100M")
+        self.assertEqual(logs, [])
+
+    def test_push_resolves_against_the_source_pool(self):
+        _rate, _logs, repository = self._resolve(
+            "/tank/src", "remote:/dst", "100M", "100M", {"/tank/src": "tank"}
+        )
+        repository.effective_transfer_rate.assert_called_once_with(["tank"], "100M")
+
+    def test_local_copy_resolves_against_both_pools(self):
+        pools_on = {"/tank/src": "tank", "/fivebays/dst": "fivebays"}
+        _rate, _logs, repository = self._resolve(
+            "/tank/src", "/fivebays/dst", "100M", "100M", pools_on
+        )
+        repository.effective_transfer_rate.assert_called_once_with(["tank", "fivebays"], "100M")
+
+    def test_same_pool_on_both_ends_is_listed_once(self):
+        pools_on = {"/tank/src": "tank", "/tank/dst": "tank"}
+        _rate, _logs, repository = self._resolve("/tank/src", "/tank/dst", "100M", "100M", pools_on)
+        repository.effective_transfer_rate.assert_called_once_with(["tank"], "100M")
+
+    def test_remote_to_remote_touches_no_local_pool(self):
+        # Caps apply on the node that streams the data; this node only
+        # starts the job, so the activity rate stands alone — carried by
+        # rsync's own limiter, which the session log names.
+        rate, logs, repository = self._resolve(*self.BETWEEN, "100M", "60M")
+        self.assertEqual(rate, "100M")
+        repository.effective_transfer_rate.assert_not_called()
+        self.assertEqual(logs, [f"{self.AVERAGE} 100M (srchost:/src -> dsthost:/dst)"])
+
+    def test_endpoint_off_zfs_touches_no_pool(self):
+        rate, _logs, repository = self._resolve(*self.PULL, "100M", "60M", pools_on={})
+        self.assertEqual(rate, "100M")
+        repository.effective_transfer_rate.assert_not_called()
+
+    def test_enclosure_cap_tightens_the_rate_and_is_logged(self):
+        rate, logs, _repository = self._resolve(*self.PULL, "100M", "60M")
+        self.assertEqual(rate, "60M")
+        self.assertEqual(logs, ["INFO: Enclosure rate cap applied: 60M (remote:/src -> /tank/dst)"])
+
+    def test_cap_applies_with_no_activity_rate(self):
+        rate, logs, repository = self._resolve(*self.PULL, "", "175M")
+        repository.effective_transfer_rate.assert_called_once_with(["tank"], "")
+        self.assertEqual(rate, "175M")
+        self.assertEqual(
+            logs, ["INFO: Enclosure rate cap applied: 175M (remote:/src -> /tank/dst)"]
+        )
+
+    def test_looser_cap_leaves_nothing_to_announce(self):
+        rate, logs, _repository = self._resolve(*self.PULL, "100M", "100M")
+        self.assertEqual(rate, "100M")
+        self.assertEqual(logs, [])
+
+    def test_resolver_failure_fails_open_to_the_activity_rate(self):
+        # The real seam logs its own WARN and hands back the activity rate;
+        # the step then runs at that rate with no cap line of its own.
+        rate, logs, _repository = self._resolve(*self.PULL, "100M", "100M")
+        self.assertEqual(rate, "100M")
+        self.assertEqual(logs, [])
+
+    def test_surrounding_space_is_stripped_before_resolving(self):
+        rate, _logs, repository = self._resolve(*self.PULL, " 100M ", "60M")
+        repository.effective_transfer_rate.assert_called_once_with(["tank"], "100M")
+        self.assertEqual(rate, "60M")
+
+    def test_sub_minimum_rate_is_honored_exactly_by_a_paced_step(self):
+        # The pacer has no floor: 600 bytes/s is paced as typed, with nothing
+        # to announce, and the command carries the paced transport.
+        rate, logs, _repository = self._resolve(*self.PULL, "600", "600")
+        self.assertEqual(rate, "600")
+        self.assertEqual(logs, [])
+        step = command_builders.build_rsync_command(*self.PULL, rate_limit=rate)
+        self.assertIn("--rsh=/LIB/rsync-paced-rsh 600", step.command)
+        self.assertNotIn("--bwlimit", " ".join(step.command))
+
+    def test_paced_sub_minimum_cap_rate_gets_the_cap_line_only(self):
+        _rate, logs, _repository = self._resolve(*self.PULL, "600", "500")
+        self.assertEqual(
+            logs,
+            ["INFO: Enclosure rate cap applied: 500 (remote:/src -> /tank/dst)"],
+        )
+
+    def test_remote_to_remote_ceiling_clamp_is_logged(self):
+        # rsync's own limiter, with its bounds, survives only here.
+        rate, logs, _repository = self._resolve(*self.BETWEEN, "2E", "2E")
+        self.assertEqual(
+            logs,
+            [
+                f"{self.AVERAGE} 2E (srchost:/src -> dsthost:/dst)",
+                (
+                    "INFO: Rate limit '2E' is above rsync's 2T ceiling; pulling at 2147483647K "
+                    "(srchost:/src -> dsthost:/dst)"
+                ),
+            ],
+        )
+        step = command_builders.build_rsync_command(*self.BETWEEN, rate_limit=rate)
+        self.assertIn("--bwlimit=2147483647K", step.command[2])
+
+    def test_remote_to_remote_floor_is_logged(self):
+        rate, logs, _repository = self._resolve(*self.BETWEEN, "600", "600")
+        self.assertEqual(
+            logs,
+            [
+                f"{self.AVERAGE} 600 (srchost:/src -> dsthost:/dst)",
+                (
+                    "INFO: Rate limit '600' is below rsync's 1K minimum; pulling at 1K "
+                    "(srchost:/src -> dsthost:/dst)"
+                ),
+            ],
+        )
+        step = command_builders.build_rsync_command(*self.BETWEEN, rate_limit=rate)
+        self.assertIn("--bwlimit=1K", step.command[2])
+
+    def test_missing_helper_skips_the_step_with_a_warning(self):
+        # A limited step never runs silently unlimited.
+        with patch.object(command_builders, "paced_rsh_path", return_value=None):
+            rate, logs, _repository = self._resolve(*self.PULL, "100M", "100M")
+            between_rate, _logs, _repository = self._resolve(*self.BETWEEN, "100M", "100M")
+        self.assertIsNone(rate)
+        self.assertEqual(
+            logs,
+            [
+                (
+                    "WARN: Skipping remote:/src -> /tank/dst: rate limit set but "
+                    "lib/rsync-paced-rsh was not found"
+                )
+            ],
+        )
+        # The shape that never uses the helper is untouched.
+        self.assertEqual(between_rate, "100M")
+
+    def test_invalid_rate_skips_the_step_with_a_warning(self):
+        # Never handed to rsync: an unparsable value fails the step there,
+        # and 0 would mean "no limit".
+        for bad in ("10oM", "0"):
+            with self.subTest(rate=bad):
+                rate, logs, repository = self._resolve(*self.PULL, bad, bad)
+                self.assertIsNone(rate)
+                self.assertEqual(
+                    logs,
+                    [
+                        (
+                            f"WARN: Skipping remote:/src -> /tank/dst: invalid rate limit {bad!r} "
+                            "— use a rate value such as 100M"
+                        )
+                    ],
+                )
+                repository.effective_transfer_rate.assert_not_called()
 
 
 if __name__ == "__main__":

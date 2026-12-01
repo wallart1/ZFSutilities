@@ -1240,6 +1240,73 @@ test_recipe_vmdisk_flows() {
     test_pass
 }
 
+test_recipe_backup_settings() {
+    test_start "backup-settings recipe: real pool write, mode contract, --list, convergence"
+    local root run out
+    root="$(make_itf_root "$tmp_root/root29")"
+    run="$tmp_root/run29"; mkdir -p "$run"
+    # The happy guest: every online pool receives the entry with its
+    # modes intact, --list prints the rows, the created dataset goes.
+    out="$(_source_survey "$root" "$run" '
+        EXECS=""
+        itf_guest_exec() {
+            EXECS+="$2|"
+            echo "INFO:   ✓ Settings backup written to zfstest1/settings-backups/20261130T120000"
+            echo "INFO:   ✓ Settings backup written to 2 pool(s)"
+            echo "backup-settings-rc=0"
+            echo "20261130T120000|zfstest1|4"
+            echo "list-rc=0"
+            echo "entry zfstest1 config=600 profile=664 manifest=yes"
+            echo "entry zfstest2 config=600 profile=664 manifest=yes"
+            echo "entry zfstest3 OFFLINE"
+            echo "destroyed zfstest1/zfsutilities"
+            return 0
+        }
+        survey_recipe_backup_settings 10.0.0.1 cli-backup-settings accept "'"$run"'/bs.log"
+        echo "steps=$_steps"
+        echo "execs=$EXECS"
+    ')"
+    assert_contains "$out" "pass:item cli-backup-settings"
+    printf '%s\n' "$out" | grep -qF "./bin/backup-settings --list" \
+        || { test_fail "recipe never listed the backups"; return; }
+    printf '%s\n' "$out" | grep -qF "zfs destroy -r" \
+        || { test_fail "recipe never converges the dataset it created"; return; }
+    printf '%s\n' "$out" | grep -qF "chmod 600" \
+        || { test_fail "recipe never seeds a 0600 config for the mode check"; return; }
+
+    # A failed pool write fails the item with the step named.
+    out="$(_source_survey "$root" "$run" '
+        itf_guest_exec() {
+            echo "WARN: Could not copy settings onto pool zfstest1 — skipped"
+            echo "backup-settings-rc=1"
+            echo "list-rc=0"
+            echo "entry zfstest1 MISSING"
+            return 0
+        }
+        survey_recipe_backup_settings 10.0.0.1 cli-backup-settings accept "'"$run"'/bs2.log"
+        echo "steps=$_steps"
+    ')"
+    assert_contains "$out" "fail:item cli-backup-settings"
+    assert_contains "$out" "did not exit 0"
+
+    # An entry whose config lost its 0600 on the pool fails the mode check.
+    out="$(_source_survey "$root" "$run" '
+        itf_guest_exec() {
+            echo "INFO:   ✓ Settings backup written to 1 pool(s)"
+            echo "backup-settings-rc=0"
+            echo "20261130T120000|zfstest1|4"
+            echo "list-rc=0"
+            echo "entry zfstest1 config=644 profile=664 manifest=yes"
+            return 0
+        }
+        survey_recipe_backup_settings 10.0.0.1 cli-backup-settings accept "'"$run"'/bs3.log"
+        echo "steps=$_steps"
+    ')"
+    assert_contains "$out" "fail:item cli-backup-settings"
+    assert_contains "$out" "no pool carries the 0600 config"
+    test_pass
+}
+
 test_table_overrides_invokes() {
     test_start "override legs: the bespoke recipes keep the table invoke shapes"
     local root run out
@@ -1291,10 +1358,12 @@ test_wrap_depth_distribution() {
     local root run out
     root="$(make_itf_root "$tmp_root/root22")"
     run="$tmp_root/run22"; mkdir -p "$run"
-    printf 'id\tkind\tname\tpage\tprofile\n' > "$run/survey-items.tsv"
-    printf 'cli-zfsholds\tcli\tzfsholds\t-\taccept\n' >> "$run/survey-items.tsv"
-    printf 'cli-zfsresume\tcli\tzfsresume\t-\tinvalid\n' >> "$run/survey-items.tsv"
-    printf 'gui-b-x\tgui-button\tx\tpage\taccept\n' >> "$run/survey-items.tsv"
+    {
+        printf 'id\tkind\tname\tpage\tprofile\n'
+        printf 'cli-zfsholds\tcli\tzfsholds\t-\taccept\n'
+        printf 'cli-zfsresume\tcli\tzfsresume\t-\tinvalid\n'
+        printf 'gui-b-x\tgui-button\tx\tpage\taccept\n'
+    } > "$run/survey-items.tsv"
     printf '%s\n' \
         '{"id": "gui-b-x", "verdict": "pass", "detail": "ok", "duration": 1}' \
         > "$run/survey-gui-results.jsonl"
@@ -1964,6 +2033,7 @@ test_config_rows_seeded
 test_recipe_zfsresume
 test_recipe_zfsdelallsnaps
 test_recipe_vmdisk_flows
+test_recipe_backup_settings
 test_table_overrides_invokes
 test_wrap_depth_distribution
 test_select_forwards_world_knob

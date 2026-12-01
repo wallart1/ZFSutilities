@@ -12,7 +12,9 @@
 # same dataset family the state map uses, created on first use), keeps the
 # copies for a configurable number of days (default 35, read from the
 # config's settings_backup.retention_days), and prunes older entries on
-# every run.
+# every run. A backup carries each file's content and mode; the
+# timestamps travel when the pool takes them (install_settings_file
+# says why the pool write copies content only and applies the rest).
 #
 # The daily cron line in /etc/cron.d/zfsutilities runs this script once a
 # night (cron_manager builds the line); the GUI's Settings menu offers the
@@ -237,27 +239,76 @@ prune_settings_entries() {
 # Atomic file installation
 # ------------------------------------------------------------------
 
-# Atomically install src at dst (staged temp file in the destination
-# directory + mv, so a reader never sees a partial file). -p preserves the
-# source's mode and ownership, which is how the 0600 of
-# smtp-credentials.json survives the round trip.
+# Install src at dst through a staged temp file in the destination
+# directory (mktemp + mv, so a reader never sees a partial file).
+#
+# Content first, with a plain copy. cp's attribute preservation (-p, -a)
+# is all-or-nothing: a filesystem that cannot carry any one attribute
+# fails the whole copy — such a host skipped every pool while a plain
+# copy onto the same datasets succeeded. The attributes the backup
+# contract needs are applied one by one instead:
+#   mode        always (chmod --reference) — the 0600 of
+#               smtp-credentials.json depends on it
+#   timestamps  when the destination takes them (touch -r); a refusal
+#               costs only the original mtimes, so it rates a VERB line
+# Ownership, ACLs, and xattrs are not part of the settings set: files
+# are installed as the running user (root), and restore writes them
+# back the same way.
+#
+# Each failed step returns 1 with a WARN that carries the tool's own
+# error text — a bare "skipped" leaves nothing to act on.
 install_settings_file() {
-    local src="$1" dst="$2" tmp
+    local src="$1" dst="$2" tmp err
     tmp=$(mktemp "${dst}.tmp.XXXXXX") || {
         log_msg "WARN: Could not create a temp file next to ${dst} — skipped"
         return 1
     }
-    if ! cp -f -p -- "$src" "$tmp" 2>/dev/null; then
+    if ! err=$(cp -f -- "$src" "$tmp" 2>&1); then
         rm -f "$tmp"
-        log_msg "WARN: Could not stage ${dst} — skipped"
+        log_msg "WARN: Could not stage ${dst} — ${err//$'\n'/ }"
         return 1
     fi
-    if ! mv -f -- "$tmp" "$dst"; then
+    if ! err=$(chmod --reference="$src" -- "$tmp" 2>&1); then
         rm -f "$tmp"
-        log_msg "WARN: Could not install ${dst} — skipped"
+        log_msg "WARN: Could not set the mode of ${dst} — ${err//$'\n'/ }"
+        return 1
+    fi
+    if ! touch -r "$src" -- "$tmp" 2>/dev/null; then
+        log_verb "Timestamps not carried to ${dst}"
+    fi
+    if ! err=$(mv -f -- "$tmp" "$dst" 2>&1); then
+        rm -f "$tmp"
+        log_msg "WARN: Could not install ${dst} — ${err//$'\n'/ }"
         return 1
     fi
     return 0
+}
+
+# Install every file of the tree at src into dest, subdirectories
+# created as needed, each file through install_settings_file — so no
+# pool write depends on cp's attribute preservation. Returns 0 when
+# every file landed, 1 when any failed (the per-file WARNs above name
+# the file and the tool's error). A tree with no files also fails: an
+# empty entry must never be published as a backup.
+copy_settings_tree() {
+    local src="$1" dest="$2" item name dir err
+    local copied=0 failed=0
+    while IFS= read -r item; do
+        [[ -z "$item" || ! -f "$item" ]] && continue
+        name="${item#"$src"/}"
+        dir="${dest}/$(dirname "$name")"
+        if ! err=$(mkdir -p "$dir" 2>&1); then
+            log_msg "WARN: Could not create ${dir} — ${err//$'\n'/ }"
+            failed=$((failed + 1))
+            continue
+        fi
+        if install_settings_file "$item" "${dest}/${name}"; then
+            copied=$((copied + 1))
+        else
+            failed=$((failed + 1))
+        fi
+    done < <(find "$src" -mindepth 1 -type f | sort)
+    [[ "$copied" -gt 0 && "$failed" -eq 0 ]]
 }
 
 # ------------------------------------------------------------------
@@ -395,17 +446,21 @@ stage_settings_set() {
     [[ "$staged" -gt 0 ]]
 }
 
-# Write the staged set onto one pool. Prints 1 when the pool received the
-# backup, 0 when it was skipped.
+# Write the staged set onto one pool, file by file through
+# install_settings_file (never cp -a: see that function for why the pool
+# write must not depend on attribute preservation). Prints 1 when the
+# pool received the backup, 0 when it was skipped.
 write_backup_to_pool() {
     local pool="$1" online="$2" staging="$3" ts="$4"
-    local mnt parent dest stage
+    local mnt parent dest stage err
 
     if ! grep -qxF -- "$pool" <<< "$online"; then
         # Not an alarm: a configured pool that is deliberately offline
         # (rotation/backup pool) is a standing condition; the backup still
-        # reaches every online pool.
-        log_msg "INFO: Pool ${pool} is offline — settings backup not written there"
+        # reaches every online pool. DEBUG keeps the nightly cron log
+        # clear of it — the session log keeps the line, and an operator
+        # lowers the gate to DEBUG to see it on the terminal.
+        log_debug "Pool ${pool} is offline — settings backup not written there"
         printf '0\n'
         return 0
     fi
@@ -416,35 +471,35 @@ write_backup_to_pool() {
 
     if [[ -d "$dest" ]]; then
         # Same-second rerun: refresh the files in place, each atomically.
-        local item name
-        while IFS= read -r item; do
-            if [[ -z "$item" || ! -f "$item" ]]; then
-                continue
-            fi
-            name="${item#"$staging"/}"
-            mkdir -p "${dest}/$(dirname "$name")"
-            install_settings_file "$item" "${dest}/${name}" || true
-        done < <(find "$staging" -mindepth 1 -type f | sort)
+        if ! copy_settings_tree "$staging" "$dest"; then
+            log_msg "WARN: Could not refresh the backup on pool ${pool} — skipped"
+            printf '0\n'
+            return 0
+        fi
         log_msg "INFO:   ✓ Settings backup refreshed in ${pool}/${SETTINGS_BACKUP_DIRNAME}/${ts}"
         printf '1\n'
         return 0
     fi
 
-    mkdir -p "$parent"
-    stage=$(mktemp -d "${parent}/.staging.XXXXXX") || {
-        log_msg "WARN: Could not stage under ${parent} — pool ${pool} skipped"
-        printf '0\n'
-        return 0
-    }
-    if ! cp -a -- "${staging}/." "$stage"/ 2>/dev/null; then
-        rm -rf -- "$stage"
-        log_msg "WARN: Could not copy settings into ${stage} — pool ${pool} skipped"
+    if ! err=$(mkdir -p "$parent" 2>&1); then
+        log_msg "WARN: Could not create ${parent} — ${err//$'\n'/ }"
         printf '0\n'
         return 0
     fi
-    if ! mv -f -- "$stage" "$dest"; then
+    if ! stage=$(mktemp -d "${parent}/.staging.XXXXXX" 2>&1); then
+        log_msg "WARN: Could not create the staging directory on pool ${pool} — ${stage//$'\n'/ }"
+        printf '0\n'
+        return 0
+    fi
+    if ! copy_settings_tree "$staging" "$stage"; then
         rm -rf -- "$stage"
-        log_msg "WARN: Could not install ${dest} — pool ${pool} skipped"
+        log_msg "WARN: Could not copy settings onto pool ${pool} — skipped"
+        printf '0\n'
+        return 0
+    fi
+    if ! err=$(mv -f -- "$stage" "$dest" 2>&1); then
+        rm -rf -- "$stage"
+        log_msg "WARN: Could not install the backup on pool ${pool} — ${err//$'\n'/ }"
         printf '0\n'
         return 0
     fi

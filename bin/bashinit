@@ -181,6 +181,25 @@ function log_verb {
     fi
 }
 
+# Log a DEBUG-level message that stays off the terminal by default —
+# log_verb's sibling one level down. The per-call assignment applies a
+# WARN floor only when no gate is set, so an explicitly chosen
+# ZFSUTILITIES_MSG_LEVEL always wins. The gate is a floor, so only
+# DEBUG reveals the message; VERB and above hide it (an invalid gate is
+# no gate, the implied-NONE law, and shows it). The session log keeps
+# the message either way (log_msg's law), and the GUI log viewers reveal
+# it under the level filter. A bare `log_msg "DEBUG: ..."` carries no
+# such floor — with no gate set it prints with every other message —
+# which is why a debug line that must stay quiet goes through here.
+# Usage: log_debug "Pool tank is offline — map not written there"
+function log_debug {
+    if [[ -z "${ZFSUTILITIES_MSG_LEVEL:-}" ]]; then
+        ZFSUTILITIES_MSG_LEVEL=WARN log_msg "DEBUG: $*"
+    else
+        log_msg "DEBUG: $*"
+    fi
+}
+
 # Logging function with automatic prefix.
 # Usage:
 # log_msg "This is a message"

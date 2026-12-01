@@ -160,3 +160,78 @@ root on stewie (edit the root-owned `.desktop` to
 
 ---
 
+## Bare `DEBUG:` lines print to the terminal by default
+
+Three scripts log their debug lines through a bare
+`log_msg "DEBUG: ..."`: `bin/zfscheckrunningvms` (Proxmox tools not
+found), `bin/zfsscruball` (both "issuing zpool scrub command" lines),
+and `bin/zfs-send-receive` (Proxmox tools not available). The bash gate
+is "unset = print every message", so those lines reach the terminal and
+the cron log of every run. A `VERB:` line routed through `log_verb`
+stays off the terminal, and the GUI viewers' default threshold is
+`INFO`.
+
+`bashinit` has `log_debug` for exactly this case: the sibling of
+`log_verb`, kept in the session log and shown only under a `DEBUG` gate.
+`tests/test-logging` covers the helper itself.
+
+Fix shape: route the lines through `log_debug` and pin each script's
+output with a test.
+
+Found 2026-11-30 while adding `log_debug` for the settings-backup pool
+copy fix; outside that fix's scope.
+
+---
+
+## shellcheck SC2129: consecutive appends in the survey journey suite
+
+`tests/test-itf-survey-journey` (the survey-items fixture that writes the
+`cli-zfsholds` row) appends three rows to `survey-items.tsv` with three
+separate `>>` redirects; shellcheck reports SC2129 (style). Fix shape: one
+braced group — `{ printf ...; printf ...; printf ...; } >> file`.
+
+Context, not a separate item: the test tree carries info-level SC2016
+notes wherever a test hands an expanded path into the library's
+single-quoted eval string (`'...'"$run"'...'`). That is the established
+idiom of these suites, and it is why a default-settings shellcheck run
+over `tests/` reports notes in many files.
+
+Found 2026-11-30 during the settings-backup pool copy fix (the suite
+gained a `backup-settings` recipe test in the same file).
+
+---
+
+## backup-settings logs its VERB lines bare, so they reach the cron log
+
+`bin/backup-settings` emits three `VERB:` messages through a bare
+`log_msg`: the optional-file skip, the missing-profiles-directory skip,
+and the prune record. The bash gate prints every message when no level is
+set, so `VERB: smtp-credentials.json not present — skipped` appears in the
+nightly cron log of every host without that file. `log_verb` exists for
+exactly this purpose. Fix shape: route the three calls through `log_verb`
+and pin the default-off behavior in `tests/test-backup-settings`.
+
+Found 2026-11-30 while moving the offline-pool line to `DEBUG`; not part
+of that request.
+
+---
+
+## ITF pool staging installs `parted` without refreshing apt
+
+`itf_journey_stage_test_pools` (`tests/integrated/journeys/common.sh`)
+writes a guest script whose first real step is
+`apt-get install -y parted zfsutils-linux`, run against the package lists
+baked into the baseline templates. Trixie has superseded `parted 3.6-5`
+(and `libparted2t64 3.6-5`), so the fetch returns 404 and every journey
+that builds test pools goes red at "test pools created", before any item
+runs (j22, `run-20261130-123801-j22-function-survey`, 2026-11-30).
+
+Fix shape: `apt-get update` immediately before the install in the
+generated script. The pub3 lane carries this fix in its working tree (per
+its notes); this lane leaves the generator untouched so the fix arrives
+once, at the lane merge.
+
+Found 2026-11-30 while verifying the new `backup-settings` survey recipe.
+
+---
+

@@ -640,6 +640,11 @@ register it on the Pools tab first.
   destination") is appended to the session log after the exit code to make
   common network, permission, and disk-space failures easier to identify.
 
+  Each pull step obeys `transfer_rate_limit` (under **Advanced**) and the
+  **Max I/O Rate** caps of the enclosures that hold its destination pool; the
+  lower rate wins. See
+  [Daily Backup — Rate Limiting Pull Steps](daily-backup.md#rate-limiting-pull-steps).
+
 - **Snapshot** — Enter a snapshot name (or click **Generate** to build one
   from the current time). The `@` prefix is added automatically if omitted. This name will be used for every snapshot that is created during the job run.
   This section sits just above the **Send/Receive Steps** so you can review the
@@ -3241,7 +3246,7 @@ which fields have been changed from their defaults.
 | **allow_destructive**     | Backup, Offsite          | Y/N  | `'Y'` = full copy may destroy an existing destination dataset and its children.                     |
 | **verify_after_transfer** | Backup, Offsite          | Y/N  | `'Y'` = after each receive, compare destination snapshot GUID with source; treat mismatch as fatal. |
 | **property_manifest**     | Offsite                  | Y/N  | `'Y'` = capture property manifests on first-hop transfers. Onward legs (a step whose source is another step's or the backup's destination) never capture — their manifest datasets are added to the step automatically. |
-| **transfer_rate_limit**   | Backup, Offsite          | text | Max transfer rate enforced by the pacer `lib/pace_stream.py` (e.g. `200M`, `1G`). Empty = no limit. |
+| **transfer_rate_limit**   | Backup, Offsite          | text | Max transfer rate (e.g. `200M`, `1G`); empty = no limit. The pacer `lib/pace_stream.py` enforces it on send/receive steps. On the Backup tab it also limits every rsync pull step and the ZFS keys copy, with the same pacer placed inside rsync's connection; see [Daily Backup — Rate Limiting Pull Steps](daily-backup.md#rate-limiting-pull-steps). |
 | **applyholds**            | Offsite                  | Y/N  | `'Y'` = apply `offsite-<pool>` holds after each offsite step.                                       |
 
 For more detail on how these map to the bash engine, see

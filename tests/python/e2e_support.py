@@ -815,9 +815,13 @@ def build_prune_step(label, sr_steps, variables, dryrun=False):
     )
 
 
-def build_rsync_step(source, dest, remote_log_path=None, excludes=None):
+def build_rsync_step(source, dest, remote_log_path=None, excludes=None, rate_limit=""):
     return command_builders.build_rsync_command(
-        source, dest, remote_log_path=remote_log_path, excludes=excludes
+        source,
+        dest,
+        remote_log_path=remote_log_path,
+        excludes=excludes,
+        rate_limit=rate_limit,
     )
 
 

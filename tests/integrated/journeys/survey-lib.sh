@@ -2342,6 +2342,96 @@ survey_recipe_resize_vm_disk() {
     return 1
 }
 
+survey_recipe_backup_settings() {
+    local ip="$1" id="$2" profile="$3" log="$4"
+    # The real backup on the lab's pools. The table row this recipe
+    # replaced ran `--list` alone — nothing to list on a fresh lab, and
+    # no assertion — so the pool write itself was never exercised before
+    # it failed in production (0.144.0: every pool skipped, no backup
+    # written).  Recipe-owned settings state (a 0600 config, a 0664
+    # profile) makes the mode contract checkable on each pool's copy.
+    # The product creates <pool>/zfsutilities on first use; the
+    # convergence removes what this run created and leaves what the lab
+    # already had.
+    # shellcheck disable=SC2016
+    itf_guest_exec "$ip" '
+        state=/root/survey-backup-settings-state
+        rm -rf "$state"
+        mkdir -p "$state/profiles"
+        cp /root/survey-config.json "$state/config.json" && chmod 600 "$state/config.json"
+        printf "{\"profile_name\": \"survey\"}\n" > "$state/profiles/root-survey.json"
+        chmod 664 "$state/profiles/root-survey.json"
+        for p in zfstest1 zfstest2 zfstest3; do
+            zfs list -H -o name "$p/zfsutilities" >/dev/null 2>&1 && touch "$state/had-ds-$p"
+            [ -d "/$p/zfsutilities/settings-backups" ] && touch "$state/had-sb-$p"
+        done
+        cd /root/ZFSutilities
+        export ZFSCONFIG_PATH=/root/survey-config.json
+        export ZFSUTILITIES_STATE_DIR="$state"
+        timeout 300 ./bin/backup-settings
+        echo "backup-settings-rc=$?"
+        timeout 60 ./bin/backup-settings --list
+        echo "list-rc=$?"
+        echo "== entries =="
+        for p in zfstest1 zfstest2 zfstest3; do
+            zpool list -H -o name 2>/dev/null | grep -qx "$p" \
+                || { echo "entry $p OFFLINE"; continue; }
+            dir=$(ls -1d "/$p/zfsutilities/settings-backups"/20[0-9]* 2>/dev/null | tail -1)
+            if [ -z "$dir" ]; then
+                echo "entry $p MISSING"
+                continue
+            fi
+            echo "entry $p config=$(stat -c %a "$dir/config.json") \
+profile=$(stat -c %a "$dir/profiles/root-survey.json") \
+manifest=$([ -f "$dir/manifest.json" ] && echo yes || echo no)"
+        done
+        echo "== converge =="
+        for p in zfstest1 zfstest2 zfstest3; do
+            if [ -e "$state/had-ds-$p" ]; then
+                [ -e "$state/had-sb-$p" ] || rm -rf "/$p/zfsutilities/settings-backups"
+            else
+                zfs destroy -r "$p/zfsutilities" && echo "destroyed $p/zfsutilities"
+            fi
+        done
+        rm -rf "$state"
+    ' > "$log" 2>&1
+    itf_artifact "item-$id" "$log"
+    local ok=1 why=""
+    if ! grep -q "^backup-settings-rc=0$" "$log"; then
+        ok=0
+        why="the backup run did not exit 0"
+    fi
+    if (( ok )) && ! grep -qE "Settings backup written to [1-9][0-9]* pool" "$log"; then
+        ok=0
+        why="no pool reported as written"
+    fi
+    if (( ok )) && grep -qE "Could not (copy|stage|install|create|set|refresh)|FATAL" "$log"; then
+        ok=0
+        why="a pool write step failed"
+    fi
+    if (( ok )) \
+            && ! grep -qE "^entry zfstest[123] config=600 profile=664 manifest=yes$" "$log"; then
+        ok=0
+        why="no pool carries the 0600 config and the 0664 profile"
+    fi
+    if (( ok )) && grep -q "^entry zfstest[123] MISSING" "$log"; then
+        ok=0
+        why="an online pool did not receive the backup"
+    fi
+    if (( ok )) \
+            && ! grep -qE "^[0-9]{8}T[0-9]{6}\|zfstest[123]\|[0-9]+$" "$log"; then
+        ok=0
+        why="--list printed no backup row"
+    fi
+    if (( ok )); then
+        itf_step pass "item $id" \
+            "[bespoke/$profile] backup written to the lab pools, listed, converged (see items/$id.log)"
+        return 0
+    fi
+    itf_step fail "item $id" "[bespoke/$profile] $why — see items/$id.log"
+    return 1
+}
+
 # ---------------------------------------------------------------------------
 # GUI items
 # ---------------------------------------------------------------------------

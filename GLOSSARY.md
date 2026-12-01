@@ -59,6 +59,18 @@ the truth. The busy resolver matches exports by device and never by
 name, so a renamed or reused backstore cannot drag the wrong dataset
 into a diagnosis.
 
+## bandwidth limit (`--bwlimit`)
+
+rsync's own transfer-rate limit: `--bwlimit=RATE` keeps an average rate
+by writing a block and then sleeping, so short bursts can exceed it. rsync
+understands RATE in its own way — a bare number is KiB/s, `MB` means
+1000-based units, and the slowest pace is 1 KiB/s — so ZFSutilities never
+hands it a typed rate: `command_builders.rsync_bwlimit` first parses the
+rate with the one parser every transfer uses and then emits whole KiB
+(`100M` becomes `--bwlimit=102400K`). ZFSutilities relies on it in one
+place only: an rsync step whose both endpoints sit on other hosts, where
+the pacer cannot sit in the stream.
+
 ## campaign (campaign plan)
 
 A campaign is one phase of the integrated-testing roadmap that groups
@@ -712,6 +724,19 @@ verified against that file's steps, not against a summary or memory.
 Distinguished from a mock (which fakes a dependency for testing): an
 oracle defines truth for a verification.
 
+## pacer
+
+The flat rate limiter, `lib/pace_stream.py`: a small filter that reads
+bytes on standard input, sleeps as needed, and writes them on standard
+output, so a stream never exceeds the configured rate by more than two
+chunks — including right after a stall. It replaced `pv -L`, which
+enforces only a long-run average and bursts after every stall. The ZFS
+send/receive, migrate, archive, restore, and read-through pipelines put
+it between the data source and the writer. It is a transparent relay —
+each read forwards what has arrived, as soon as it arrives — so
+`lib/rsync-paced-rsh` can place it inside rsync's connection, in both
+directions, and give limited rsync steps the same hard cap.
+
 ## Phase-4 precedent
 
 Report shorthand for citing an earlier campaign phase that already
@@ -1021,7 +1046,8 @@ anything firing.
 A dated copy of every settings file (the main config, the profiles, and
 the administrator files in `/etc/zfsutilities`), written by
 `backup-settings` into `<pool>/zfsutilities/settings-backups/` on every
-online pool so an OS-disk loss cannot lose them. Copies are kept for a
+online pool so an OS-disk loss cannot lose them. A copy carries each file's
+content and permissions. Copies are kept for a
 configurable number of days (35 by default) and pruned automatically. The
 name covers the whole mechanism: the nightly cron run, the GUI's
 **Settings → Backup Settings...** menu item, and the restore that stages

@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.145.0
+
+*Released 2026-11-30*
+
+### Added
+
+- **Rate-limited pull steps.** A backup's rsync steps — the pull list
+  and the ZFS keys copy — now honor the profile's transfer rate limit.
+  Each step resolves the limit against the rate caps of the enclosures
+  its pools sit in, the same way a send/receive does, and runs at the
+  effective rate. The new `rsync-paced-rsh` helper places the pacer in
+  both directions of the rsync connection, so a pull keeps the hard
+  cap the ZFS transfers keep: it never runs above the rate by more
+  than two pacer chunks, and a stall never buys a burst. A step whose
+  two endpoints are both on other hosts keeps rsync's own average
+  limiter, because this host carries none of its data; the session log
+  says so.
+
+- **A limited step never runs unlimited.** A rate the parser rejects,
+  or a rate-limited step on a host where `rsync-paced-rsh` is missing,
+  skips that step with a `WARN` that names the step and the cause. An
+  invalid rate reaches no transfer: rsync would read `0` as "no
+  limit".
+
+- **`log_debug` (bash).** The sibling of `log_verb` one level down: a
+  `DEBUG:` line that stays off the terminal unless the message gate is
+  lowered to `DEBUG`, and is kept in the session log either way.
+
+### Changed
+
+- **Faster pacing.** The pacer is a transparent relay: each read
+  forwards what has arrived as soon as it arrives, in units of one
+  pipe buffer, instead of waiting to fill a chunk. A request/response
+  stream such as rsync's is no longer held back, and high-rate
+  transfers no longer lose throughput to oversized read requests.
+
+### Fixed
+
+- **Settings backups on pools that refuse attribute preservation.**
+  A settings file is now installed by its content, with its mode and
+  timestamps applied one by one, instead of by a copy that preserves
+  every attribute at once. On a pool whose filesystem cannot carry one
+  of those attributes, the all-at-once copy failed and the host
+  skipped the whole pool; the backup now lands, and a failed step
+  reports the tool's own error text. The nightly log no longer carries
+  the offline-pool line of each deliberately offline pool.
+
 ## 0.144.0
 
 *Released 2026-11-24*

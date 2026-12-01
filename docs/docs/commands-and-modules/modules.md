@@ -74,6 +74,7 @@ rootcheck
 | `bashinit`               | Sets `$mydir` to the caller's directory and auto-creates a session log for CLI scripts                                                                                                     |
 | `log_msg`                | Logs messages with `file:line:` prefix to stderr and to the session log (stored lines carry a `[hostname]` tag after the timestamp); a set `ZFSUTILITIES_MSG_LEVEL` gate can hold a message off the terminal ([gate](../developer-guide/architecture.md#terminal-message-level-gate)) |
 | `log_verb`               | Logs one `VERB:`-level message that stays off the terminal by default (the session log keeps it); an explicitly set gate always wins — the single-message mirror of `with_msg_level`        |
+| `log_debug`              | Logs one `DEBUG:`-level message that stays off the terminal by default (the session log keeps it); only a `DEBUG` gate reveals it — `log_verb`'s sibling one level down |
 | `msg_prefix`             | Emits the same `file:line:` prefix without the message body                                                                                                                                |
 | `calledbybash`           | Returns true when the current file was executed directly (not sourced)                                                                                                                      |
 | `snapname_timestamp`     | Renders the canonical snapshot-name timestamp — UTC with a literal `Z` suffix (`2026-10-07T01:46Z`); optional epoch argument selects a specific instant (deterministic across zones)       |
@@ -753,22 +754,67 @@ skips — fail open).
 Transfer-rate pacer used by `archive-engine.sh` and `transfer-lib.sh`
 (and, through the pacer stage `bin/zfsrestoresendstream` and `bin/zfsreadthru`
 insert into their pipelines) wherever an effective rate is active — the
-activity limit `$transfer_rate_limit`, an enclosure cap, or their minimum. Copies stdin
-(or a file argument) to stdout in chunks of rate/25 (clamped to 64 KiB –
-16 MiB) on deadline arithmetic: each chunk owns a budget of chunk/rate
-seconds, small overheads are absorbed by the next chunk's sleep, and a
-deficit larger than two chunk budgets is **forfeited** — a stalled pipeline
-(ZFS txg flush, dirty-data throttle, a slow consumer) extends the transfer
-instead of buying a later burst, which is all `pv -L`'s long-run average
-ever guaranteed. A dead downstream consumer kills the pacer via SIGPIPE
+activity limit `$transfer_rate_limit`, an enclosure cap, or their minimum.
+`rsync-paced-rsh` places it in both directions of a limited rsync transport.
+Copies stdin (or a file argument) to stdout on deadline arithmetic with a
+pacing chunk of rate/25 (clamped to 64 KiB – 16 MiB): each read is charged
+its own byte count, small overheads are absorbed by the next read's sleep,
+and a deficit larger than two chunk budgets is **forfeited** — a stalled
+pipeline (ZFS txg flush, dirty-data throttle, a slow consumer) extends the
+transfer instead of buying a later burst, which is all `pv -L`'s long-run
+average ever guaranteed. The stream never runs ahead of the rate by more
+than two chunks. A dead downstream consumer kills the pacer via SIGPIPE
 (exit 141) so `pipefail` pipelines fail loudly. Rate grammar: digits plus
 an optional K/M/G/T/P/E suffix (optional `i`/`b`), 1024-based.
+
+The pacer is a transparent relay. Each read asks for at most 64 KiB — one
+Linux pipe buffer — and forwards what has arrived as soon as it arrives, so
+a request/response stream is never held back to fill a chunk. A lead shorter
+than 5 ms is carried into the next sleep rather than slept away, which keeps
+the burst bound at two chunks for every rate below about 6 GiB/s.
 
 The command line is `pace_stream.py <rate> [--] [file]` and nothing else:
 any further word is a usage error (exit 2). The pacer is a filter, never a
 command prefix, so in a pipeline it stands as its own segment —
 `send | pacer | receive`. Words of the next stage must not follow it on
 the same segment.
+
+---
+
+### `rsync-paced-rsh`
+
+rsync's remote shell with the pacer spliced into both directions of the
+transport. A limited rsync step therefore runs at the pacer's hard cap —
+never above the rate by more than two chunks, and a stall never buys a burst
+— where rsync's own `--bwlimit` keeps only an average.
+`command_builders.build_rsync_command` starts it through `--rsh` in place of
+`ssh` (see [python-modules](python-modules.md)); nobody types it by hand.
+
+```bash
+rsync-paced-rsh [--local] <rate> <host> <remote command...>
+```
+
+`<rate>` is the pacer-grammar rate for each direction and `<host>` the `ssh`
+destination. `--local` runs `<remote command>` on this host instead of over
+`ssh`: a local copy has no transport hook otherwise, and rsync protects
+"remote" arguments with backslashes, which a remote login shell strips, so
+the command runs through a shell here too.
+
+Two pacers run as side processes — one feeds the transport's stdin, the
+other drains its stdout — and the transport then replaces the helper
+(`exec`). rsync waits for its remote-shell child to exit, so a helper that
+waited on the stdin-side pacer would deadlock at teardown: that pacer waits
+for rsync to close the pipe. For a pull the data arrives on this host's side
+of the connection, so nothing has to exist on the remote host.
+
+Exit codes: the transport's own (an `ssh` failure is 255; the remote rsync's
+code reaches the local rsync through the protocol); 2 on misuse or when
+`pace_stream.py` is not found beside the helper, before any byte moves. The
+helper does not source `bashinit` — a directly executed script would open
+its own session log for every rsync step — and speaks only on misuse, to
+stderr, the way the pacer does. A limited step whose shape needs the helper
+is skipped with a WARN when it is not installed: it never runs silently
+unlimited.
 
 ---
 

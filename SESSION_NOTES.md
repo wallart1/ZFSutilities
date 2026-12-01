@@ -2102,3 +2102,168 @@ Steps 1 and 4 skipped by their own precondition (PUB main only).
   GLOSSARY `marker` entry (the user's queue term — the queue is empty).
 - PREEXISTING: two lint findings filed (SC2120 ×2 on the whole-set
   shellcheck run; ruff format drift in gui_probe.py).
+
+## 2026-11-30 (pub2) — Settings backup: pool copy fails on stewie; offline-pool line to DEBUG (uncommitted)
+
+- Symptom: the nightly `backup-settings` (0.144.0 on stewie since
+  2026-11-25) skipped every online pool at the pool copy and ended in
+  the FATAL; no backup has ever been written there. The copy step
+  discarded `cp`'s own error, so the log could not say why.
+- Proven: plain `cp -f` from `/tmp` onto the same datasets works on
+  stewie (`export-iscsi-state`), so `cp -a`'s preserve-everything is
+  what fails.
+- Proven in the lab: the unmodified script succeeds on a
+  same-generation guest (PVE template: kernel 7.0.14-pve, ZFS
+  2.4.4-pve1, coreutils 9.7, tmpfs `/tmp`, `acltype=off`) —
+  interactive, under the real cron daemon, two-node, kernels -22 and
+  -28, stewie-like modes/timestamps/sizes. That repro missed the one
+  variable that matters: it staged a `config.json` WITHOUT an ACL.
+- Trigger (verified read-only on stewie 2026-11-30; the pub3 lane's
+  notes pointed at it first): `/var/lib/zfsutilities/config.json`
+  carries an extended ACL (`user:dan:r--`, xattr `system.posix_acl_access`
+  — the `+` in `ls -l`); it is the only settings file that does. The old
+  installer's `cp -f -p` copied that ACL onto the staged file, and the
+  old pool write's `cp -a` then tried to set it on a dataset mounted
+  `noacl` (`acltype=off`, the Proxmox default). ZFS refuses; `cp -a`
+  treats the refusal as fatal; every pool is skipped. `export-iscsi-state`
+  works on the same datasets because its `cp -f` preserves nothing.
+- OVERLAP with the pub3 lane: per its notes it has coded its own fix for
+  this same failure (tar pipe / `cp --preserve=ownership,timestamps` +
+  `chmod --reference`, plus temporary mounts for unmounted datasets) and
+  its own `survey_recipe_backup_settings`. Both lanes now touch
+  `bin/backup-settings`, that recipe name, the universe row, and several
+  of the same doc pages — the owner: the lane merge sorts it out.
+- Fix, independent of which attribute fails: `install_settings_file` =
+  `cp -f` content → `chmod --reference` (required) → `touch -r`
+  (optional; a VERB line on refusal) → `mv`; `copy_settings_tree`
+  drives the pool write and the same-second refresh through it; every
+  WARN on the path carries the tool's error text. Ownership and xattrs
+  are no longer carried (every settings file is root:root on both nodes
+  — no visible change).
+- `log_debug` added to bashinit (sibling of `log_verb`; shown only
+  under a `DEBUG` gate). The offline-pool line uses it. The sibling
+  "no usable mountpoint" INFO in `lib/iscsi-lib.sh` is untouched — user:
+  postpone, the pub3 lane works on a related issue.
+- Tests: test-backup-settings (the new tests red-proven on the old
+  script; the umask test is the green guard for the explicit mode step),
+  test-logging (`log_debug` + the bare-DEBUG law), test-itf-survey-journey
+  (the new recipe's verdicts). The survey leg `cli-backup-settings` is
+  bespoke now: a real backup on the lab pools. It ran `--list` only,
+  with no assertion — why the write path reached production unexercised.
+- Verified in the lab, all on a stewie-generation guest (PVE template,
+  kernel 7.0.14-pve, ZFS 2.4.4-pve1, dataset mounted `noacl`), with the
+  production ACL shape written onto `config.json`:
+  - controlled 2×2 — the committed code fails only with the ACL (rc 1,
+    nothing written; `WARN: Could not copy settings into … — pool
+    skipped` and the FATAL, the production lines number-for-number) and
+    succeeds without it; the fixed code writes in both cases;
+  - the tool's own text, replayed by hand on the staged set:
+    `cp: preserving permissions for '…/config.json': Operation not
+    supported`;
+  - restore round trip with the fixed installer: content and modes back,
+    rollback copy kept, no leftovers;
+  - under the real cron daemon (two-node, one offline pool): `✓ Settings
+    backup written to 1 pool(s)`, the DEBUG line out of cron.log and in
+    the session log, exact modes on the pool.
+- Survey recipe, real function against a real storage-template guest
+  (three RAIDZ1 test pools): pass — an entry on each pool with
+  `config=600 profile=664 manifest=yes`, three `--list` rows, the created
+  datasets destroyed by the convergence. The j22 journey itself went red
+  at the lab's pool-staging stage before any item ran (PREEXISTING:
+  "ITF pool staging installs parted without refreshing apt"); that stage
+  was completed by hand in the kept guest. A single-item replay IS
+  accepted by the journey: `ITF_SURVEY_ARCHIVE=<archive>` with `format
+  1`, `world {"variant": "thin"}`, `items` = `cli-backup-settings` (a
+  universe-digest mismatch is informational). No guest remains.
+- Lab hazard learned: `itf-template-pve` bakes `vmbr0 … static
+  10.0.0.154/16` into `/etc/network/interfaces`, so concurrent clones of
+  it share one address. That (not DHCP) put my guest and the pub3 lab's
+  compute guest on the same address; one batch of mine ran on their
+  guest and failed on every step (no paths there). The safe shape is a
+  clone with no NIC, driven through `qm guest exec` (harness memory).
+- Post-deploy watch (owner's cue): the 00:17 run on stewie should log
+  `✓ Settings backup written to 3 pool(s)` (threeamigos, NVME1, temp; 4
+  if fivebays is mounted). If a pool is still skipped, its WARN now
+  names the tool's error.
+- Seen in the cron log, not defects: `root-backup-dailybackup2 rc=255`
+  on 2026-11-26 12:00 = three rsync pulls from the guest `rocky`, which
+  was unreachable (ssh's exit code); `fivebays ... no usable
+  mountpoint` since 2026-11-29 = the pool was rotated out 2026-11-28
+  20:29 and re-imported with its datasets unmounted. `node.conf` on
+  stewie still lists `z22tb`, which is not imported (the node's other
+  imported pool is `z40tb`).
+
+## 2026-11-30 (pub2) — Backup rate limit governs pull steps: the pacer inside rsync's transport (uncommitted)
+
+- User question: does the Backup page's rate limit apply to pull steps? It
+  did not, on either run path — `build_rsync_command` took no rate, and
+  the enclosure caps never reached pulls. Proven on stewie (read-only):
+  the 12:00 `root-backup-dailybackup2` session logged pull commands with
+  no limit beside a send/receive carrying `transfer_rate_limit="150M"`.
+- First cut used rsync's `--bwlimit`. User requirement (same day):
+  `--bwlimit` is an average, not a hard cap — "It needs to be a hard cap",
+  the pacer's. Measured at the stream (tap, 4 MiB/s cap, 32 MiB):
+  `--bwlimit` put 480 KiB on the wire in under 2 ms; neither limiter
+  caught up after a 3 s sender stall (bwlimit: 4.25 MiB in the first
+  resumed second), so the difference is burst size, not catch-up.
+- Three facts the design rests on (all measured before planning):
+  - The pacer was NOT a transparent relay: `src.read(chunk)` blocks for a
+    full chunk (64 KiB–16 MiB), so a 5-byte message arrived only at EOF —
+    harmless for a continuous `zfs send`, fatal for rsync's protocol.
+  - A remote-shell script that WAITS on the stdin-side limiter deadlocks
+    at teardown: rsync waits for its rsh child, the limiter waits for
+    rsync. The transport must be the process rsync sees.
+  - A pull needs nothing on the remote host: the data arrives on this
+    host's `ssh` stdout.
+- `lib/pace_stream.py` is a transparent relay now: `read1` (fallback
+  `read`), at most 64 KiB per read, each read charged its own bytes, and
+  a sleep only when the lead is ≥ 5 ms. `chunk_size_for` is unchanged
+  (burst bound and forfeit window). Read-request size is what cost
+  throughput: 16 MiB requests allocate a fresh 16 MiB buffer per ~64 KiB
+  pipe read. Spot-check on the final code, 1 GiB stream: 100M → both
+  loops 99.7 MiB/s; 1G → 548 (old) vs 669 MiB/s (new); unpaced ceiling
+  617 vs 853 MiB/s (a busier machine than the investigation's 575 → 1460);
+  less CPU in every case.
+- New `lib/rsync-paced-rsh`: rsync's remote shell. Two pacers as side
+  processes (process substitution), then `exec` replaces the helper with
+  the transport (`ssh`, or a shell in `--local` mode). `--local` must run
+  the server command through `bash -c "exec $*"`: rsync protects remote
+  arguments with backslashes (`dan\(NFS1\)`) that a remote login shell
+  strips and a bare exec does not. No `bashinit` (a directly executed
+  script would open a session log per step). Deployed by the `lib/` copy.
+- `build_rsync_command`: `--rsh='<helper> [--local] <rate>'` for pull,
+  push, local, and log-wrapped shapes; a local copy is presented
+  remote-style (`localhost:` destination + `--whole-file`). Remote→remote
+  (rsync runs on the source host; this host streams nothing) keeps
+  `--bwlimit` through `rsync_bwlimit`, with an INFO line; its 1K floor and
+  2T ceiling lines apply only there. `resolve_rsync_rate` skips a limited
+  step with a WARN when the helper is missing — never silently unlimited.
+- User decisions kept: a rate below 1 KiB/s is never a reason to skip
+  (the pacer honors it exactly); an invalid-grammar rate (including `0`)
+  skips that pull with a WARN and a profile run reports rc=11.
+- Validated read-only against stewie during the investigation (real sshd,
+  rsync 3.5.0): 607 KB at 300K in 2.04 s; ssh failure still 255. Both
+  cancel paths unwind (scheduled runner: group SIGTERM; GUI runner:
+  terminate rsync only) — rc 20, no survivors, no partial file.
+- Tests: `test_pace_stream` relay contract (incl. five bytes on an open
+  pipe), `test_command_builders`, `test_profile_runner`, new bash suite
+  `tests/test-rsync-paced-rsh` (red-proven: with the committed pacer
+  swapped in, the tiny-copy check stalls to its timeout), and
+  `test_rsync_paced_rsh_real.py` (replaces the morning's bwlimit suite).
+  Neither needs a manifest capability; both skip without rsync.
+- Gotchas this session: (1) an Edit `old_string` typed with too little
+  leading whitespace still matches as a substring and silently dedents
+  the replaced lines — anchor at a line start, review `git diff` + ruff
+  after each batch; (2) `getattr(src, "read1", src.read)` evaluates the
+  default eagerly — use `hasattr`; (3) `test_gui_infrastructure`'s import
+  guard is full-suite-only — no bare in-function GUI import in a test
+  body, hand the module back from a helper under `mock_gtk`; (4) running
+  shellcheck over the whole documented file list takes many minutes —
+  lint only the files touched.
+- Not touched: `bin/zfsdailybackup` / `bin/rsync-dailybackup` (site-owned
+  CLI template pulls). Pyright (not a project gate) still reports nine
+  optional-access findings in untouched code.
+- After deploy, stewie's pull commands should carry
+  `--rsh='…/lib/rsync-paced-rsh' 100M` for the `100M` profile (the
+  activity limit wins there — the threeamigos cap is 175M) and `… 150M`
+  for the `150M` one; the four `stewie:` rows take the `--local` transport.

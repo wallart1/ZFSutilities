@@ -387,6 +387,75 @@ test_log_verb_respects_an_explicit_gate() {
     fi
 }
 
+test_bare_debug_log_msg_prints_by_default() {
+    test_start "A bare log_msg DEBUG line prints by default — the reason log_debug exists"
+    local stderr
+    stderr="$(
+        (
+            source "$mydir/bin/bashinit"
+            bashinit
+            unset ZFSUTILITIES_MSG_LEVEL
+            log_msg "DEBUG: bare debug line"
+        ) 2>&1 >/dev/null
+    )"
+    assert_contains "$stderr" "DEBUG: bare debug line"
+}
+
+test_log_debug_hidden_by_default_but_logged() {
+    test_start "log_debug stays off stderr by default; the session log keeps it"
+    local logfile
+    logfile="$(mktemp)"
+    local stderr
+    stderr="$(
+        (
+            source "$mydir/bin/bashinit"
+            bashinit
+            unset ZFSUTILITIES_MSG_LEVEL
+            export ZFSUTILITIES_LOG_FILE="$logfile"
+            export ZFSUTILITIES_LOG_INHERIT="N"
+            log_debug "Pool tank is offline — map not written there"
+            echo "env=[${ZFSUTILITIES_MSG_LEVEL-unset}]" >&2
+        ) 2>&1 >/dev/null
+    )"
+    if [[ "$stderr" == *"is offline"* ]]; then
+        test_fail "log_debug leaked to stderr with no gate set: $stderr"
+        rm -f "$logfile"
+        return
+    fi
+    assert_contains "$stderr" "env=[unset]"
+    local content
+    content="$(cat "$logfile")"
+    assert_contains "$content" "DEBUG: Pool tank is offline — map not written there"
+    rm -f "$logfile"
+    unset ZFSUTILITIES_LOG_FILE ZFSUTILITIES_LOG_INHERIT msg_level
+}
+
+test_log_debug_respects_an_explicit_gate() {
+    test_start "log_debug honors the caller's gate: DEBUG shows, VERB hides, invalid shows"
+    local stderr
+    stderr="$(
+        (
+            source "$mydir/bin/bashinit"
+            bashinit
+            export ZFSUTILITIES_MSG_LEVEL="DEBUG"
+            log_debug "shown under debug"
+            export ZFSUTILITIES_MSG_LEVEL="VERB"
+            log_debug "hidden under verb"
+            export ZFSUTILITIES_MSG_LEVEL="BOGUS"
+            log_debug "shown under bogus"
+            echo "env-after=[${ZFSUTILITIES_MSG_LEVEL}]" >&2
+        ) 2>&1 >/dev/null
+    )"
+    assert_contains "$stderr" "DEBUG: shown under debug"
+    assert_contains "$stderr" "DEBUG: shown under bogus"
+    assert_contains "$stderr" "env-after=[BOGUS]"
+    if [[ "$stderr" == *"hidden under verb"* ]]; then
+        test_fail "an explicit VERB gate did not hide log_debug (the gate is a floor): $stderr"
+    else
+        test_pass
+    fi
+}
+
 test_log_msg_writes_to_file_when_owned
 test_log_msg_writes_all_levels
 test_log_msg_prints_all_to_stderr
@@ -403,6 +472,9 @@ test_log_msg_msg_level_gate_keeps_session_log
 test_with_msg_level_scopes_and_restores
 test_log_verb_hidden_by_default_but_logged
 test_log_verb_respects_an_explicit_gate
+test_bare_debug_log_msg_prints_by_default
+test_log_debug_hidden_by_default_but_logged
+test_log_debug_respects_an_explicit_gate
 
 test_warn_long_prefix_on_terminal() {
     test_start "warn --long-prefix uses long prefix on a terminal"

@@ -1,0 +1,76 @@
+#!/usr/bin/bash
+#
+# Script: rsync-paced-rsh
+# Description: rsync's remote shell with the pacer (lib/pace_stream.py) spliced
+#     into both directions of the transport, so an rsync transfer runs at the
+#     hard cap the ZFS engines use: never above the rate by more than two
+#     pacer chunks, and a stall never buys a burst (rsync's own --bwlimit is
+#     an average limiter).
+#
+#     rsync starts this in place of ssh through --rsh and hands it the remote
+#     command. Two pacers run as side processes: one feeds the transport's
+#     stdin from this process's stdin, the other drains the transport's
+#     stdout into this process's stdout. The transport then REPLACES this
+#     process (exec). rsync waits for its remote-shell child to exit, so a
+#     script that waited on the stdin-side pacer would deadlock at teardown —
+#     that pacer waits for rsync to close the pipe.
+#
+#     For a pull the data arrives on this host's transport stdout, so one
+#     local pacer caps the bulk direction; nothing has to exist on the
+#     remote host.
+# Usage: started by rsync only, never typed:
+#     rsync-paced-rsh [--local] <rate> <host> <remote command...>
+#     --local   run <remote command> on this host instead of over ssh (a
+#               local copy has no transport hook otherwise). rsync protects
+#               "remote" arguments with backslashes, which a remote login
+#               shell strips, so the command runs through a shell here too.
+#     <rate>    pacer-grammar rate for each direction (lib/pace_stream.py)
+#     <host>    ssh destination; ignored with --local
+#     <remote command...>
+#               passed to ssh unchanged
+# Returns: the transport's exit status (an ssh failure is 255; the remote
+#     rsync's own code reaches the local rsync through the protocol). 2 on
+#     misuse, or when the pacer is not found beside this script — before any
+#     byte moves.
+#
+# bashinit is deliberately not sourced: a directly executed script would open
+# its own session log for every rsync step (lib/transfer-lib.sh stays away
+# from it for the same reason). This helper speaks only on misuse, to stderr,
+# the way the pacer does.
+set -euo pipefail
+
+usage='usage: rsync-paced-rsh [--local] <rate> <host> <remote command...>'
+
+local_transport=0
+if [[ "${1:-}" == '--local' ]]; then
+    local_transport=1
+    shift
+fi
+rate="${1:-}"
+host="${2:-}"
+if [[ -z "$rate" || -z "$host" || $# -lt 3 ]]; then
+    printf 'rsync-paced-rsh: %s\n' "$usage" >&2
+    exit 2
+fi
+shift 2
+
+pacer="$(dirname "$(realpath "${BASH_SOURCE[0]}")")/pace_stream.py"
+if [[ ! -f "$pacer" ]]; then
+    printf 'rsync-paced-rsh: pace_stream.py not found beside it\n' >&2
+    exit 2
+fi
+
+# Transport stdout -> pacer -> our stdout. Set up while stdout is still the
+# pipe rsync reads, so the pacer inherits it.
+exec > >(python3 "$pacer" "$rate")
+# Our stdin -> pacer -> fd 3.
+exec 3< <(python3 "$pacer" "$rate")
+
+if (( local_transport )); then
+    # Deliberate re-parse: the words arrive the way rsync protects them for a
+    # remote shell ("\(" and "\ " escapes), and only a shell undoes that.
+    # Joined with single spaces, exactly as ssh hands them to the remote side.
+    exec bash -c "exec $*" <&3 3<&-
+else
+    exec ssh "$host" "$@" <&3 3<&-
+fi
