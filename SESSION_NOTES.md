@@ -763,3 +763,73 @@ constructor load, the mint initrd/provision-boot laws).)
   `--rsh='…/lib/rsync-paced-rsh' 100M` for the `100M` profile (the
   activity limit wins there — the threeamigos cap is 175M) and `… 150M`
   for the `150M` one; the four `stewie:` rows take the `--local` transport.
+
+(pub3 lane history block, unioned at the 0.145.0 pub3-lane merge (1557651) — pruned at the next release prune. PREEXISTING retirements at this merge, each verified in the merged tree first: realized-check Xvfb race (tests/python/private_xvfb.py in pub b7065f0), snapshot-dialog tooltip flake (per-worker xdist lock dirs in pub b7065f0), and stewie desktop menu entry (already retired in pub b7065f0). Reconciliation: bin/backup-settings keeps pub2's content-copy install_settings_file / copy_settings_tree + log_debug offline-pool skip together with pub3's state_dataset_mount / state_dataset_finish temporary-mount and lock open/close; survey-lib.sh keeps pub3's 3-leg survey_recipe_backup_settings.)
+
+## 2026-11-30 (pub3) — Pool-resident writes: temporary mounts + the nightly backup failure
+
+User cue: "Does ZFSutilities now require all pools to be mounted?" — the
+settings backup had failed on stewie every night since the 11-26 deploy.
+User decisions: temporary mounts, and only for datasets unmounted at
+runtime; the restore side (`--list`/`--restore`) included; a dan-side copy
+reproduction inside /temp/extrabackups authorized.
+
+- Root cause of the nightly failure (reproduced as dan on stewie):
+  /var/lib/zfsutilities/config.json carries a POSIX ACL (`user:dan:r--`,
+  set outside the product — the product has no ACL code). cp's mode
+  preservation (-p, -a) carries the ACL along, and the pool datasets are
+  `acltype=off`: "preserving permissions … Operation not supported", on
+  that one file, in every preserve variant.
+- Copy fix: the tree copy is a tar pipe (tar stores an ACL only with
+  --acls); single-file copies are `cp --preserve=ownership,timestamps` +
+  `chmod --reference`. A pool copy carries content, mode, owner, and
+  timestamps — never an ACL; a restore does not recreate one (documented).
+- Second defect (the user's real question): state_dataset_mountpoint
+  tested only `-d` on the mountpoint path — an unmounted dataset with a
+  leftover directory would take the write and be reported as written.
+- lib/iscsi-lib.sh: state_dataset_mount <pool> [nocreate] /
+  state_dataset_finish replace it. Sequence: non-blocking `w` lock on the
+  dataset (WARN names the holder through the new
+  zfslock_conflict_holder), create on first use (never for readers),
+  temporary mount when unmounted at runtime (INFO line, EXIT-trap
+  backstop via append_exit_trap), findmnt path verification (leftover
+  directory / shadowed mount refused), unmount guard (zfs unmount
+  cascades — a mount beneath keeps the dataset mounted). zfs unmount does
+  NOT remove the mountpoint directory (measured on the lab guest, ZFS
+  2.3.9, and visible as stewie's residual zfsutilities-manifests dirs), so
+  the unmount rmdir's a directory the mount itself created and leaves one
+  that was already there. Fail closed when
+  the lock manager is not loaded. Direct calls only — both scripts stopped
+  calling through `$(...)`.
+- backup-settings: --list/--restore open datasets the same way and never
+  create one; `_settings_existing_mountpoint` gone; every cp/mv/zfs
+  failure logs the tool's error text (the old WARNs discarded it — which
+  is why the nightly cause was invisible).
+- Harness law (both bash suites): the script now captures tool stderr in
+  nested command substitutions, so mock state set there is lost — mount
+  state and created datasets live on the FILESYSTEM (`.ds/` registry +
+  `.mounts/` markers) and the fake ZFS hides a dataset's files while it is
+  unmounted. Red-proofs via a swap-and-restore driver (/tmp): reverting
+  each behavior alone fails exactly its own tests (copy, temp mount, path
+  check, lock, unmount guard).
+- Survey: the `cli-backup-settings` row was a vacuous pass (`--list`, any
+  rc, no assert). Now bespoke — survey_recipe_backup_settings: a real
+  backup on the pools the node writes to, the temporary-mount leg,
+  --list/--restore from the unmounted dataset (over a planted leftover
+  directory, left as found); destroys only what it created and puts
+  pre-existing datasets back as found. Live-proven on the two-node lab:
+  the journey is green with it (run-20261130-121056).
+- ITF harness fix (outside the plan, it blocked the journey): the pool
+  staging script installed parted without `apt-get update`; the template's
+  lists had gone stale and the mirror answered 404
+  (run-20261130-105346). The refresh is now part of the step.
+- Docs: commands.md, two-node.md, modules.md (iscsi-lib.sh + the
+  zfslockmanager row), messages/index.md (new refusal rows, plus three
+  WARNs that had no row), data-structures.md (also corrects "offline
+  pools are skipped with a warning" to the informational note),
+  lock-manager.md + concurrency-collisions.md (both scripts listed),
+  testing.md, integrated-testing.md, gtk-gui.md, GLOSSARY (`state
+  dataset`, `temporary mount`), journeys/README.md.
+- Open for the owner: deploy, then check the next nightly log on stewie —
+  fivebays should show "Mounted fivebays/zfsutilities temporarily" and be
+  `mounted=no` again afterwards.

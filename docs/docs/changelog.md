@@ -89,6 +89,35 @@
   stream such as rsync's is no longer held back, and high-rate
   transfers no longer lose throughput to oversized read requests.
 
+- **Pool-resident writes reach pools that are not mounted.**
+  `export-iscsi-state` and `backup-settings` used to skip a state dataset
+  (`<pool>/zfsutilities`) that was not mounted. Both scripts now open it
+  through `state_dataset_mount` (`lib/iscsi-lib.sh`). A dataset that is
+  not mounted is mounted for the run, used, and unmounted at the end; a
+  mountpoint directory the temporary mount had to create is removed again,
+  while one that was already there stays. A dataset that is already
+  mounted is used as it is. `backup-settings --list` and `--restore` open
+  the dataset the same way and never create one, so a backup on a pool
+  that was unmounted afterwards still appears in the Restore dialog and
+  restores normally.
+
+- **Every pool-resident access holds a dataset lock.** Each open takes the
+  dataset's write lock without waiting. A conflict skips the pool, and
+  the `WARN` names the holder through the new `zfslock_conflict_holder`.
+  Without the lock manager no dataset is opened: the scripts fail closed.
+  A temporary mount stays when a mounted descendant sits beneath it
+  (reported with a `WARN`), and a state dataset with a `legacy`, `none`,
+  or unset mountpoint is now reported as a `WARN` naming the value.
+
+- **`profile_runner` logs "Removed snapshot file" at `DEBUG`.** The line
+  was `INFO`.
+
+- **The function survey's `backup-settings` row checks a result (test
+  framework).** The row ran `--list` and accepted any exit code and any
+  output. It is now a bespoke recipe exercising a real backup on the pools
+  the node writes to, the temporary mount of an unmounted dataset, and
+  `--list` and `--restore` over a planted leftover directory.
+
 ### Fixed
 
 - **An interrupted copy-back could not be resumed.** Through a holding
@@ -139,13 +168,25 @@
   instead of `amd64`.
 
 - **Settings backups on pools that refuse attribute preservation.**
-  A settings file is now installed by its content, with its mode and
-  timestamps applied one by one, instead of by a copy that preserves
-  every attribute at once. On a pool whose filesystem cannot carry one
-  of those attributes, the all-at-once copy failed and the host
-  skipped the whole pool; the backup now lands, and a failed step
-  reports the tool's own error text. The nightly log no longer carries
-  the offline-pool line of each deliberately offline pool.
+  `backup-settings` copied files with `cp -p` and `cp -a`, which carry a
+  POSIX ACL along; a pool dataset with ACLs disabled refused the copy and
+  every pool was skipped. A settings file is now installed by its content,
+  with its mode and optional timestamps applied one by one, never carrying
+  an ACL, and every refused `zfs`, `cp`, or `mv` step reports the tool's
+  own error text. The nightly log no longer carries the offline-pool line
+  of each deliberately offline pool.
+
+- **A pool-resident write could land on the boot disk.** The state
+  dataset's mountpoint was accepted whenever a directory existed at its
+  path, so an unmounted dataset with a leftover directory took the write.
+  Every open now checks with `findmnt` that the path leads to the mounted
+  dataset itself; a leftover directory or a shadowed mount is refused with
+  a `WARN`. The EXIT-trap cleanup backstop for temporary mounts is armed
+  once per process.
+
+- **Lab pool staging refreshes the package lists (test framework).** The
+  staging script installed `parted` without `apt-get update`; stale
+  template lists now refresh before installing.
 
 ## 0.144.0
 

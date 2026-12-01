@@ -115,6 +115,16 @@ runs once a night by itself — the scheduler's cron drop-in carries a
 daily line for it — so the copies stay fresh without you. The set includes
 the mail credentials file; its root-only permissions are kept on the pool.
 
+A pool does not have to be mounted to receive its copy. If the pool's
+`zfsutilities` dataset is not mounted, the backup mounts it for the moment
+and unmounts it afterwards. A dataset that is already mounted is left as it
+is. **Restore Settings...** works the same way, so a backup on an unmounted
+pool still appears in its list.
+
+One thing does not travel: an extra permission entry on a settings file (a
+POSIX ACL). The copy keeps the file's ordinary permissions only, and a
+restore does not recreate the entry.
+
 The retention and the nightly time are not set in the GUI. They are the
 `retention_days`, `daily`, `daily_hour`, and `daily_minute` keys of the
 `settings_backup` section in the main config file (see the developer guide's

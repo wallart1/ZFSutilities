@@ -6,8 +6,8 @@
 # detection helpers (detect_stale_lio_files, detect_manifest_without_zvols,
 # detect_vm_refs_missing_live, detect_pool_identity), the
 # teardown/rebuild helpers used by zfsdelfs and zfs-send-receive, and the
-# pool-resident zfsutilities dataset helpers (state_dataset_mountpoint,
-# newest_iscsi_state_map).
+# pool-resident zfsutilities dataset helpers (state_dataset_mount,
+# state_dataset_finish, newest_iscsi_state_map).
 #
 # This library is sourced at the file level by:
 #   - zfsdelfs, to tear down iSCSI LUNs before destroying VM zvols.
@@ -15,8 +15,8 @@
 #   - repair-iscsi-luns and export-iscsi-state, for the discovery helpers.
 #   - setup-iscsi-targets and reconcile-iscsi-state, for the discovery and
 #     detection helpers.
-#   - backup-settings, for state_dataset_mountpoint (the settings copies
-#     live in the same <pool>/zfsutilities datasets as the state map).
+#   - backup-settings, for state_dataset_mount (the settings copies live in
+#     the same <pool>/zfsutilities datasets as the state map).
 #   - iscsi-recover-encrypted-luns and iscsi-add-encrypted-luns, to grant a
 #     (re)created LUN to every existing ACL initiator on its target.
 #   - check-prerequisites (--two-node, with ISCSI_LIB_NO_BOOTSTRAP=1), for
@@ -485,34 +485,240 @@ discover_zvols() {
 # File name of the state map inside each <pool>/zfsutilities dataset.
 : "${ISCSI_STATE_FILENAME:=iscsi-state.json}"
 
-# Echo the mountpoint of <pool>/zfsutilities, creating the dataset on first
-# use. Prints nothing and returns 1 when the dataset cannot be created or
-# resolved to a usable mountpoint. Shared by every writer of pool-resident
-# zfsutilities files (export-iscsi-state's state map, backup-settings' dated
-# settings copies) so they all land in the same dataset the same way.
-state_dataset_mountpoint() {
-    local pool="$1" ds mnt
+# Run record of state_dataset_mount / state_dataset_finish: the datasets
+# this process opened, the lock each one holds (same order), the ones this
+# process mounted for the run, and — a subset of those — the ones whose
+# mountpoint directory the mount had to create. Cleared by
+# state_dataset_finish.
+declare -ga _state_ds_opened=()
+declare -ga _state_ds_lock_ids=()
+declare -ga _state_ds_mounted=()
+declare -ga _state_ds_made_dir=()
+# yes once this process armed its EXIT-trap backstop (state_dataset_finish);
+# append_exit_trap keeps every registration, so it is armed exactly once.
+declare -g _state_ds_trap_armed=no
+# Mountpoint of the dataset state_dataset_mount opened last (empty on refusal).
+_state_ds_mnt=""
+
+# Unmount dataset $1 when THIS process mounted it (a no-op for any other
+# dataset). zfs unmount also unmounts every mounted descendant and cascades
+# away from anything stacked beneath the path, so a mount sitting there means
+# "leave it mounted and say so", never "take the others down". "not currently
+# mounted" is the goal state already reached and counts as success.
+# zfs unmount leaves the mountpoint directory in place, so a directory this
+# run's mount created is removed again (rmdir — only when it is empty): the
+# path ends as it was found. A directory that was already there stays.
+_state_ds_unmount() {
+    local ds="$1" mnt="" err="" beneath="" i mine="" made_dir=""
+    for ((i = 0; i < ${#_state_ds_mounted[@]}; i++)); do
+        [[ "${_state_ds_mounted[i]}" == "$ds" ]] && mine=yes
+    done
+    [[ "$mine" == yes ]] || return 0
+
+    mnt=$(zfs list -H -o mountpoint "$ds" 2>/dev/null) || mnt=""
+    beneath=$(findmnt -rn -o TARGET -R "$mnt" 2>/dev/null | grep -c .) || beneath=0
+    if [[ -z "$mnt" || "$beneath" -gt 1 ]]; then
+        log_msg "WARN: Left ${ds} mounted — other mount(s) sit beneath ${mnt:-its mountpoint};" \
+            "unmount it yourself once they are gone"
+        return 0
+    fi
+    if ! err=$(zfs unmount "$ds" 2>&1); then
+        if [[ "$err" != *"not currently mounted"* ]]; then
+            log_msg "WARN: Left ${ds} mounted — unmount failed (${err%%$'\n'*})"
+            return 0
+        fi
+    fi
+    log_msg "VERB: Unmounted ${ds} (temporary mount from this run)"
+    for ((i = 0; i < ${#_state_ds_made_dir[@]}; i++)); do
+        [[ "${_state_ds_made_dir[i]}" == "$ds" ]] && made_dir=yes
+    done
+    if [[ "$made_dir" == yes ]]; then
+        rmdir -- "$mnt" 2>/dev/null || true
+        _state_ds_made_dir=("${_state_ds_made_dir[@]/$ds/}")
+        # Drop the empty slots the substitution left behind.
+        for ((i = ${#_state_ds_made_dir[@]} - 1; i >= 0; i--)); do
+            [[ -n "${_state_ds_made_dir[i]}" ]] || unset '_state_ds_made_dir[i]'
+        done
+        _state_ds_made_dir=("${_state_ds_made_dir[@]}")
+    fi
+    for ((i = ${#_state_ds_mounted[@]} - 1; i >= 0; i--)); do
+        [[ "${_state_ds_mounted[i]}" == "$ds" ]] && unset '_state_ds_mounted[i]'
+    done
+    _state_ds_mounted=("${_state_ds_mounted[@]}")
+    return 0
+}
+
+# Close one dataset that state_dataset_mount refused after taking its lock:
+# unmount it when this process mounted it, release its lock, drop the record.
+_state_ds_forget() {
+    local ds="$1" i
+    _state_ds_unmount "$ds"
+    for ((i = 0; i < ${#_state_ds_opened[@]}; i++)); do
+        if [[ "${_state_ds_opened[i]}" == "$ds" ]]; then
+            zfslock_release "${_state_ds_lock_ids[i]}" || true
+            unset '_state_ds_opened[i]' '_state_ds_lock_ids[i]'
+            break
+        fi
+    done
+    _state_ds_opened=("${_state_ds_opened[@]}")
+    _state_ds_lock_ids=("${_state_ds_lock_ids[@]}")
+    return 0
+}
+
+# Open <pool>/zfsutilities for a pool-resident write or read and leave its
+# mountpoint in $_state_ds_mnt; state_dataset_finish closes everything this
+# process opened. Shared by every writer of pool-resident zfsutilities files
+# (export-iscsi-state's state map, backup-settings' dated settings copies) so
+# they all reach the same dataset the same way.
+#
+# Must be called directly, never inside a command substitution: the open
+# record and the EXIT trap it arms belong to the caller's shell, and a
+# subshell would discard them — state_dataset_finish would never unmount.
+#
+# The sequence, in order:
+#   1. Take the dataset's write lock without waiting (the caller loads the
+#      lock manager: source_helper zfslockmanager). A conflict refuses the
+#      pool and the WARN names the holder: two writers must never share a
+#      temporary mount that one of them is about to remove.
+#   2. Create the dataset on first use — never with "nocreate": readers
+#      (backup-settings --list / --restore) leave the pools as they found
+#      them.
+#   3. A dataset that is mounted at runtime is used as it is. One that is
+#      not mounted is mounted for this run only, recorded, and returned to
+#      unmounted by state_dataset_finish — which also removes a mountpoint
+#      directory the mount had to create (zfs unmount leaves it in place).
+#   4. Verify that the mountpoint path leads to the mounted dataset itself.
+#      A leftover directory (an unmounted dataset's path on the boot disk) or
+#      a shadowed mount would otherwise take the write while the pool is
+#      reported as written.
+# Every refusal is one message naming the pool and returns 1 with
+# $_state_ds_mnt empty; the pool is left as it was found.
+# Usage: state_dataset_mount <pool> [nocreate]
+# Sets: $_state_ds_mnt (mountpoint directory, empty on refusal).
+state_dataset_mount() {
+    local pool="$1" nocreate="${2:-}"
+    local ds mnt="" mounted="" err="" line="" rc=0 had_dir=no
+    _state_ds_mnt=""
     ds="${pool}/zfsutilities"
 
+    # Fail closed: an unlocked open is not an option (see 1).
+    if ! declare -f zfslock_acquire >/dev/null 2>&1 \
+            || ! declare -f zfslock_conflict_holder >/dev/null 2>&1 \
+            || ! declare -f zfslock_release >/dev/null 2>&1; then
+        log_msg "WARN: Pool ${pool} skipped — the lock manager is not loaded" \
+            "(source_helper zfslockmanager)"
+        return 1
+    fi
+
+    # Already open in this process (a reader that lists and then restores):
+    # its lock is held and its mountpoint was verified — hand it back.
+    if [[ " ${_state_ds_opened[*]} " == *" ${ds} "* ]]; then
+        _state_ds_mnt=$(zfs list -H -o mountpoint "$ds" 2>/dev/null) || _state_ds_mnt=""
+        if [[ -n "$_state_ds_mnt" ]]; then
+            return 0
+        fi
+        return 1
+    fi
+
+    zfslock_acquire "$ds" "w" "pool-resident files in ${ds}" || rc=$?
+    if [[ "$rc" -eq 1 ]]; then
+        log_msg "WARN: ${ds} is locked by $(zfslock_conflict_holder) — pool ${pool} skipped"
+        return 1
+    fi
+    if [[ "$rc" -ne 0 ]]; then
+        log_msg "WARN: Could not verify the lock on ${ds} — pool ${pool} skipped"
+        return 1
+    fi
+    _state_ds_opened+=("$ds")
+    _state_ds_lock_ids+=("$zfslock_id")
+
     if ! zfs list -H -o name "$ds" >/dev/null 2>&1; then
-        if ! zfs create "$ds" >/dev/null 2>&1; then
-            log_msg "WARN: Could not create dataset ${ds} — pool ${pool} skipped"
+        if [[ "$nocreate" == "nocreate" ]]; then
+            log_msg "VERB: Dataset ${ds} does not exist — pool ${pool} skipped"
+            _state_ds_forget "$ds"
+            return 1
+        fi
+        if ! err=$(zfs create "$ds" 2>&1); then
+            log_msg "WARN: Could not create dataset ${ds} (${err%%$'\n'*}) — pool ${pool} skipped"
+            _state_ds_forget "$ds"
             return 1
         fi
         log_msg "INFO:   ✓ Created dataset ${ds} (first use)"
     fi
 
-    mnt=$(zfs list -H -o mountpoint "$ds" 2>/dev/null || true)
-    if [[ -z "$mnt" || "$mnt" == "-" || ! -d "$mnt" ]]; then
-        # Not an alarm: a configured pool whose state dataset is currently
-        # unmounted is a standing condition (backup pools spend most of
-        # their time this way); pool-resident files still reach every pool
-        # that can take them.
-        log_msg "INFO: Dataset ${ds} has no usable mountpoint (${mnt:-none}) —" \
-            "pool ${pool} skipped"
+    mnt=$(zfs list -H -o mountpoint "$ds" 2>/dev/null) || mnt=""
+    if [[ -z "$mnt" || "$mnt" == "-" || "$mnt" == "none" || "$mnt" == "legacy" ]]; then
+        log_msg "WARN: Dataset ${ds} has no usable mountpoint ('${mnt:-none}')" \
+            "— pool ${pool} skipped"
+        _state_ds_forget "$ds"
         return 1
     fi
-    printf '%s\n' "$mnt"
+
+    mounted=$(zfs get -H -o value mounted "$ds" 2>/dev/null) || mounted=""
+    if [[ "$mounted" != "yes" ]]; then
+        had_dir=no
+        [[ -d "$mnt" ]] && had_dir=yes
+        if ! err=$(zfs mount "$ds" 2>&1); then
+            log_msg "WARN: Could not mount ${ds} for this run (${err%%$'\n'*})" \
+                "— pool ${pool} skipped"
+            _state_ds_forget "$ds"
+            return 1
+        fi
+        if [[ "$had_dir" == no ]]; then
+            # The mount had to make the directory; _state_ds_unmount
+            # removes it again so the path ends as it was found.
+            _state_ds_made_dir+=("$ds")
+        fi
+        _state_ds_mounted+=("$ds")
+        log_msg "INFO:   ✓ Mounted ${ds} temporarily — it was not mounted;" \
+            "unmounted again at the end"
+        if [[ "$_state_ds_trap_armed" == no ]] \
+                && declare -f append_exit_trap >/dev/null 2>&1; then
+            # Backstop for an abnormal end; state_dataset_finish is the
+            # normal close.
+            append_exit_trap state_dataset_finish
+            _state_ds_trap_armed=yes
+        fi
+    fi
+
+    # The (target, source, type) row of the filesystem that owns the path.
+    if ! line=$(findmnt -rn -o TARGET,SOURCE,FSTYPE -T "$mnt" 2>/dev/null) || [[ -z "$line" ]]; then
+        log_msg "WARN: Could not verify the mountpoint of ${ds} (findmnt gave no answer) —" \
+            "pool ${pool} skipped"
+        _state_ds_forget "$ds"
+        return 1
+    fi
+    if [[ "$line" != "$mnt $ds zfs" ]]; then
+        log_msg "WARN: ${mnt} does not lead to dataset ${ds} (findmnt: ${line}) —" \
+            "leftover directory or shadowed mount; pool ${pool} skipped"
+        _state_ds_forget "$ds"
+        return 1
+    fi
+
+    _state_ds_mnt="$mnt"
+    return 0
+}
+
+# Close every dataset this process opened through state_dataset_mount:
+# unmount the ones it mounted (newest first; a mountpoint directory the
+# mount created goes with it), then release the locks. The normal end of
+# every pool-resident operation, and — armed by the first temporary mount —
+# the EXIT-trap backstop for an abnormal one. Safe to call repeatedly;
+# errexit-safe.
+state_dataset_finish() {
+    local i
+    for ((i = ${#_state_ds_mounted[@]} - 1; i >= 0; i--)); do
+        _state_ds_unmount "${_state_ds_mounted[i]}"
+    done
+    _state_ds_mounted=()
+    _state_ds_made_dir=()
+    for ((i = 0; i < ${#_state_ds_lock_ids[@]}; i++)); do
+        zfslock_release "${_state_ds_lock_ids[i]}" || true
+    done
+    _state_ds_lock_ids=()
+    _state_ds_opened=()
+    _state_ds_mnt=""
+    return 0
 }
 
 # Print the string value of a top-level field in a JSON file (empty on any

@@ -1117,13 +1117,16 @@ anything firing.
 
 A dated copy of every settings file (the main config, the profiles, and
 the administrator files in `/etc/zfsutilities`), written by
-`backup-settings` into `<pool>/zfsutilities/settings-backups/` on every
-online pool so an OS-disk loss cannot lose them. A copy carries each file's
-content and permissions. Copies are kept for a
-configurable number of days (35 by default) and pruned automatically. The
-name covers the whole mechanism: the nightly cron run, the GUI's
-**Settings → Backup Settings...** menu item, and the restore that stages
-the current settings aside before overwriting them.
+`backup-settings` into the [state dataset](#state-dataset) of every online
+pool (under `settings-backups/`) so an OS-disk loss cannot lose them. A
+pool whose dataset is not mounted still gets its copy, through a
+[temporary mount](#temporary-mount). The copy carries each file's content
+and ordinary permissions (timestamps travel when the pool accepts them;
+ownership, POSIX ACLs, and extended attributes are not carried). Copies
+are kept for a configurable number of days (35 by default) and pruned
+automatically. The name covers the whole mechanism: the nightly cron run,
+the GUI's **Settings → Backup Settings...** menu item, and the restore
+that stages the current settings aside before overwriting them.
 
 ## shadowed mount
 
@@ -1176,6 +1179,16 @@ the data in the profile's block size. After the original is removed from
 the source pool, the staging copy is sent back by `zfs send | zfs receive`
 and becomes the rewritten dataset; the staging copy itself is removed.
 
+## state dataset
+
+The dataset `<pool>/zfsutilities` on each pool. It holds the product's own
+pool-resident files: the iSCSI state map (`iscsi-state.json`), a copy of
+`node.conf`, and the [settings backups](#settings-backup). The scripts
+`export-iscsi-state` and `backup-settings` create it on first use. A script
+that reads or writes it takes the dataset's [dataset lock](#dataset-lock)
+first. A state dataset that is not mounted gets a
+[temporary mount](#temporary-mount) for the run.
+
 ## state dir
 
 The product's persistent runtime-state directory (`/var/lib/zfsutilities`
@@ -1227,6 +1240,17 @@ guests with no /dev/kvm passthrough, so every lab VM boots under TCG
 ("a TCG boot", `kvm=0`): much slower than KVM but faithful, which is
 why lab boot proofs are timed generously and judged by behavior, not
 speed.
+
+## temporary mount
+
+A mount a script makes for the length of one run and removes at the end. A
+[state dataset](#state-dataset) that is not mounted when a run starts is
+mounted this way, used, and unmounted again, so a pool that is kept
+unmounted still receives its state map and settings backups. A dataset
+that is already mounted is used as it is and is never unmounted by the
+run. The script first checks that the mountpoint path really leads to the
+mounted dataset: a leftover directory or a [shadowed mount](#shadowed-mount)
+would take the write instead.
 
 ## test lock directory
 

@@ -1962,7 +1962,9 @@ sudo export-iscsi-state [--check] [--force] [--print-map]
 
 **Prerequisites:** `targetcli` (as for [`repair-iscsi-luns`](#repair-iscsi-luns-storage-node))
 for every mode except `--print-map`; pools listed in the node config provide
-the write targets. Pool-wide snapshot/retention policies (no explicit
+the write targets. The write also needs `findmnt` (util-linux), which
+verifies each state dataset's mountpoint before a file is written.
+Pool-wide snapshot/retention policies (no explicit
 includes) pick up the new `zfsutilities` dataset automatically and provide
 the map's history.
 
@@ -1980,7 +1982,8 @@ the map's history.
 
 | Script | Purpose |
 | ------ | ------- |
-| `lib/iscsi-lib.sh` | Shared targetcli parsers (`parse_backstores`, `parse_target_luns`, `parse_target_acls`) |
+| `lib/iscsi-lib.sh` | Shared targetcli parsers (`parse_backstores`, `parse_target_luns`, `parse_target_acls`); `newest_iscsi_state_map` (newest-map discovery); `state_dataset_mount` and `state_dataset_finish` (open and close each `<pool>/zfsutilities` dataset) |
+| `bin/zfslockmanager` | The write lock on every `<pool>/zfsutilities` dataset the write opens |
 
 **Data structures consumed / produced:**
 
@@ -2025,22 +2028,32 @@ the map's history.
    export after install), fall back to the manifest-count floor instead.
    `--force` overrides either fence; this keeps a half-restored LIO tree from
    destroying the recovery authority.
-7. For every pool in the node config: skip offline pools with an informational
-   note (a deliberately offline pool is a standing condition); create the
-   `<pool>/zfsutilities` dataset on first use; atomically install
+7. For every pool in the node config, open `<pool>/zfsutilities` through
+   `state_dataset_mount` (`lib/iscsi-lib.sh`). It takes the dataset's write
+   lock without waiting, creates the dataset on first use, mounts it for
+   this run when it is not mounted, and verifies that the mountpoint path
+   leads to the dataset itself. An offline pool is skipped with an
+   informational note (a deliberately offline pool is a standing
+   condition). A lock conflict, a refused mount, or a path that leads
+   elsewhere skips the pool with a `WARN`. Then atomically install
    `iscsi-state.json` and the `node.conf` copy (temp file + `mv` in the
    destination directory).
-8. Fail when no pool received the map.
+8. Close every opened dataset with `state_dataset_finish`: a dataset
+   mounted for the run is unmounted, one that was already mounted stays.
+9. Fail when no pool received the map.
 
 **Return codes / side effects:**
 
 | Code | Meaning |
 | ---- | ------- |
 | `0`  | Map written to at least one pool, `--check` found no drift, or `--print-map` dumped the newest map |
-| `1`  | Invalid option, not on the storage host, not root, degraded-state or map-loss refusal, no pool writable, or (`--check`) drift detected, or (`--check`/`--print-map`) no map found |
+| `1`  | Invalid option, not on the storage host, not root, degraded-state or map-loss refusal, no pool took the map, or (`--check`) drift detected, or (`--check`/`--print-map`) no map found |
 
 Side effects: may create a `<pool>/zfsutilities` dataset per pool; writes
-`iscsi-state.json` and `node.conf` on every online pool.
+`iscsi-state.json` and `node.conf` on every online pool. A dataset that is
+not mounted when the run starts is mounted for the run and unmounted at the
+end; one that is mounted is left as it is. A mountpoint directory the
+mount had to create is removed again.
 
 ---
 

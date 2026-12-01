@@ -359,6 +359,8 @@ Scripts and modules that have lock integration:
 | zfsrestoresendstream | `w` | destination dataset per receive |
 | zfsmount | `w` | each dataset being mounted/unmounted |
 | zfsunmount | `w` | each dataset being unmounted |
+| export-iscsi-state | `w` | each `<pool>/zfsutilities` dataset written (non-blocking; busy → pool skipped with a WARN naming the holder; via `state_dataset_mount`) |
+| backup-settings | `w` | each `<pool>/zfsutilities` dataset opened by the backup, `--list`, or `--restore` (non-blocking; busy → pool skipped; via `state_dataset_mount`) |
 | zfsretain | `w` | filesystem being retained |
 | zfscleanup | `w` | per dataset (via `zfsretain`) |
 | zfsdelsnap | `w` | snapshot's parent dataset |
@@ -383,5 +385,3 @@ Scripts and modules that have lock integration:
 | retention\_actions.py | `w` | pool-level pre-flight check before prune |
 | zfsdailybackup |  | orchestrates other scripts |
 | zfssendoffsite |  | orchestrates other scripts |
-
-

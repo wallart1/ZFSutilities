@@ -1555,9 +1555,18 @@ online pool (two-node only; silently no-ops in single-node mode).
 | `FATAL: targetcli not found. ...` | The LIO target stack is not installed on this storage host | Install `targetcli-fb` |
 | `INFO: Targets: ..., backstores: ...` | Live-topology summary before rendering the map | Informational |
 | `INFO: Pool ... is offline — state map not written there` | A configured pool is not imported; the map is still written to every online pool | Informational; expected for deliberately offline pools |
-| `INFO: ✓ Created dataset ... (first use)` / `WARN: Could not create dataset ... — pool ... skipped` | The `<pool>/zfsutilities` dataset was created, or creation failed | On failure, check pool health/permissions and rerun |
-| `INFO: Dataset ... has no usable mountpoint (...) — pool ... skipped` | The state dataset exists but is not currently mounted (a standing condition for backup pools); the map still reaches every pool that can take it | Informational; remount the dataset if this pool should carry the map |
-| `WARN: Could not create a temp file next to ...` / `WARN: Could not stage ...` / `WARN: Could not install ...` | An atomic install step failed for one pool's map | That pool keeps its previous map; check free space/permissions and rerun |
+| `INFO: ✓ Created dataset ... (first use)` / `WARN: Could not create dataset ... (...) — pool ... skipped` | The `<pool>/zfsutilities` dataset was created, or creation failed (the message carries the `zfs` error text) | On failure, check pool health/permissions and rerun |
+| `WARN: ... is locked by <script> (pid <pid>, since <acquired>) — pool ... skipped` / `WARN: Could not verify the lock on ... — pool ... skipped` | The state dataset's write lock is held by another operation, or the lock manager could not answer. The pool is left untouched for this run | Let the holder finish (the Dashboard's Active Locks list shows it), then rerun |
+| `WARN: Pool ... skipped — the lock manager is not loaded (source_helper zfslockmanager)` | The calling script did not load the lock manager; the helper refuses every pool rather than write without a lock | Installation defect: report it |
+| `FATAL: Lock manager unavailable — no pool dataset can be opened` | The lock manager could not start, so no pool dataset may be opened | Check that `/run/lock/zfsutilities` can be created, then rerun |
+| `INFO: ✓ Mounted ... temporarily — it was not mounted; unmounted again at the end` / `VERB: Unmounted ... (temporary mount from this run)` | The state dataset was not mounted when the run started: it was mounted for this run only and returned to unmounted | Informational; the pool keeps its unmounted state |
+| `WARN: Could not mount ... for this run (...) — pool ... skipped` | `zfs mount` refused the temporary mount (the message carries its error text, for example a locked encrypted dataset) | Fix what the error names (load the key, check the pool), then rerun |
+| `WARN: Dataset ... has no usable mountpoint ('...') — pool ... skipped` | The state dataset's mountpoint is `legacy`, `none`, or unset, so no file path leads to it | Set a real mountpoint on the dataset, then rerun |
+| `WARN: ... does not lead to dataset ... (findmnt: ...) — leftover directory or shadowed mount; pool ... skipped` | ZFS reports the dataset mounted, but the mountpoint path leads to another filesystem: a directory left behind by an unmounted dataset, or a later mount over an ancestor. A write would land in the wrong filesystem | Run **Repair Mount Order** on the Dashboard for a shadowed mount, or remove the leftover directory; then rerun |
+| `WARN: Could not verify the mountpoint of ... (findmnt gave no answer) — pool ... skipped` | The mount table gave no answer for the dataset's path | Check that `findmnt` (util-linux) is installed, then rerun |
+| `WARN: Left ... mounted — other mount(s) sit beneath ...; unmount it yourself once they are gone` | A dataset mounted for this run has mounts beneath its path, and `zfs unmount` would take them down too | Unmount what sits beneath, then `zfs unmount` the dataset yourself |
+| `WARN: Left ... mounted — unmount failed (...)` | The run mounted the dataset, but `zfs unmount` refused (the message carries its error text) | Unmount it yourself once whatever holds it is gone |
+| `WARN: Could not create a temp file next to ...` / `WARN: Could not stage ... (...)` / `WARN: Could not install ... (...)` | An atomic install step failed for one pool's map (the message carries the tool's error text) | That pool keeps its previous map; check free space/permissions and rerun |
 | `INFO: ✓ State map written to .../zfsutilities` / `INFO: ✓ State map written to ... pool(s)` | Per-pool and final write confirmations | Informational |
 | `LOSS: target ... LUN ... -> ... would be lost while still expected` (stdout lines) | Map-loss fence, per-loss detail lines: a `(iqn, lun) → backstore` mapping the newest pool map records would disappear from the new state while its backstore is still in the manifest (or the manifest is absent/empty with backstores live) — the count floor passes this shape when every backstore is loaded but few are mapped | The pool map was NOT overwritten; restore the missing mappings (load keys/import pools, or run `sudo reconcile-iscsi-state`), or rerun with `--force` to record it deliberately |
 | `FATAL: Live state would drop still-expected LUN mapping(s) from the pool map (see LOSS lines)` | The map-loss fence refusal summary (a mapping may vanish only when its backstore left the manifest — the intentional-change authority) | Resolve the degradation, or rerun with `--force` |
@@ -1570,7 +1579,7 @@ online pool (two-node only; silently no-ops in single-node mode).
 | `DRIFT: ...` (stdout lines) / `WARN: Drift detected between live state and the pool map (see DRIFT lines)` | `--check` found differences it cannot attribute to locked keys: moved LUNs, missing/extra backstores, ACL changes, node-identity (`iqn_prefix`/`storage_ip`) drift, or missing LUNs whose keys are already loaded / dataset is unencrypted or unreadable — typically manual `targetcli` edits since the last export. Grant-pair drift is included once the map records pairs (`ACL ... grant mapped_lun ... moved/missing live/is not in the map`); against a legacy name-list map the grants comparison stays silent (that map carries no pairs) | Review the lines; run `sudo export-iscsi-state` to record the now-intended state |
 | `DRIFT: pools....: GUID changed: map has '...', live has '...' (pool renamed or replaced?)` | `--check` pool-identity fence: the map recorded a different GUID for a pool name that is still imported — the pool under that name was renamed or replaced (a name present on one side only is not drift: an offline configured pool omits its GUID) | Verify which physical pool carries the name; resolve the identity by hand, then re-export to record the new GUID deliberately |
 | `FATAL: No iscsi-state.json found on any online pool — run export-iscsi-state first` | `--check`/`--print-map` found no map on any pool | Run `sudo export-iscsi-state` once, then retry |
-| `FATAL: Could not create a temp file for the state map` / `FATAL: State map was not written to any pool` | No temp file could be staged, or every configured pool was skipped (offline/unwritable) | Check pool availability and permissions; at least one online pool is required |
+| `FATAL: Could not create a temp file for the state map` / `FATAL: State map was not written to any pool` | No temp file could be staged, or every configured pool was skipped (offline, locked, unmountable, or unwritable) | Check pool availability and permissions; at least one online pool is required |
 
 ### [reconcile-iscsi-state](../commands-and-modules/two-node.md#reconcile-iscsi-state-storage-node)
 
@@ -1844,8 +1853,10 @@ See also [zfs-migrate-send](#zfs-migrate-send) under Backup and Send/Receive for
 
 Pool-resident settings backups with day-based retention. The
 `<pool>/zfsutilities` dataset messages (`Created dataset ... (first use)`,
-`no usable mountpoint`) come from the shared helper and are cataloged under
-[export-iscsi-state](#export-iscsi-state).
+the temporary-mount lines, and the lock, mount, and mountpoint refusals)
+come from the shared helper and are cataloged under
+[export-iscsi-state](#export-iscsi-state). They appear for `--list` and
+`--restore` as well as for the backup.
 
 | Message prefix | Meaning | Response |
 | -------------- | ------- | -------- |
@@ -1858,11 +1869,11 @@ Pool-resident settings backups with day-based retention. The
 | `WARN: Could not prune ...` | An old backup entry could not be removed | The entry stays; check pool health, then rerun |
 | `VERB: Timestamps not carried to ...` | The destination refused the source's timestamps | None; the file carries the time of the copy instead |
 | `FATAL: No settings files found to back up on ...` | Nothing in the settings set could be staged | Install/configure ZFSutilities first |
-| `FATAL: Settings backup was not written to any pool on ...` | No online pool accepted the backup | Check `zpool list`; at least one pool must be online with a writable `zfsutilities` dataset |
+| `FATAL: Settings backup was not written to any pool on ...` | No pool accepted the backup: every configured pool is offline, locked, unmountable, or unwritable | Read the per-pool `WARN` lines above it; at least one pool must take the copy |
 | `FATAL: Invalid timestamp: ... (expected YYYYmmddTHHMMSS)` | `--restore` was given a malformed timestamp | Use a timestamp exactly as `--list` printed it |
 | `FATAL: No settings backup ... on any online pool` | No online pool holds a backup with that timestamp | List the available backups first (`backup-settings --list`) |
 | `FATAL: Nothing was restored from ...` | The chosen backup directory holds none of the settings files | Take a fresh backup and retry |
-| `FATAL: Another backup-settings run holds ...` | Another backup or restore holds the advisory lock | Wait for the other run to finish |
+| `FATAL: Another backup-settings run holds ...` | Another backup or restore run holds the `flock` that serializes the two. A dataset lock held by another operation is reported per pool instead, as the `WARN` naming the holder | Wait for the other run to finish |
 | `INFO: Staged ... settings file(s) (retention ... days)` | The settings set was collected and the retention in force | Informational |
 | `INFO: ✓ Settings backup written to ...` / `INFO: ✓ Settings backup refreshed in ...` | One pool received (or re-received) the dated copy | Informational |
 | `INFO: ✓ Settings backup written to ... pool(s)` | Final outcome of a backup run | Informational |
@@ -2999,7 +3010,7 @@ Headless runner for scheduled profiles (cron): loads a profile JSON, builds its 
 | `WARN: Pool '...' unregistered or offline — restore skipped` | Managed-pool scope: the restore profile's source or destination names a non-managed pool | Restore aborts with rc=1 |
 | `FATAL: No active steps to run` | The profile produced zero executable steps | Profile aborts with rc=1 |
 | `INFO: Dry-run: Skipping snapfile cleanup (preserved for real run)` | Dry-run keeps the snapfile for the real run | Cleanup skipped |
-| `INFO: Removed snapshot file` | The snapfile was removed after a successful (non-dry-run) run | Informational |
+| `DEBUG: Removed snapshot file` | The snapfile was removed after a successful (non-dry-run) run | Informational |
 | `WARN: Post-backup command exited with rc=...` | The post-backup script failed (runs even after fatal errors) | Informational; rc recorded |
 | `FATAL: No offsite pool online.` | No offsite-candidate pool is online | Offsite profile aborts with rc=1 |
 | `INFO: Offsite pool: ...` | The target pool detected for `<offsite>` substitution | Informational |

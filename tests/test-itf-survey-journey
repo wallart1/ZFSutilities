@@ -1241,69 +1241,58 @@ test_recipe_vmdisk_flows() {
 }
 
 test_recipe_backup_settings() {
-    test_start "backup-settings recipe: real pool write, mode contract, --list, convergence"
-    local root run out
+    test_start "backup-settings recipe: pool write, temporary mount, --list/--restore, convergence"
+    local root run out script
     root="$(make_itf_root "$tmp_root/root29")"
     run="$tmp_root/run29"; mkdir -p "$run"
-    # The happy guest: every online pool receives the entry with its
-    # modes intact, --list prints the rows, the created dataset goes.
+    # The happy guest: the 3-leg script completes and prints LEG-OK.
     out="$(_source_survey "$root" "$run" '
-        EXECS=""
-        itf_guest_exec() {
-            EXECS+="$2|"
-            echo "INFO:   ✓ Settings backup written to zfstest1/settings-backups/20261130T120000"
-            echo "INFO:   ✓ Settings backup written to 2 pool(s)"
-            echo "backup-settings-rc=0"
-            echo "20261130T120000|zfstest1|4"
-            echo "list-rc=0"
-            echo "entry zfstest1 config=600 profile=664 manifest=yes"
-            echo "entry zfstest2 config=600 profile=664 manifest=yes"
-            echo "entry zfstest3 OFFLINE"
-            echo "destroyed zfstest1/zfsutilities"
+        FEED_SCRIPT=""
+        itf_guest_exec_feed() {
+            FEED_SCRIPT="$2"
+            echo "LEG-STEP: 1/3 a real backup onto the pool(s) this node writes to"
+            echo "LEG-WRITTEN: zfstest1"
+            echo "LEG-OK"
             return 0
         }
         survey_recipe_backup_settings 10.0.0.1 cli-backup-settings accept "'"$run"'/bs.log"
         echo "steps=$_steps"
-        echo "execs=$EXECS"
+        echo "feed=$FEED_SCRIPT"
     ')"
     assert_contains "$out" "pass:item cli-backup-settings"
-    printf '%s\n' "$out" | grep -qF "./bin/backup-settings --list" \
+    script="$run/leg-backup-settings.sh"
+    [[ -f "$script" ]] || { test_fail "recipe did not emit leg-backup-settings.sh"; return; }
+    grep -qF "./bin/backup-settings --list" "$script" \
         || { test_fail "recipe never listed the backups"; return; }
-    printf '%s\n' "$out" | grep -qF "zfs destroy -r" \
-        || { test_fail "recipe never converges the dataset it created"; return; }
-    printf '%s\n' "$out" | grep -qF "chmod 600" \
-        || { test_fail "recipe never seeds a 0600 config for the mode check"; return; }
+    grep -qF "./bin/backup-settings --restore" "$script" \
+        || { test_fail "recipe never exercised --restore"; return; }
+    grep -qF "Mounted \$ds temporarily" "$script" \
+        || { test_fail "recipe never checked the temporary mount"; return; }
+    grep -qF "zfs destroy -r" "$script" \
+        || { test_fail "recipe never converges datasets it created"; return; }
 
-    # A failed pool write fails the item with the step named.
+    # A failing leg (non-zero exit) fails the item.
     out="$(_source_survey "$root" "$run" '
-        itf_guest_exec() {
-            echo "WARN: Could not copy settings onto pool zfstest1 — skipped"
-            echo "backup-settings-rc=1"
-            echo "list-rc=0"
-            echo "entry zfstest1 MISSING"
-            return 0
+        itf_guest_exec_feed() {
+            echo "LEG-FAIL: backup-settings exited 1"
+            return 1
         }
         survey_recipe_backup_settings 10.0.0.1 cli-backup-settings accept "'"$run"'/bs2.log"
         echo "steps=$_steps"
     ')"
     assert_contains "$out" "fail:item cli-backup-settings"
-    assert_contains "$out" "did not exit 0"
+    assert_contains "$out" "leg rc=1"
 
-    # An entry whose config lost its 0600 on the pool fails the mode check.
+    # A zero exit without LEG-OK still fails (truncated / aborted stream).
     out="$(_source_survey "$root" "$run" '
-        itf_guest_exec() {
-            echo "INFO:   ✓ Settings backup written to 1 pool(s)"
-            echo "backup-settings-rc=0"
-            echo "20261130T120000|zfstest1|4"
-            echo "list-rc=0"
-            echo "entry zfstest1 config=644 profile=664 manifest=yes"
+        itf_guest_exec_feed() {
+            echo "LEG-STEP: 1/3 a real backup onto the pool(s) this node writes to"
             return 0
         }
         survey_recipe_backup_settings 10.0.0.1 cli-backup-settings accept "'"$run"'/bs3.log"
         echo "steps=$_steps"
     ')"
     assert_contains "$out" "fail:item cli-backup-settings"
-    assert_contains "$out" "no pool carries the 0600 config"
     test_pass
 }
 

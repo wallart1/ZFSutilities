@@ -61,25 +61,72 @@ targetcli() {
     esac
 }
 
-# ZFS mock: dataset existence, mountpoint resolution, and create capture.
+# ZFS mock: dataset existence, mountpoint resolution, mount state, create
+# capture, keystatus. Everything a run changes lives on the FILESYSTEM, the
+# way the kernel keeps it: main() runs inside a command substitution and the
+# script captures each tool's error text in a nested one, so in-memory state
+# set there never reaches the assertions — nor the next zfs call. Datasets a
+# test registers in the parent shell may stay in the arrays below; anything
+# created during a run is recorded in <pools root>/.ds/<dataset> (line 1 the
+# mountpoint, line 2 the dataset name). A mount is the marker file
+# <pools root>/.mounts/<dataset>. The mount state is faithful to the real
+# thing (files visible only while mounted; the mountpoint directory comes
+# and goes with the mount), and the findmnt mock answers from the same
+# table. Twin of the mock in test-backup-settings.
 declare -A _mock_zfs_dataset=()
 declare -A _mock_zfs_mountpoint=()
+declare -A _mock_zfs_mounted=()
 declare -A _mock_zfs_keystatus=()
 _mock_zfs_create_calls=()
 _mock_zfs_create_log=""
+_mock_zfs_ops_log=$(mktemp)
+_mock_mount_rc=0
+_mock_mount_err=""
+declare -A _mock_mounts_beneath=()
+declare -A _mock_shadowed=()
+
+_mock_ds_file() { printf '%s/.ds/%s\n' "$_mock_pools_root" "${1//\//_}"; }
+_mock_mount_file() { printf '%s/.mounts/%s\n' "$_mock_pools_root" "${1//\//_}"; }
+
+# Echo a dataset's mountpoint; fails when the dataset does not exist.
+_mock_ds_mountpoint() {
+    local ds="$1"
+    if [[ -n "${_mock_zfs_dataset[$ds]+x}" ]]; then
+        printf '%s\n' "${_mock_zfs_mountpoint[$ds]:--}"
+    elif [[ -f "$(_mock_ds_file "$ds")" ]]; then
+        sed -n 1p "$(_mock_ds_file "$ds")"
+    else
+        return 1
+    fi
+}
+
+# Echo yes or no: is the dataset mounted?
+_mock_is_mounted() {
+    local ds="$1"
+    if [[ -e "$(_mock_mount_file "$ds")" ]]; then
+        echo yes
+    else
+        echo "${_mock_zfs_mounted[$ds]:-no}"
+    fi
+}
 
 zfs() {
     if [[ "$1" == "list" && "$2" == "-H" && "$3" == "-o" ]]; then
-        local field="$4" ds="$5"
-        if [[ -n "${_mock_zfs_dataset[$ds]+x}" ]]; then
-            if [[ "$field" == "name" ]]; then
-                echo "$ds"
-            elif [[ "$field" == "mountpoint" ]]; then
-                echo "${_mock_zfs_mountpoint[$ds]:--}"
-            fi
-            return 0
+        local field="$4" ds="$5" mnt
+        mnt=$(_mock_ds_mountpoint "$ds") || return 1
+        if [[ "$field" == "name" ]]; then
+            echo "$ds"
+        elif [[ "$field" == "mountpoint" ]]; then
+            echo "$mnt"
         fi
-        return 1
+        return 0
+    fi
+    if [[ "$1" == "get" && "$2" == "-H" && "$3" == "-o" && "$4" == "value" \
+            && "$5" == "mounted" ]]; then
+        local ds="$6"
+        _mock_ds_mountpoint "$ds" >/dev/null || return 1
+        _mock_is_mounted "$ds"
+        return 0
     fi
     if [[ "$1" == "create" ]]; then
         _mock_zfs_create_calls+=("$2")
@@ -87,14 +134,54 @@ zfs() {
         # command-substitution subshell in the tests below, and the array
         # update would be lost at the subshell boundary.
         [[ -n "${_mock_zfs_create_log:-}" ]] && printf '%s\n' "$2" >> "$_mock_zfs_create_log"
+        echo "create $2" >> "$_mock_zfs_ops_log"
         _mock_zfs_dataset["$2"]=1
         # A freshly created <pool>/zfsutilities dataset mounts under the
         # pool's fake root, mirroring real default-mountpoint behavior.
+        local mnt
         if [[ "$2" == */zfsutilities && -n "$_mock_pools_root" ]]; then
             local p="${2%/zfsutilities}"
-            mkdir -p "${_mock_pools_root}/${p}"
-            _mock_zfs_mountpoint["$2"]="${_mock_pools_root}/${p}"
+            mnt="${_mock_pools_root}/${p}"
+        else
+            mnt="${_mock_pools_root}/${2//\//_}"
         fi
+        mkdir -p "$mnt" "${_mock_pools_root}/.ds" "${_mock_pools_root}/.mounts"
+        _mock_zfs_mountpoint["$2"]="$mnt"
+        printf '%s\n%s\n' "$mnt" "$2" > "$(_mock_ds_file "$2")"
+        # Real ZFS mounts a new dataset whose parent is mounted.
+        : > "$(_mock_mount_file "$2")"
+        return 0
+    fi
+    if [[ "$1" == "mount" ]]; then
+        local ds="$2" mnt
+        echo "mount $ds" >> "$_mock_zfs_ops_log"
+        if [[ "$_mock_mount_rc" -ne 0 ]]; then
+            echo "zfs: $_mock_mount_err" >&2
+            return "$_mock_mount_rc"
+        fi
+        mnt=$(_mock_ds_mountpoint "$ds") || return 1
+        # A leftover directory at the path is covered by the mount.
+        rm -rf -- "$mnt"
+        if [[ -d "${mnt}.__dataset" ]]; then
+            mv -- "${mnt}.__dataset" "$mnt"
+        else
+            mkdir -p "$mnt"
+        fi
+        mkdir -p "${_mock_pools_root}/.mounts"
+        : > "$(_mock_mount_file "$ds")"
+        return 0
+    fi
+    if [[ "$1" == "unmount" ]]; then
+        local ds="$2" mnt
+        echo "unmount $ds" >> "$_mock_zfs_ops_log"
+        mnt=$(_mock_ds_mountpoint "$ds") || return 1
+        if [[ -d "$mnt" ]]; then
+            mv -- "$mnt" "${mnt}.__dataset"
+        fi
+        # Real zfs unmount leaves the mountpoint directory in place (measured
+        # on the lab guest, ZFS 2.3.9): an empty directory stays.
+        mkdir -p "$mnt"
+        rm -f -- "$(_mock_mount_file "$ds")"
         return 0
     fi
     # keystatus probe for the --check keys-pending verdict: answers from
@@ -109,6 +196,83 @@ zfs() {
         return 1
     fi
     return 0
+}
+
+# The findmnt answer for one dataset, when its mountpoint is the path
+# asked about; fails when it is another dataset's path.
+_mock_findmnt_answer() {
+    local ds="$1" mnt="$2" target="$3" recurse="$4" i
+    [[ "$mnt" == "$target" ]] || return 1
+    if [[ "$recurse" == true ]]; then
+        [[ "$(_mock_is_mounted "$ds")" == yes ]] || return 1
+        echo "$mnt"
+        for ((i = 1; i <= ${_mock_mounts_beneath[$mnt]:-0}; i++)); do
+            echo "${mnt}/stacked-${i}"
+        done
+        return 0
+    fi
+    if [[ -n "${_mock_shadowed[$mnt]+x}" ]]; then
+        echo "${_mock_shadowed[$mnt]}"
+        return 0
+    fi
+    if [[ "$(_mock_is_mounted "$ds")" == yes ]]; then
+        echo "${mnt} ${ds} zfs"
+        return 0
+    fi
+    [[ -d "$mnt" ]] || return 1
+    # Not mounted: a directory at its path is a leftover on the boot disk.
+    echo "/ /dev/fake-pve-root ext4"
+    return 0
+}
+
+# findmnt mock over the same mount table. The two shapes the library uses:
+#   -T <path>  one "<target> <source> <fstype>" row naming the filesystem
+#              that owns the path: the dataset's own mount while it is
+#              mounted, the boot disk for a leftover directory, nothing for
+#              a missing path
+#   -R <path>  one TARGET row per mount at and beneath the path
+findmnt() {
+    local cols="" target="" recurse=false ds mnt f
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -rn) shift ;;
+            -o) cols="$2"; shift 2 ;;
+            -R) recurse=true; shift ;;
+            -T) target="$2"; shift 2 ;;
+            *) target="$1"; shift ;;
+        esac
+    done
+    for ds in "${!_mock_zfs_mountpoint[@]}"; do
+        _mock_findmnt_answer "$ds" "${_mock_zfs_mountpoint[$ds]}" "$target" "$recurse" \
+            && return 0
+    done
+    [[ -d "$_mock_pools_root/.ds" ]] || return 1
+    for f in "$_mock_pools_root"/.ds/*; do
+        [[ -f "$f" ]] || continue
+        mnt=$(sed -n 1p "$f")
+        ds=$(sed -n 2p "$f")
+        _mock_findmnt_answer "$ds" "$mnt" "$target" "$recurse" && return 0
+    done
+    return 1
+}
+
+# The harness's lock stubs (as test-lib.sh defines them), so a test that
+# replaces them — a planted conflict, the real holder description — can put
+# them back.
+_lock_core_text=$(declare -f zfslock_init zfslock_acquire zfslock_wait_or_resolve \
+    zfslock_release zfslock_release_all)
+restore_lock_stubs() {
+    eval "$_lock_core_text"
+    zfslock_conflict_holder() { printf 'unknown holder\n'; }
+}
+
+# The real zfslock_conflict_holder for one test: sourcing the manager
+# replaces every lock stub, so the five the harness owns go back on top of
+# it; the real holder description stays until restore_lock_stubs.
+use_real_conflict_holder() {
+    # shellcheck disable=SC1090
+    source "$old_mydir/bin/zfslockmanager"
+    eval "$_lock_core_text"
 }
 
 # The evaluated script calls find_zfsutility_script to locate rootcheck.
@@ -145,8 +309,8 @@ set +euo pipefail
 # Scratch root holding per-pool fake mountpoints; recreated per test.
 _mock_pools_root=""
 
-# Register an online pool with a pre-existing zfsutilities dataset whose
-# mountpoint is a fresh scratch directory.
+# Register an online pool with a pre-existing, mounted zfsutilities dataset
+# whose mountpoint is a fresh scratch directory.
 register_online_pool() {
     local pool="$1"
     [[ -d "$_mock_pools_root" ]] || _mock_pools_root=$(mktemp -d)
@@ -154,8 +318,29 @@ register_online_pool() {
     mkdir -p "$mnt"
     _mock_zfs_dataset["${pool}/zfsutilities"]=1
     _mock_zfs_mountpoint["${pool}/zfsutilities"]="$mnt"
+    _mock_zfs_mounted["${pool}/zfsutilities"]=yes
     local online="${_mock_zpool_list:+${_mock_zpool_list}$'\n'}${pool}"
     _mock_zpool_list="$online"
+}
+
+# Put a registered pool's state dataset into the unmounted state the way
+# real ZFS leaves it: the files are hidden and the mountpoint directory is
+# gone. With "leftover", an empty directory stays at the path instead — the
+# residue a failed export or a manual unmount leaves on the boot disk.
+set_dataset_unmounted() {
+    local pool="$1" mode="${2:-}" mnt
+    mnt="${_mock_zfs_mountpoint[${pool}/zfsutilities]}"
+    _mock_zfs_mounted["${pool}/zfsutilities"]=no
+    rm -f -- "$(_mock_mount_file "${pool}/zfsutilities")"
+    rm -rf -- "${mnt}.__dataset"
+    mv -- "$mnt" "${mnt}.__dataset"
+    [[ "$mode" == "leftover" ]] && mkdir -p "$mnt"
+    return 0
+}
+
+# Echo a registered pool's state-dataset mountpoint.
+state_dataset_mountpoint_of() {
+    printf '%s\n' "${_mock_zfs_mountpoint[$1/zfsutilities]}"
 }
 
 # A healthy two-target mock topology:
@@ -188,9 +373,15 @@ reset_mocks() {
     _mock_acls_nvme1=""
     _mock_zfs_dataset=()
     _mock_zfs_mountpoint=()
+    _mock_zfs_mounted=()
     _mock_zfs_keystatus=()
     _mock_zfs_create_calls=()
     _mock_zfs_create_log=""
+    _mock_mounts_beneath=()
+    _mock_shadowed=()
+    _mock_mount_rc=0
+    _mock_mount_err=""
+    : > "$_mock_zfs_ops_log"
     _mock_zpool_list=""
     _mock_zpool_guid=()
     check_only=false
@@ -498,28 +689,256 @@ test_offline_pool_skipped_with_info() {
     rm -f "$NODE_CONF"
 }
 
-test_unmounted_state_dataset_skipped_with_info() {
+test_unmounted_state_dataset_is_temporarily_mounted() {
     reset_mocks
     load_healthy_topology
     register_online_pool "threeamigos"
     register_online_pool "NVME1"
-    # NVME1 is online but its state dataset is not mounted (the standing
-    # condition of a backup pool): no directory behind the mountpoint.
-    rm -rf "${_mock_pools_root:?}/NVME1"
+    # NVME1 is online but its state dataset is not mounted — the standing
+    # condition of a backup pool. The map must reach it anyway: mounted for
+    # the run only, unmounted again at the end.
+    set_dataset_unmounted "NVME1"
     use_temp_node_conf
-    test_start "Unmounted state dataset skips the pool with INFO, not WARN"
+    test_start "An unmounted state dataset is mounted for the run and unmounted after"
+
+    local rc=0 out ops
+    out=$( main 2>&1 ) || rc=$?
+    ops=$(grep -E '^(mount|unmount) ' "$_mock_zfs_ops_log")
+
+    if [[ "$rc" -eq 0 ]] \
+        && [[ "$out" == *"INFO:   ✓ Mounted NVME1/zfsutilities temporarily"* ]] \
+        && [[ -f "${_mock_pools_root}/NVME1.__dataset/iscsi-state.json" ]] \
+        && [[ ! -e "${_mock_pools_root}/NVME1" ]] \
+        && [[ -f "${_mock_pools_root}/threeamigos/iscsi-state.json" ]] \
+        && [[ "$ops" == "mount NVME1/zfsutilities
+unmount NVME1/zfsutilities" ]]; then
+        test_pass
+    else
+        test_fail "rc=$rc ops=[$ops]; output:\n$out"
+    fi
+    rm -f "$NODE_CONF"
+}
+
+test_mounted_state_dataset_is_left_alone() {
+    reset_mocks
+    load_healthy_topology
+    register_online_pool "threeamigos"
+    register_online_pool "NVME1"
+    use_temp_node_conf
+    test_start "A state dataset mounted at runtime is neither mounted nor unmounted"
 
     local rc=0 out
     out=$( main 2>&1 ) || rc=$?
 
     if [[ "$rc" -eq 0 ]] \
         && [[ -f "${_mock_pools_root}/threeamigos/iscsi-state.json" ]] \
-        && [[ "$out" == *"INFO: Dataset NVME1/zfsutilities has no usable mountpoint"* ]] \
-        && [[ "$out" == *"pool NVME1 skipped"* ]] \
-        && [[ "$out" != *"WARN: Dataset NVME1/zfsutilities"* ]]; then
+        && [[ -f "${_mock_pools_root}/NVME1/iscsi-state.json" ]] \
+        && ! grep -qE '^(mount|unmount) ' "$_mock_zfs_ops_log" \
+        && [[ "$out" != *"Mounted"*"temporarily"* ]]; then
         test_pass
     else
-        test_fail "rc=$rc pools_written=$pools_written; output:\n$out"
+        test_fail "rc=$rc; a mounted dataset was touched: $(<"$_mock_zfs_ops_log")\n$out"
+    fi
+    rm -f "$NODE_CONF"
+}
+
+test_leftover_directory_never_takes_the_map() {
+    reset_mocks
+    load_healthy_topology
+    register_online_pool "threeamigos"
+    # Not mounted, and an empty directory sits at the mountpoint — the
+    # residue a failed export leaves on the boot disk. The old directory
+    # test took that for the dataset and wrote the boot disk.
+    set_dataset_unmounted "threeamigos" leftover
+    use_temp_node_conf
+    test_start "A leftover directory under an unmounted dataset never takes the map"
+
+    local rc=0 out
+    out=$( main 2>&1 ) || rc=$?
+
+    if [[ "$rc" -eq 0 ]] \
+        && grep -q '^mount threeamigos/zfsutilities$' "$_mock_zfs_ops_log" \
+        && [[ -f "${_mock_pools_root}/threeamigos.__dataset/iscsi-state.json" ]] \
+        && [[ -d "${_mock_pools_root}/threeamigos" \
+            && -z "$(ls -A "${_mock_pools_root}/threeamigos")" ]]; then
+        test_pass
+    else
+        test_fail "rc=$rc; ops: $(<"$_mock_zfs_ops_log")\n$out"
+    fi
+    rm -f "$NODE_CONF"
+}
+
+test_shadowed_mountpoint_is_refused() {
+    reset_mocks
+    load_healthy_topology
+    register_online_pool "threeamigos"
+    # ZFS says mounted, but another mount covers the path: the map written
+    # through it would land in the covering filesystem.
+    _mock_shadowed["$(state_dataset_mountpoint_of threeamigos)"]="/ /dev/fake-pve-root ext4"
+    use_temp_node_conf
+    test_start "A mountpoint path that leads elsewhere is refused, not written"
+
+    local rc=0 out
+    local want="does not lead to dataset threeamigos/zfsutilities "
+    want+="(findmnt: / /dev/fake-pve-root ext4)"
+    out=$( main 2>&1 ) || rc=$?
+
+    if [[ "$rc" -ne 0 ]] \
+        && [[ "$out" == *"$want"* ]] \
+        && [[ ! -e "${_mock_pools_root}/threeamigos/iscsi-state.json" ]] \
+        && ! grep -qE '^(mount|unmount) ' "$_mock_zfs_ops_log"; then
+        test_pass
+    else
+        test_fail "rc=$rc; ops: $(<"$_mock_zfs_ops_log")\n$out"
+    fi
+    rm -f "$NODE_CONF"
+}
+
+test_mount_refusal_names_the_error() {
+    reset_mocks
+    load_healthy_topology
+    register_online_pool "threeamigos"
+    set_dataset_unmounted "threeamigos"
+    _mock_mount_rc=1
+    _mock_mount_err="cannot mount 'threeamigos/zfsutilities': key not loaded"
+    use_temp_node_conf
+    test_start "A refused mount is reported with zfs's own error text"
+
+    local rc=0 out
+    local want="WARN: Could not mount threeamigos/zfsutilities for this run "
+    want+="(zfs: cannot mount 'threeamigos/zfsutilities': key not loaded) "
+    want+="— pool threeamigos skipped"
+    out=$( main 2>&1 ) || rc=$?
+
+    if [[ "$rc" -ne 0 ]] \
+        && [[ "$out" == *"$want"* ]] \
+        && [[ "$out" == *"FATAL: State map was not written to any pool"* ]]; then
+        test_pass
+    else
+        test_fail "rc=$rc; output:\n$out"
+    fi
+    rm -f "$NODE_CONF"
+}
+
+test_locked_state_dataset_is_skipped_naming_holder() {
+    reset_mocks
+    load_healthy_topology
+    register_online_pool "threeamigos"
+    use_temp_node_conf
+    use_real_conflict_holder
+    local lock_file
+    lock_file=$(mktemp)
+    printf '{"dataset":"threeamigos/zfsutilities","type":"w","pid":4242,%s' \
+        '"script":"zfsretain",' > "$lock_file"
+    printf '"acquired":"2026-11-30T00:17:01-05:00","description":"prune"}\n' >> "$lock_file"
+    zfslock_acquire() {
+        if [[ "$1" == "threeamigos/zfsutilities" ]]; then
+            zfslock_conflict_info="$lock_file"
+            return 1
+        fi
+        zfslock_id="/tmp/mock_lock_$$"
+        return 0
+    }
+    test_start "A locked state dataset is skipped and the WARN names the holder"
+
+    local rc=0 out
+    local want="WARN: threeamigos/zfsutilities is locked by zfsretain "
+    want+="(pid 4242, since 2026-11-30T00:17:01-05:00) — pool threeamigos skipped"
+    out=$( main 2>&1 ) || rc=$?
+    restore_lock_stubs
+    rm -f "$lock_file"
+
+    if [[ "$rc" -ne 0 ]] \
+        && [[ "$out" == *"$want"* ]] \
+        && [[ ! -e "${_mock_pools_root}/threeamigos/iscsi-state.json" ]] \
+        && ! grep -qE '^(mount|unmount) ' "$_mock_zfs_ops_log"; then
+        test_pass
+    else
+        test_fail "rc=$rc; ops: $(<"$_mock_zfs_ops_log")\n$out"
+    fi
+    rm -f "$NODE_CONF"
+}
+
+test_unmount_guard_keeps_dataset_mounted() {
+    reset_mocks
+    load_healthy_topology
+    register_online_pool "threeamigos"
+    set_dataset_unmounted "threeamigos"
+    # zfs unmount would cascade into whatever is mounted beneath.
+    _mock_mounts_beneath["$(state_dataset_mountpoint_of threeamigos)"]=1
+    use_temp_node_conf
+    test_start "A mount beneath the dataset keeps it mounted, with a WARN"
+
+    local rc=0 out
+    local want="WARN: Left threeamigos/zfsutilities mounted "
+    want+="— other mount(s) sit beneath"
+    out=$( main 2>&1 ) || rc=$?
+
+    if [[ "$rc" -eq 0 ]] \
+        && [[ "$out" == *"$want"* ]] \
+        && grep -q '^mount threeamigos/zfsutilities$' "$_mock_zfs_ops_log" \
+        && ! grep -q '^unmount ' "$_mock_zfs_ops_log" \
+        && [[ -f "${_mock_pools_root}/threeamigos/iscsi-state.json" ]]; then
+        test_pass
+    else
+        test_fail "rc=$rc; ops: $(<"$_mock_zfs_ops_log")\n$out"
+    fi
+    rm -f "$NODE_CONF"
+}
+
+test_run_fails_closed_when_the_lock_manager_is_unavailable() {
+    reset_mocks
+    load_healthy_topology
+    register_online_pool "threeamigos"
+    use_temp_node_conf
+    test_start "A run whose lock manager cannot start opens nothing and fails"
+
+    zfslock_init() { return 1; }
+    local rc=0 out
+    out=$( main 2>&1 ) || rc=$?
+    restore_lock_stubs
+
+    local want="FATAL: Lock manager unavailable — no pool dataset can be opened"
+    if [[ "$rc" -ne 0 ]] \
+        && [[ "$out" == *"$want"* ]] \
+        && [[ "$out" == *"FATAL: State map was not written to any pool"* ]] \
+        && [[ ! -e "${_mock_pools_root}/threeamigos/iscsi-state.json" ]] \
+        && ! grep -qE '^(mount|unmount) ' "$_mock_zfs_ops_log"; then
+        test_pass
+    else
+        test_fail "rc=$rc; ops: $(<"$_mock_zfs_ops_log")\n$out"
+    fi
+    rm -f "$NODE_CONF"
+}
+
+test_install_failure_names_the_error() {
+    reset_mocks
+    load_healthy_topology
+    register_online_pool "threeamigos"
+    use_temp_node_conf
+    cp() {
+        # cp -f -- <src> <dst>: the staged temp file beside the map.
+        if [[ "${*: -1}" == *iscsi-state.json* ]]; then
+            echo "cp: cannot create regular file '${*: -1}': No space left on device" >&2
+            return 1
+        fi
+        command cp "$@"
+    }
+    test_start "A failed map install is reported with cp's own error text"
+
+    local rc=0 out
+    local want1="WARN: Could not stage "
+    local want2="iscsi-state.json (cp: cannot create regular file "
+    local want3=": No space left on device) — skipped"
+    out=$( main 2>&1 ) || rc=$?
+    unset -f cp
+
+    if [[ "$rc" -ne 0 ]] \
+        && [[ "$out" == *"$want1"*"$want2"*"$want3"* ]] \
+        && ! grep -q "✓ State map written to threeamigos" <<< "$out"; then
+        test_pass
+    else
+        test_fail "rc=$rc; output:\n$out"
     fi
     rm -f "$NODE_CONF"
 }
@@ -1391,7 +1810,15 @@ test_state_written_to_all_online_pools
 test_no_temp_files_left_behind
 test_dataset_created_on_first_use
 test_offline_pool_skipped_with_info
-test_unmounted_state_dataset_skipped_with_info
+test_unmounted_state_dataset_is_temporarily_mounted
+test_mounted_state_dataset_is_left_alone
+test_leftover_directory_never_takes_the_map
+test_shadowed_mountpoint_is_refused
+test_mount_refusal_names_the_error
+test_locked_state_dataset_is_skipped_naming_holder
+test_unmount_guard_keeps_dataset_mounted
+test_run_fails_closed_when_the_lock_manager_is_unavailable
+test_install_failure_names_the_error
 test_no_pool_written_fails
 test_degraded_refuses_overwrite
 test_degraded_force_records
@@ -1418,5 +1845,6 @@ test_print_map_skips_targetcli_gate
 test_print_map_conflicts_with_check
 
 [[ -n "$_mock_pools_root" && -d "$_mock_pools_root" ]] && rm -rf "$_mock_pools_root"
+rm -f "$_mock_zfs_ops_log"
 
 test_summary

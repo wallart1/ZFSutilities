@@ -1143,6 +1143,7 @@ zfslock_acquire() { zfslock_id="/tmp/mock_lock_$$"; return 0; }
 zfslock_wait_or_resolve() { zfslock_id="/tmp/mock_lock_$$"; return 0; }
 zfslock_release() { true; }
 zfslock_release_all() { true; }
+zfslock_conflict_holder() { printf 'unknown holder\n'; }
 
 # =============================================================================
 # VM Check Stubs

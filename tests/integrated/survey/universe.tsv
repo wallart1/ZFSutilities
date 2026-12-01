@@ -66,6 +66,11 @@
 # full-function legs — real retention over the aged ladder and the
 # site-adapted pair with no overrides — reverting the world afterward
 # (see survey-lib.sh itf_survey_run_full_function).
+# backup-settings is a bespoke row too: the recipe runs a real backup onto
+# the zfsutilities datasets this node writes to, then the temporary mount
+# of a dataset unmounted beforehand, reached again by --list and
+# --restore; it destroys only the datasets it created and leaves the
+# others as found (survey_recipe_backup_settings).
 #
 # ---------------------------------------------------------------------------
 # EXCLUDED from the universe.  Every excluded DOCUMENTED command is listed
