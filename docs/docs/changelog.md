@@ -1,5 +1,100 @@
 # Changelog
 
+## 0.145.0
+
+*Released 2026-11-30*
+
+### Fixed
+
+- **The nightly settings backup failed on every pool.** `backup-settings`
+  copied each settings file with `cp -p` and `cp -a`. Both carry a POSIX
+  ACL along, and a pool dataset with ACLs disabled refuses one
+  ("preserving permissions ...: Operation not supported"). One settings
+  file carrying an ACL, set outside the product, made every nightly copy
+  fail. A pool copy now carries each file's content, mode, owner, and
+  timestamps only: a tar pipe for the tree, `cp --preserve=ownership,timestamps`
+  plus `chmod --reference` for one file. A restore does not recreate an
+  ACL.
+
+- **A pool-resident write could land on the boot disk.** The state
+  dataset's mountpoint was accepted whenever a directory existed at its
+  path. An unmounted dataset with a leftover directory took the write,
+  and the pool was reported as written. Every open now checks with
+  `findmnt` that the path leads to the mounted dataset itself. A leftover
+  directory or a shadowed mount is refused with a `WARN`.
+
+- **Failure messages carry the tool's own error text.** The `WARN` for a
+  refused `zfs create`, `zfs mount`, `cp`, `mv`, or `tar` now quotes the
+  error. The older messages discarded it, which kept the nightly failure
+  above invisible.
+
+- **The cleanup backstop for a temporary mount is armed once.** A run
+  that opened, lost, and reopened a temporary mount registered its
+  EXIT-trap handler twice. The handler is harmless when repeated, and is
+  now registered once per process.
+
+### Changed
+
+- **Pool-resident writes reach pools that are not mounted.**
+  `export-iscsi-state` and `backup-settings` used to skip a state dataset
+  (`<pool>/zfsutilities`) that was not mounted. Both scripts now open it
+  through `state_dataset_mount` (`lib/iscsi-lib.sh`). A dataset that is
+  not mounted is mounted for the run, used, and unmounted at the end. A
+  dataset that is already mounted is used as it is. A mountpoint
+  directory the temporary mount had to create is removed again; one that
+  was already there stays.
+
+- **The restore side reaches an unmounted dataset too.**
+  `backup-settings --list` and `--restore` open the dataset the same way
+  and never create one. A backup on a pool that was unmounted afterwards
+  still appears in the Restore dialog and restores normally.
+
+- **Every pool-resident access holds a dataset lock.** Each open takes the
+  dataset's write lock without waiting. A conflict skips the pool, and
+  the `WARN` names the holder through the new
+  `zfslock_conflict_holder`. Without the lock manager no dataset is
+  opened: the scripts fail closed.
+
+- **A temporary mount stays when something sits beneath it.** `zfs
+  unmount` also unmounts every mounted descendant. A mount beneath the
+  dataset's path keeps it mounted, with a `WARN` that says so. A refused
+  unmount is reported the same way.
+
+- **A state dataset without a file path is a `WARN`.** A mountpoint of
+  `legacy`, `none`, or unset used to be an informational skip. It is now
+  a `WARN` that names the mountpoint value.
+
+- **`profile_runner` logs "Removed snapshot file" at `DEBUG`.** The line
+  was `INFO`.
+
+### Tests
+
+- **The function survey's `backup-settings` row checks a result (test
+  framework).** The row ran `--list` and accepted any exit code and any
+  output. It is now a bespoke recipe: a real backup on the pools the node
+  writes to, the temporary mount of a dataset unmounted beforehand, and
+  `--list` and `--restore` reaching that dataset over a planted leftover
+  directory.
+
+- **Lab pool staging refreshes the package lists (test framework).** The
+  staging script installed `parted` without `apt-get update`. A template's
+  lists go stale between builds, and the mirror then answers 404.
+
+- **The state-dataset refusals have tests.** The open without a lock
+  manager, an unverifiable lock, a refused dataset creation, an unusable
+  mountpoint, a silent `findmnt`, a failed unmount, an already-unmounted
+  dataset at the close, a lock manager that cannot start, and the backstop
+  armed once are each pinned.
+
+### Documentation
+
+- The messages manual catalogs the lock, mount, and mountpoint messages
+  of the shared helper, and the `WARN` rows now show the error text they
+  carry.
+- The commands guide, the modules guide, and the two-node guide describe
+  the shared open, its lock, and `zfslock_conflict_holder`.
+- The glossary defines *state dataset* and *temporary mount*.
+
 ## 0.144.0
 
 *Released 2026-11-24*

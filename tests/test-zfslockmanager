@@ -1782,6 +1782,43 @@ test_lio_mutator_fence() {
 }
 
 # ---------------------------------------------------------------------------
+# zfslock_conflict_holder — the one-line holder description a refusal carries.
+# ---------------------------------------------------------------------------
+
+test_conflict_holder() {
+    echo ""
+    echo "=== Conflict Holder Description ==="
+    cleanup_test_locks
+    mkdir -p "$zfslock_locks_dir"
+
+    test_start "Conflict holder names script, pid, and acquisition time"
+    local lockfile
+    lockfile=$(_zfslock_file "unit/holder")
+    printf '%s%s\n' \
+        '{"dataset":"unit/holder","type":"w","pid":4242,"script":"zfsretain",' \
+        '"acquired":"2026-11-30T00:17:01-05:00","description":"prune"}' > "$lockfile"
+    zfslock_conflict_info="$lockfile"
+    assert_equals "zfsretain (pid 4242, since 2026-11-30T00:17:01-05:00)" \
+        "$(zfslock_conflict_holder)"
+
+    test_start "Conflict holder marks a field the lock file lacks or cannot parse"
+    printf '%s\n' '{"dataset":"unit/holder","type":"w","pid":abc,"script":"zfsretain"}' \
+        > "$lockfile"
+    zfslock_conflict_info="$lockfile"
+    assert_equals "zfsretain (pid ?, since ?)" "$(zfslock_conflict_holder)"
+
+    test_start "Conflict holder degrades to unknown when no lock file is on record"
+    zfslock_conflict_info=""
+    assert_equals "unknown holder" "$(zfslock_conflict_holder)"
+
+    test_start "Conflict holder degrades to unknown when the lock file vanished"
+    zfslock_conflict_info="$(dirname "$lockfile")/unit%2Fgone.lock"
+    assert_equals "unknown holder" "$(zfslock_conflict_holder)"
+    rm -f "$lockfile"
+    cleanup_test_locks
+}
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -1810,5 +1847,6 @@ test_remote_acquire_and_release
 test_remote_conflict
 test_remote_poll_interval_fallback
 test_lio_mutator_fence
+test_conflict_holder
 
 test_summary

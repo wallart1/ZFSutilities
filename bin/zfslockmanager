@@ -37,6 +37,8 @@
 #   zfslock_release_all                    # Release all locks held by current PID
 #   zfslock_check <dataset> <type>         # Check for conflicts (0=none, 1=conflict)
 #                                          # Sets: $zfslock_conflict_info
+#   zfslock_conflict_holder                # Describe that conflicting lock's holder
+#                                          # Output: "<script> (pid <pid>, since <acquired>)"
 #   zfslock_wait_or_resolve <dataset> <type> [description]
 #                                          # Returns: 0=acquired, 1=aborted, 2=skipped
 #   zfslock_is_stale <lock_file>           # Check if lock is stale (0=stale, 1=active)
@@ -1058,6 +1060,27 @@ zfslock_acquire_lio_mutator() {
         return 1
     fi
     return 0
+}
+
+# Describe the holder of the conflicting lock, for a refusal that must name
+# it. Reads $zfslock_conflict_info — the lock file a failed zfslock_acquire
+# or zfslock_check leaves behind — and prints one line:
+#   "<script> (pid <pid>, since <acquired>)"
+# Prints "unknown holder" when no lock file is on record or it cannot be
+# read (a lock released between the conflict and this call, or a remote
+# holder whose details did not come across).
+# Usage: holder=$(zfslock_conflict_holder)
+# Output: the holder description, never empty.
+zfslock_conflict_holder() {
+    local lockfile="${zfslock_conflict_info:-}" pid script acquired
+    [[ -n "$lockfile" && -f "$lockfile" ]] || {
+        printf 'unknown holder\n'
+        return 0
+    }
+    pid=$(_zfslock_read_field "$lockfile" pid) || pid="?"
+    script=$(_zfslock_read_field "$lockfile" script) || script="unknown"
+    acquired=$(_zfslock_read_field "$lockfile" acquired) || acquired="?"
+    printf '%s (pid %s, since %s)\n' "$script" "$pid" "$acquired"
 }
 
 # Acquire locks on multiple datasets in a deadlock-free order.

@@ -2118,6 +2118,179 @@ survey_recipe_zfscleanup() {
     return 1
 }
 
+# survey_recipe_backup_settings — the pool-resident settings backup on the
+# real test pools.  Three legs, all on the storage guest:
+#   1. a real backup onto the <pool>/zfsutilities datasets this node writes
+#      to (the generic row used to run only `--list` with no assert);
+#   2. the temporary mount: a dataset unmounted beforehand is mounted for
+#      the run, written, and unmounted again, leaving no mountpoint
+#      directory;
+#   3. --list and --restore reach that unmounted dataset the same way.
+# The guest script records which state datasets existed before it started
+# and in which mount state, destroys only the ones it created, and puts
+# the others back as found (the survey's create-your-own-prey law); the
+# lock directory must be empty again when it is done.  The guest reads
+# this script from stdin (bash -s), so every inner command is fed from
+# /dev/null or a file, never from the script stream.
+survey_recipe_backup_settings() {
+    local ip="$1" id="$2" profile="$3" log="$4"
+    local script="${ITF_RUN_DIR}/leg-backup-settings.sh" rc=0
+    cat > "$script" <<'LEG'
+set -u
+source /root/survey-env.sh 2>/dev/null || true
+cd /root/ZFSutilities || { echo "LEG-FAIL: no tree at /root/ZFSutilities"; exit 90; }
+export ZFSCONFIG_PATH=/root/survey-config.json
+
+leg_fail() { echo "LEG-FAIL: $*"; exit 1; }
+leg_step() { echo "LEG-STEP: $*"; }
+state_dir="${ZFSUTILITIES_STATE_DIR:-/var/lib/zfsutilities}"
+
+mapfile -t pools < <(zpool list -Ho name)
+[[ ${#pools[@]} -ge 1 ]] || leg_fail "no pool is online"
+echo "LEG-POOLS: ${pools[*]}"
+
+# What existed before the leg decides what the leg may clean up, and the
+# mount state it was found in is what the cleanup restores.  During the leg
+# every existing state dataset is mounted, so the legs can look inside.
+pre_existing=" "
+declare -A found_mounted=()
+for p in "${pools[@]}"; do
+    ds="$p/zfsutilities"
+    zfs list -H -o name "$ds" >/dev/null 2>&1 || continue
+    pre_existing+="$ds "
+    found_mounted["$ds"]="$(zfs get -H -o value mounted "$ds")"
+    [[ "${found_mounted["$ds"]}" == yes ]] || zfs mount "$ds" \
+        || leg_fail "could not mount the existing $ds"
+done
+echo "LEG-PRE-EXISTING:${pre_existing:- none}"
+had_pre_restore=0
+[[ -d "$state_dir/settings-pre-restore" ]] && had_pre_restore=1
+
+leg_cleanup() {
+    local p ds
+    for p in "${pools[@]}"; do
+        ds="$p/zfsutilities"
+        if [[ "$pre_existing" == *" $ds "* ]]; then
+            if [[ "${found_mounted["$ds"]}" == yes ]]; then
+                zfs mount "$ds" >/dev/null 2>&1 || true
+            else
+                zfs unmount "$ds" >/dev/null 2>&1 || true
+            fi
+            continue
+        fi
+        zfs destroy -r "$ds" >/dev/null 2>&1 \
+            || echo "LEG-WARN: could not destroy $ds"
+    done
+    [[ "$had_pre_restore" == 1 ]] || rm -rf -- "$state_dir/settings-pre-restore"
+    return 0
+}
+trap leg_cleanup EXIT
+
+# The pools that took this run's backup are the leg's pool set from here
+# on: a two-node guest writes only to its configured pools, a single-node
+# guest to every online one.  The script names each pool it wrote.
+leg_step "1/3 a real backup onto the pool(s) this node writes to"
+t0=$(date +%Y%m%dT%H%M%S)
+rc=0
+./bin/backup-settings </dev/null >/tmp/leg-bs-1.log 2>&1 || rc=$?
+cat /tmp/leg-bs-1.log
+[[ $rc -eq 0 ]] || leg_fail "backup-settings exited $rc"
+mapfile -t written < <(sed -n \
+    's#.*Settings backup written to \([^/]*\)/settings-backups/.*#\1#p' /tmp/leg-bs-1.log)
+[[ ${#written[@]} -ge 1 ]] || leg_fail "the log names no pool that took the backup"
+echo "LEG-WRITTEN: ${written[*]}"
+grep -qF "Settings backup written to ${#written[@]} pool(s)" /tmp/leg-bs-1.log \
+    || leg_fail "the log's pool count differs from the pools it names"
+for p in "${written[@]}"; do
+    ds="$p/zfsutilities"
+    zfs list -H -o name "$ds" >/dev/null 2>&1 || leg_fail "$ds is missing"
+    mnt=$(zfs get -H -o value mountpoint "$ds")
+    find "$mnt/settings-backups" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' \
+        | awk -v t="$t0" '$0 >= t' | grep -q . \
+        || leg_fail "$ds holds no backup from this run"
+    find "$mnt/settings-backups" -mindepth 2 -maxdepth 2 -name manifest.json \
+        | grep -q . || leg_fail "$ds holds no complete backup"
+done
+
+# The pool under test for the temporary mount: the first one written.
+p="${written[0]}"
+ds="$p/zfsutilities"
+mnt=$(zfs get -H -o value mountpoint "$ds")
+ts1=$(find "$mnt/settings-backups" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' \
+    | sort | tail -1)
+[[ -n "$ts1" ]] || leg_fail "no dated backup on $ds"
+
+leg_step "2/3 a dataset unmounted beforehand is a temporary mount"
+zfs unmount "$ds" 2>/tmp/leg-err || leg_fail "zfs unmount $ds: $(cat /tmp/leg-err)"
+[[ "$(zfs get -H -o value mounted "$ds")" == no ]] || leg_fail "$ds is still mounted"
+# zfs unmount itself leaves the mountpoint directory in place.  Take the
+# path to the state stewie's fivebays is in — no directory at all — so the
+# run's own mount has to create it, and must remove it again.
+rmdir -- "$mnt" 2>/dev/null \
+    || leg_fail "the mountpoint directory $mnt is not empty after the unmount"
+[[ ! -e "$mnt" ]] || leg_fail "the mountpoint directory $mnt could not be removed"
+# A new backup needs a new second.
+while [[ "$(date +%Y%m%dT%H%M%S)" == "$ts1" ]]; do sleep 1; done
+rc=0
+./bin/backup-settings </dev/null >/tmp/leg-bs-2.log 2>&1 || rc=$?
+cat /tmp/leg-bs-2.log
+[[ $rc -eq 0 ]] || leg_fail "the second backup exited $rc"
+grep -qF "Mounted $ds temporarily" /tmp/leg-bs-2.log \
+    || leg_fail "no temporary mount of $ds"
+grep -qF "Settings backup written to ${#written[@]} pool(s)" /tmp/leg-bs-2.log \
+    || leg_fail "the second backup did not reach every pool again"
+[[ "$(zfs get -H -o value mounted "$ds")" == no ]] || leg_fail "$ds was left mounted"
+[[ ! -d "$mnt" ]] || leg_fail "the temporary mountpoint directory $mnt was left behind"
+
+leg_step "3/3 --list and --restore reach the unmounted dataset"
+# An empty directory left at the path is the other real-world shape.  The
+# run must mount over it and leave it as it found it.
+mkdir -- "$mnt"
+rc=0
+./bin/backup-settings --list </dev/null >/tmp/leg-bs-3.out 2>/tmp/leg-bs-3.err || rc=$?
+cat /tmp/leg-bs-3.out
+[[ $rc -eq 0 ]] || leg_fail "--list exited $rc: $(head -3 /tmp/leg-bs-3.err)"
+# Rows print newest first: the first row of the pool is its newest backup.
+ts2=$(awk -F'|' -v pool="$p" '$2 == pool { print $1; exit }' /tmp/leg-bs-3.out)
+[[ -n "$ts2" && "$ts2" != "$ts1" ]] \
+    || leg_fail "--list does not show the second backup for $p (got '${ts2:-none}')"
+grep -qF "Mounted $ds temporarily" /tmp/leg-bs-3.err \
+    || leg_fail "--list did not mount $ds temporarily"
+[[ "$(zfs get -H -o value mounted "$ds")" == no ]] || leg_fail "--list left $ds mounted"
+[[ -d "$mnt" && -z "$(ls -A "$mnt")" ]] \
+    || leg_fail "--list did not leave the leftover directory as it found it"
+rmdir -- "$mnt" || leg_fail "the leftover directory $mnt is not empty after --list"
+
+rc=0
+./bin/backup-settings --restore "$ts2" </dev/null >/tmp/leg-bs-4.log 2>&1 || rc=$?
+cat /tmp/leg-bs-4.log
+[[ $rc -eq 0 ]] || leg_fail "--restore exited $rc"
+grep -q "Restored .* settings file(s)" /tmp/leg-bs-4.log \
+    || leg_fail "--restore restored nothing"
+[[ "$(zfs get -H -o value mounted "$ds")" == no ]] || leg_fail "--restore left $ds mounted"
+[[ ! -d "$mnt" ]] || leg_fail "--restore left the mountpoint directory behind"
+
+# No dataset lock on a state dataset may outlive the runs.  Other locks
+# in the lab (a GUI, other journeys' leftovers) are not this leg's.
+[[ "$(ls -A /run/lock/zfsutilities/.locks 2>/dev/null | grep -c zfsutilities)" -eq 0 ]] \
+    || leg_fail "a lock on a state dataset is still held:" \
+        "$(ls -A /run/lock/zfsutilities/.locks | grep zfsutilities | tr '\n' ' ')"
+echo "LEG-OK"
+exit 0
+LEG
+    itf_guest_exec_feed "$ip" "$script" "timeout 300 bash -s" > "$log" 2>&1 || rc=$?
+    itf_artifact "item-$id" "$log"
+    if [[ $rc -eq 0 ]] && grep -q '^LEG-OK$' "$log"; then
+        itf_step pass "item $id" \
+            "[bespoke/$profile] real backup on the written pools, temporary " \
+            "mount, list and restore (see items/$id.log)"
+        return 0
+    fi
+    itf_step fail "item $id" \
+        "[bespoke/$profile] leg rc=$rc — see items/$id.log"
+    return 1
+}
+
 survey_recipe_zfsdailybackup() {
     local ip="$1" id="$2" profile="$3" log="$4"
     # Leg 1 — the override surface (the table row this recipe replaced,

@@ -679,7 +679,7 @@ def run_backup_profile(profile, config, parent_dir, session_log_file=None):
             log_msg("INFO: Dry-run: Skipping snapfile cleanup (preserved for real run)")
         else:
             remove_snapfile()
-            log_msg("INFO: Removed snapshot file")
+            log_msg("DEBUG: Removed snapshot file")
 
     # Post-backup script (always runs if enabled, even after a fatal error)
     if cfg.get("post_backup_script_enabled", False):

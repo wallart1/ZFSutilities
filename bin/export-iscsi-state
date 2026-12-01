@@ -10,7 +10,10 @@
 # LUN → backstore, per-backstore zvol device, ACL initiators, the configured
 # pools' GUIDs (pool-identity fence: a renamed or replaced pool reuses a
 # name but never a GUID), plus a copy of node.conf — onto every online pool
-# at <pool>/zfsutilities/, so any surviving pool can serve recovery.
+# at <pool>/zfsutilities/, so any surviving pool can serve recovery. Each
+# pool's zfsutilities dataset is opened under its lock and mounted for the
+# run only when it is not mounted (state_dataset_mount); a mounted one is
+# left as it is.
 #
 # safe-iscsi-save invokes this script after every successful save, keeping
 # the map as fresh as the last LUN change. Pool-wide snapshot/retention
@@ -51,11 +54,14 @@ NODE_LIB="${EXPORT_ISCSI_STATE_NODE_LIB:-$(find_zfsutility_script node-lib.sh)}"
 source "$NODE_LIB"
 
 # Shared targetcli/zvol parsers (is_vm_backstore_name, parse_backstores,
-# parse_target_luns, parse_target_acls, discover_zvols).
+# parse_target_luns, parse_target_acls, discover_zvols) and the pool-resident
+# dataset helpers (state_dataset_mount / state_dataset_finish), which need
+# the lock manager loaded below.
 ISCSI_LIB="${EXPORT_ISCSI_STATE_ISCSI_LIB:-$(find_zfsutility_script iscsi-lib.sh)}"
 source "$ISCSI_LIB"
 
 source_helper rootcheck
+source_helper zfslockmanager
 
 rootcheck
 
@@ -315,34 +321,45 @@ json_join_args() {
 # ------------------------------------------------------------------
 
 # Atomically install src at dst (staged temp file in the destination
-# directory + mv, so a reader never sees a partial file).
+# directory + mv, so a reader never sees a partial file). A failure WARN
+# carries the tool's own error text.
 install_state_file() {
-    local src="$1" dst="$2" tmp
+    local src="$1" dst="$2" tmp err
     tmp=$(mktemp "${dst}.tmp.XXXXXX") || {
         log_msg "WARN: Could not create a temp file next to ${dst} — skipped"
         return 1
     }
-    if ! cp -f -- "$src" "$tmp" 2>/dev/null; then
+    if ! err=$(cp -f -- "$src" "$tmp" 2>&1); then
         rm -f "$tmp"
-        log_msg "WARN: Could not stage ${dst} — skipped"
+        log_msg "WARN: Could not stage ${dst} (${err%%$'\n'*}) — skipped"
         return 1
     fi
-    if ! mv -f -- "$tmp" "$dst"; then
+    if ! err=$(mv -f -- "$tmp" "$dst" 2>&1); then
         rm -f "$tmp"
-        log_msg "WARN: Could not install ${dst} — skipped"
+        log_msg "WARN: Could not install ${dst} (${err%%$'\n'*}) — skipped"
         return 1
     fi
     return 0
 }
 
 # Write the state map + node.conf copy onto every online pool. Sets
-# pools_written to the number of pools that received both files. The
-# <pool>/zfsutilities mountpoint (dataset created on first use) comes from
-# state_dataset_mountpoint in the shared iscsi-lib.sh.
+# pools_written to the number of pools that received both files. Each pool's
+# <pool>/zfsutilities dataset is opened through state_dataset_mount (under
+# its lock; mounted for this run when it is not mounted; mountpoint
+# verified) and every opened dataset is closed again by
+# state_dataset_finish before returning — on an abnormal end too, through
+# the EXIT trap the first temporary mount arms.
 write_state_to_pools() {
     local json_tmp="$1"
     local pool online mnt
     pools_written=0
+
+    # Without the lock manager no pool dataset may be opened.
+    if ! zfslock_init; then
+        log_msg "FATAL: Lock manager unavailable — no pool dataset can be opened"
+        return 0
+    fi
+
     online=$(zpool list -Ho name 2>/dev/null || true)
 
     while IFS= read -r pool; do
@@ -354,13 +371,15 @@ write_state_to_pools() {
             log_msg "INFO: Pool ${pool} is offline — state map not written there"
             continue
         fi
-        mnt=$(state_dataset_mountpoint "$pool") || continue
+        state_dataset_mount "$pool" || continue
+        mnt="$_state_ds_mnt"
         if install_state_file "$json_tmp" "${mnt}/${STATE_FILENAME}" \
             && install_state_file "$NODE_CONF" "${mnt}/${NODE_CONF_COPY_NAME}"; then
             pools_written=$((pools_written + 1))
             log_msg "INFO:   ✓ State map written to ${pool}/zfsutilities"
         fi
     done < <(pool_list)
+    state_dataset_finish
 }
 
 # ------------------------------------------------------------------

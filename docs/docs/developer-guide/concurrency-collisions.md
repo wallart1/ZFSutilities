@@ -38,6 +38,12 @@ The following scripts and modules currently use the lock manager:
   reading or aborting its receive resume token.
 * **`zfsmount`** and **`zfsunmount`** acquire a `w` lock on each dataset before
   changing its mount state.
+* **`export-iscsi-state`** and **`backup-settings`** take a non-blocking `w`
+  lock on every `<pool>/zfsutilities` dataset they open, for the whole time
+  the dataset is open. The writers mount a dataset that is not mounted for
+  the run only, so two of them must never share such a mount: the second
+  one would find it mounted and write while the first is about to unmount
+  it. A conflict skips the pool with a `WARN` that names the holder.
 * **`zfsdelfs`** acquires an `x` lock on the dataset being destroyed before
   teardown and holds it until destruction is complete.
 * **`zfsdelsnap`**, **`zfsdelallsnaps`**, **`zfsmassdelsnaps`** and related

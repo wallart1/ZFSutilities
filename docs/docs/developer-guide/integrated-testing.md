@@ -332,6 +332,17 @@ under a pinned `ZFSCONFIG_PATH` against survey-owned state,
 with per-command recipes whose depth (full flow vs
 argument-validation surface) is disclosed per item.
 
+`backup-settings` is one of the bespoke recipes, and the only item that
+writes the product's own pool-resident files. Its recipe runs a real
+settings backup onto the `zfsutilities` datasets this node writes to,
+unmounts one of them, and runs the backup again. That second run proves
+the temporary mount: the dataset is mounted for the run, written, and left
+unmounted, and the mountpoint directory the mount had to create is gone
+again. The recipe then plants an empty leftover directory at the path and
+checks that `--list` mounts over it and leaves it as found, and that
+`--restore` reaches the unmounted dataset the same way. It destroys only
+the state datasets it created and puts the others back as it found them.
+
 The **world** — the guest state the items run against — is a named,
 seeded variant (`ITF_SURVEY_WORLD`, default `lived-in`; `thin` is the
 explicit cold-start choice for quick iteration). 

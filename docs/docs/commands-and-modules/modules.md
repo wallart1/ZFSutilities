@@ -456,6 +456,10 @@ Shared iSCSI teardown/rebuild helpers used by `zfsdelfs`,
 level so `zfsdelfs` can tear down VM zvol LUNs before destroying them,
 `zfs-send-receive` can rebuild them after a successful `zfs receive`, and
 the busy resolver can unplug a leftover export and reach the VM configs.
+The library also holds the pool-resident `zfsutilities` dataset helpers:
+`newest_iscsi_state_map` reads the state map, and `state_dataset_mount` /
+`state_dataset_finish` open and close a `<pool>/zfsutilities` dataset for
+the writers (`export-iscsi-state`, `backup-settings`).
 
 ```bash
 source_helper iscsi-lib.sh
@@ -470,6 +474,7 @@ source_helper iscsi-lib.sh
 | `iscsi_teardown`            | Associative array recording torn-down LUNs for later rebuild.     |
 | `ISCSI_MANIFEST`            | Path to expected-backstores manifest (default `/etc/rtslib-fb-target/expected-backstores.txt`). |
 | `ISCSI_ENCRYPTED_CONF`      | Path to encrypted-LUNs config (default `/etc/zfsutilities/iscsi-encrypted-luns.conf`). |
+| `_state_ds_mnt`             | Mountpoint of the dataset `state_dataset_mount` opened last (empty on refusal). |
 
 **Functions:**
 
@@ -484,7 +489,8 @@ source_helper iscsi-lib.sh
 | `iscsi_unplug_export(<target>, <lun>, <backstore>, [<dataset>])` | Remove one LUN mapping + backstore + its manifest/encrypted-conf entries (shared by `iscsi_teardown_zvol` and the busy resolver); records `iscsi_teardown` only when a dataset rides it |
 | `vm_config_remove_disk_key(<vmid>, <key>)` | Remove one disk key from a VM's config on the compute host (`qm set --delete`) |
 | `vm_shutdown_wait(<vmid>, [<timeout>])` | Clean-shutdown a VM over ssh and poll until stopped; never force-stops |
-| `state_dataset_mountpoint(<pool>)` | Echo the mountpoint of `<pool>/zfsutilities`, creating the dataset on first use; prints nothing and returns 1 when it cannot be created or has no usable mountpoint (shared by `export-iscsi-state` and `backup-settings`) |
+| `state_dataset_mount(<pool>, [nocreate])` | Open `<pool>/zfsutilities` for a pool-resident write or read and leave its mountpoint in `_state_ds_mnt`: take the dataset's write lock without waiting, create the dataset on first use (never with `nocreate`), mount it for this run when it is not mounted, and verify the mountpoint path leads to the dataset itself. Any refusal is one message naming the pool; returns 1 with `_state_ds_mnt` empty. Call it directly, never inside a command substitution. |
+| `state_dataset_finish()` | Close every dataset this process opened through `state_dataset_mount`: unmount the ones it mounted (never while a mount sits beneath them) and remove a mountpoint directory the mount had to create (`zfs unmount` leaves it), then release the locks. The normal end of every pool-resident operation and the EXIT-trap backstop for an abnormal one. |
 | `newest_iscsi_state_map()` | Locate the newest pool-resident state map across the online pools |
 
 **Called modules:**
@@ -493,6 +499,11 @@ source_helper iscsi-lib.sh
 | ------------ | ----------------------------- |
 | `bashinit`   | Logging and script resolution |
 | `node-lib.sh` | Host/mode resolution          |
+
+`state_dataset_mount` also needs the lock manager in the caller's shell
+(`source_helper zfslockmanager`); it refuses every pool when that is not
+loaded. The caller loads it — this library does not, because it is also
+sourced where no lock manager exists.
 
 **Data structures consumed / produced:**
 
@@ -1620,6 +1631,7 @@ zfslock_acquire_multiple <type> <dataset> ...    # acquire several locks safely
 zfslock_release <lock-id>
 zfslock_release_all                               # release all locks for current PID
 zfslock_check <dataset> <type>                    # 0=no conflict, 1=conflict
+zfslock_conflict_holder                           # describe the conflicting lock's holder
 ```
 
 **Function arguments:**
@@ -1633,6 +1645,11 @@ zfslock_check <dataset> <type>                    # 0=no conflict, 1=conflict
 | `zfslock_release_all`      | —                                | Release all locks for the current PID     |
 | `zfslock_check`            | `<dataset> <type>`               | Report whether a lock would conflict      |
 | `zfslock_wait_or_resolve`  | `<dataset> <type> [description]` | Acquire a lock or prompt to abort/skip    |
+| `zfslock_conflict_holder`  | —                                | Print the holder of the conflicting lock as `<script> (pid <pid>, since <acquired>)`, or `unknown holder`; reads `$zfslock_conflict_info` |
+
+A script that refuses on a conflict without prompting calls
+`zfslock_acquire` and, on a `1` return, carries `zfslock_conflict_holder`
+in its `WARN` so the message names the holder.
 
 Lock types: `r` (shared read), `w` (exclusive write), `x` (exclusive destroy).
 

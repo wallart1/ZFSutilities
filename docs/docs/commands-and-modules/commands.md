@@ -107,8 +107,28 @@ This script copies the whole set, once per run, into
 the same dataset family the iSCSI state map uses, created on first use.
 Each backup carries a `manifest.json` recording the host, the node mode, the
 retention, and every file with its mode and size. File modes survive the
-round trip, so the 0600 of `smtp-credentials.json` stays root-only. A
-short `flock` serializes backup and restore runs against each other.
+round trip, so the 0600 of `smtp-credentials.json` stays root-only. An
+access-control list on a settings file does not travel: a pool dataset with
+ACLs disabled refuses one, and a restore does not recreate it. A short
+`flock` serializes backup and restore runs against each other.
+
+Every pool-resident access — the backup, `--list`, and `--restore` alike —
+opens `<pool>/zfsutilities` the same three ways before a file is read or
+written:
+
+- **Lock.** The script takes the dataset's write lock without waiting. A
+  conflict skips the pool for this run, and the `WARN` names the holder.
+- **Mount.** A dataset that is mounted stays as it is. One that is not
+  mounted is mounted for the run only and unmounted at the end. A
+  mountpoint directory the mount had to create is removed again; one that
+  was already there stays.
+- **Path.** The mountpoint path must lead to the mounted dataset itself
+  (`findmnt`, from util-linux). A leftover directory or a shadowed mount is
+  refused with a `WARN`.
+
+`--list` and `--restore` never create the dataset. Because they mount an
+unmounted dataset for the moment, a backup written to a pool that was later
+unmounted still appears in the Restore dialog and restores normally.
 
 Two-node hosts write to the configured pools (`POOL_TARGET`), exactly where
 `export-iscsi-state` writes the state map. Single-node hosts write to every
@@ -135,7 +155,8 @@ would destroy the recovery authority that `export-iscsi-state` guards.
 | Module / Script | Purpose in this command |
 | --- | --- |
 | [node-lib.sh](modules.md#node-libsh) | Resolves the node configuration; `is_single_node` and `pool_list` select the target pools |
-| [iscsi-lib.sh](modules.md#iscsi-libsh) | Only `state_dataset_mountpoint`, the create-on-first-use resolver for `<pool>/zfsutilities` |
+| [iscsi-lib.sh](modules.md#iscsi-libsh) | `state_dataset_mount` and `state_dataset_finish`: open each `<pool>/zfsutilities` dataset and close it again |
+| [zfslockmanager](modules.md#zfslockmanager) | The write lock on every `<pool>/zfsutilities` dataset the script opens |
 
 **Data structures consumed / produced:** reads the settings files listed
 above; writes the
@@ -147,7 +168,7 @@ layout on every online pool and the pre-restore staging directory.
 | Code | Meaning                                                       |
 | ---- | ------------------------------------------------------------- |
 | `0`  | Backup written to at least one pool, or restore completed     |
-| `1`  | Nothing to back up, no online pool took the backup, unknown restore timestamp, or the lock could not be acquired |
+| `1`  | Nothing to back up, no pool took the backup, unknown restore timestamp, another run holds the `flock`, or the lock manager is unavailable |
 
 ---
 

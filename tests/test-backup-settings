@@ -35,40 +35,186 @@ export BACKUP_SETTINGS_ISCSI_LIB="$mydir/lib/iscsi-lib.sh"
 export BACKUP_SETTINGS_SKIP_ROOT="Y"
 export BACKUP_SETTINGS_TEST_MODE="Y"
 
-# ZFS mock: dataset existence, mountpoint resolution, create capture.
-# Create calls are logged to a FILE: main() runs inside a command
-# substitution (a subshell), so in-memory capture arrays would vanish
-# before the assertions — only the filesystem and files survive.
+# ZFS mock: dataset existence, mountpoint resolution, mount state, create
+# capture. Everything a run changes lives on the FILESYSTEM, the way the
+# kernel keeps it: main() runs inside a command substitution and the script
+# captures each tool's error text in a nested one, so in-memory state set
+# there never reaches the assertions — nor the next zfs call. Datasets a
+# test registers in the parent shell may stay in the arrays below; anything
+# created during a run is recorded in <pools root>/.ds/<dataset> (line 1 the
+# mountpoint, line 2 the dataset name). A mount is the marker file
+# <pools root>/.mounts/<dataset>.
+# The mount state is faithful to the real thing: a dataset's files live at
+# its mountpoint while it is mounted and are hidden (moved to
+# <mountpoint>.__dataset) while it is not; mounting restores them and
+# creates the mountpoint directory, unmounting removes the directory again.
+# The findmnt mock answers from the same table, so "mounted" means one
+# thing to the code under test.
 declare -A _mock_zfs_dataset=()
 declare -A _mock_zfs_mountpoint=()
+declare -A _mock_zfs_mounted=()
 _mock_zfs_create_logfile=$(mktemp)
+_mock_zfs_ops_log=$(mktemp)
+# Every zfslock_release call a library-level test's stand-in records, one
+# "release <id>" line each: a refused open, a failed unmount — no path may
+# leave the dataset's lock behind.
+_mock_lock_log=$(mktemp)
 _mock_pools_root=""
 _mock_zpool_list=""
+# Knobs a test sets before a run: a refusing `zfs mount` (rc + stderr), a
+# mount stacked beneath a dataset's path (the unmount guard), and a path
+# that leads to another filesystem although ZFS says mounted (shadowed).
+_mock_mount_rc=0
+_mock_mount_err=""
+declare -A _mock_mounts_beneath=()
+declare -A _mock_shadowed=()
+
+_mock_ds_file() { printf '%s/.ds/%s\n' "$_mock_pools_root" "${1//\//_}"; }
+_mock_mount_file() { printf '%s/.mounts/%s\n' "$_mock_pools_root" "${1//\//_}"; }
+
+# Echo a dataset's mountpoint; fails when the dataset does not exist.
+_mock_ds_mountpoint() {
+    local ds="$1"
+    if [[ -n "${_mock_zfs_dataset[$ds]+x}" ]]; then
+        printf '%s\n' "${_mock_zfs_mountpoint[$ds]:--}"
+    elif [[ -f "$(_mock_ds_file "$ds")" ]]; then
+        sed -n 1p "$(_mock_ds_file "$ds")"
+    else
+        return 1
+    fi
+}
+
+# Echo yes or no: is the dataset mounted?
+_mock_is_mounted() {
+    local ds="$1"
+    if [[ -e "$(_mock_mount_file "$ds")" ]]; then
+        echo yes
+    else
+        echo "${_mock_zfs_mounted[$ds]:-no}"
+    fi
+}
 
 zfs() {
     if [[ "$1" == "list" && "$2" == "-H" && "$3" == "-o" ]]; then
-        local field="$4" ds="$5"
-        if [[ -n "${_mock_zfs_dataset[$ds]+x}" ]]; then
-            if [[ "$field" == "name" ]]; then
-                echo "$ds"
-            elif [[ "$field" == "mountpoint" ]]; then
-                echo "${_mock_zfs_mountpoint[$ds]:--}"
-            fi
-            return 0
+        local field="$4" ds="$5" mnt
+        mnt=$(_mock_ds_mountpoint "$ds") || return 1
+        if [[ "$field" == "name" ]]; then
+            echo "$ds"
+        elif [[ "$field" == "mountpoint" ]]; then
+            echo "$mnt"
         fi
-        return 1
+        return 0
+    fi
+    if [[ "$1" == "get" && "$2" == "-H" && "$3" == "-o" && "$4" == "value" \
+            && "$5" == "mounted" ]]; then
+        local ds="$6"
+        _mock_ds_mountpoint "$ds" >/dev/null || return 1
+        _mock_is_mounted "$ds"
+        return 0
     fi
     if [[ "$1" == "create" ]]; then
         local ds="$2"
         echo "$ds" >> "$_mock_zfs_create_logfile"
+        echo "create $ds" >> "$_mock_zfs_ops_log"
         [[ -d "$_mock_pools_root" ]] || _mock_pools_root=$(mktemp -d)
         local mnt="${_mock_pools_root}/${ds//\//_}"
+        mkdir -p "$mnt" "${_mock_pools_root}/.ds" "${_mock_pools_root}/.mounts"
+        printf '%s\n%s\n' "$mnt" "$ds" > "$(_mock_ds_file "$ds")"
+        # Real ZFS mounts a new dataset whose parent is mounted.
+        : > "$(_mock_mount_file "$ds")"
+        return 0
+    fi
+    if [[ "$1" == "mount" ]]; then
+        local ds="$2" mnt
+        echo "mount $ds" >> "$_mock_zfs_ops_log"
+        if [[ "$_mock_mount_rc" -ne 0 ]]; then
+            echo "zfs: $_mock_mount_err" >&2
+            return "$_mock_mount_rc"
+        fi
+        mnt=$(_mock_ds_mountpoint "$ds") || return 1
+        # A leftover directory at the path is covered by the mount.
+        rm -rf -- "$mnt"
+        if [[ -d "${mnt}.__dataset" ]]; then
+            mv -- "${mnt}.__dataset" "$mnt"
+        else
+            mkdir -p "$mnt"
+        fi
+        mkdir -p "${_mock_pools_root}/.mounts"
+        : > "$(_mock_mount_file "$ds")"
+        return 0
+    fi
+    if [[ "$1" == "unmount" ]]; then
+        local ds="$2" mnt
+        echo "unmount $ds" >> "$_mock_zfs_ops_log"
+        mnt=$(_mock_ds_mountpoint "$ds") || return 1
+        if [[ -d "$mnt" ]]; then
+            mv -- "$mnt" "${mnt}.__dataset"
+        fi
+        # Real zfs unmount leaves the mountpoint directory in place (measured
+        # on the lab guest, ZFS 2.3.9): an empty directory stays.
         mkdir -p "$mnt"
-        _mock_zfs_dataset["$ds"]=1
-        _mock_zfs_mountpoint["$ds"]="$mnt"
+        rm -f -- "$(_mock_mount_file "$ds")"
         return 0
     fi
     return 0
+}
+
+# The findmnt answer for one dataset, when its mountpoint is the path
+# asked about; fails when it is another dataset's path.
+_mock_findmnt_answer() {
+    local ds="$1" mnt="$2" target="$3" recurse="$4" i
+    [[ "$mnt" == "$target" ]] || return 1
+    if [[ "$recurse" == true ]]; then
+        [[ "$(_mock_is_mounted "$ds")" == yes ]] || return 1
+        echo "$mnt"
+        for ((i = 1; i <= ${_mock_mounts_beneath[$mnt]:-0}; i++)); do
+            echo "${mnt}/stacked-${i}"
+        done
+        return 0
+    fi
+    if [[ -n "${_mock_shadowed[$mnt]+x}" ]]; then
+        echo "${_mock_shadowed[$mnt]}"
+        return 0
+    fi
+    if [[ "$(_mock_is_mounted "$ds")" == yes ]]; then
+        echo "${mnt} ${ds} zfs"
+        return 0
+    fi
+    [[ -d "$mnt" ]] || return 1
+    # Not mounted: a directory at its path is a leftover on the boot disk.
+    echo "/ /dev/fake-pve-root ext4"
+    return 0
+}
+
+# findmnt mock over the same mount table. The two shapes the library uses:
+#   -T <path>  one "<target> <source> <fstype>" row naming the filesystem
+#              that owns the path: the dataset's own mount while it is
+#              mounted, the boot disk for a leftover directory, nothing for
+#              a missing path
+#   -R <path>  one TARGET row per mount at and beneath the path
+findmnt() {
+    local cols="" target="" recurse=false ds mnt f
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -rn) shift ;;
+            -o) cols="$2"; shift 2 ;;
+            -R) recurse=true; shift ;;
+            -T) target="$2"; shift 2 ;;
+            *) target="$1"; shift ;;
+        esac
+    done
+    for ds in "${!_mock_zfs_mountpoint[@]}"; do
+        _mock_findmnt_answer "$ds" "${_mock_zfs_mountpoint[$ds]}" "$target" "$recurse" \
+            && return 0
+    done
+    [[ -d "$_mock_pools_root/.ds" ]] || return 1
+    for f in "$_mock_pools_root"/.ds/*; do
+        [[ -f "$f" ]] || continue
+        mnt=$(sed -n 1p "$f")
+        ds=$(sed -n 2p "$f")
+        _mock_findmnt_answer "$ds" "$mnt" "$target" "$recurse" && return 0
+    done
+    return 1
 }
 
 zpool() {
@@ -77,6 +223,25 @@ zpool() {
         return 0
     fi
     return 0
+}
+
+# The harness's lock stubs (as test-lib.sh defines them), so a test that
+# replaces them — a planted conflict, the real holder description — can put
+# them back.
+_lock_core_text=$(declare -f zfslock_init zfslock_acquire zfslock_wait_or_resolve \
+    zfslock_release zfslock_release_all)
+restore_lock_stubs() {
+    eval "$_lock_core_text"
+    zfslock_conflict_holder() { printf 'unknown holder\n'; }
+}
+
+# The real zfslock_conflict_holder for one test: sourcing the manager
+# replaces every lock stub, so the five the harness owns go back on top of
+# it; the real holder description stays until restore_lock_stubs.
+use_real_conflict_holder() {
+    # shellcheck disable=SC1090
+    source "$mydir/bin/zfslockmanager"
+    eval "$_lock_core_text"
 }
 
 # ------------------------------------------------------------------
@@ -121,8 +286,8 @@ make_settings() {
     reload_script
 }
 
-# Register an online pool with a pre-existing zfsutilities dataset whose
-# mountpoint is a fresh scratch directory.
+# Register an online pool with a pre-existing, mounted zfsutilities dataset
+# whose mountpoint is a fresh scratch directory.
 register_online_pool() {
     local pool="$1"
     [[ -d "$_mock_pools_root" ]] || _mock_pools_root=$(mktemp -d)
@@ -130,8 +295,46 @@ register_online_pool() {
     mkdir -p "$mnt"
     _mock_zfs_dataset["${pool}/zfsutilities"]=1
     _mock_zfs_mountpoint["${pool}/zfsutilities"]="$mnt"
+    _mock_zfs_mounted["${pool}/zfsutilities"]=yes
     local online="${_mock_zpool_list:+${_mock_zpool_list}$'\n'}${pool}"
     _mock_zpool_list="$online"
+}
+
+# Put a registered pool's state dataset into the unmounted state the way
+# real ZFS leaves it: the files are hidden and the mountpoint directory is
+# gone. With "leftover", an empty directory stays at the path instead — the
+# residue a failed export or a manual unmount leaves on the boot disk.
+set_dataset_unmounted() {
+    local pool="$1" mode="${2:-}" mnt
+    mnt="${_mock_zfs_mountpoint[${pool}/zfsutilities]}"
+    _mock_zfs_mounted["${pool}/zfsutilities"]=no
+    rm -f -- "$(_mock_mount_file "${pool}/zfsutilities")"
+    rm -rf -- "${mnt}.__dataset"
+    mv -- "$mnt" "${mnt}.__dataset"
+    [[ "$mode" == "leftover" ]] && mkdir -p "$mnt"
+    return 0
+}
+
+# Echo a registered pool's state-dataset mountpoint.
+state_dataset_mountpoint_of() {
+    printf '%s\n' "${_mock_zfs_mountpoint[$1/zfsutilities]}"
+}
+
+# The pool-side constraint that broke the nightly backup from 2026-11-26:
+# cp's mode preservation (-p, -a) carries a POSIX ACL along, and a pool
+# dataset with ACLs disabled refuses it. This cp stand-in answers the way
+# that pool did for every mode-preserving copy and behaves normally
+# otherwise.
+acl_refusing_cp() {
+    local arg
+    for arg in "$@"; do
+        if [[ "$arg" == "-a" || "$arg" == "-p" \
+                || "$arg" == --preserve=all* || "$arg" == --preserve=*mode* ]]; then
+            echo "cp: preserving permissions for ‘${*: -1}’: Operation not supported" >&2
+            return 1
+        fi
+    done
+    command cp "$@"
 }
 
 # A configured pool that is currently offline (rotation/backup pool). It
@@ -161,7 +364,15 @@ reset_mocks() {
     _mock_pools_root=""
     _mock_zfs_dataset=()
     _mock_zfs_mountpoint=()
+    _mock_zfs_mounted=()
+    _mock_mounts_beneath=()
+    _mock_shadowed=()
+    _mock_mount_rc=0
+    _mock_mount_err=""
+    _mock_unmount_err=""
     : > "$_mock_zfs_create_logfile"
+    : > "$_mock_zfs_ops_log"
+    : > "$_mock_lock_log"
     _mock_zpool_list=""
     NODE_MODE="two-node"
     node_mode="two-node"
@@ -472,9 +683,13 @@ test_existing_destination_refreshes_files_in_place() {
     mkdir -p "$dest"
     printf '{"stale": true}\n' > "${dest}/config.json"
 
-    local result
-    result=$(write_backup_to_pool threeamigos "$_mock_zpool_list" "$staging" "$ts" 2>/dev/null)
-    [[ "$result" == "1" ]] || test_fail "existing destination should still count as written"
+    # Called directly, the way main does: the dataset is opened in this
+    # shell and state_dataset_finish closes it.
+    write_backup_to_pool threeamigos "$_mock_zpool_list" "$staging" "$ts" 2>/dev/null \
+        || test_fail "write_backup_to_pool should return 0"
+    [[ "$_settings_pool_written" == 1 ]] \
+        || test_fail "existing destination should still count as written"
+    state_dataset_finish
     grep -q '"marker": "live"' "${dest}/config.json" \
         || test_fail "existing entry's config.json should be refreshed"
     [[ -f "${dest}/manifest.json" ]] || test_fail "manifest should be refreshed too"
@@ -669,6 +884,542 @@ test_run_sweeps_stale_staging_dir() {
 }
 
 # ------------------------------------------------------------------
+# Pool-resident dataset access: lock, temporary mount, verified path
+# ------------------------------------------------------------------
+
+test_mounted_dataset_is_left_alone() {
+    test_start "A dataset mounted at runtime is neither mounted nor unmounted"
+    make_settings
+    reset_mocks
+    register_online_pool threeamigos
+    local out rc=0
+    out=$(main 2>&1) || rc=$?
+    [[ $rc -eq 0 ]] || test_fail "backup should succeed (rc=$rc): $out"
+    [[ -n "$(latest_backup_ts threeamigos)" ]] || test_fail "the backup should be written"
+    if grep -qE '^(mount|unmount) ' "$_mock_zfs_ops_log"; then
+        test_fail "a mounted dataset must not be mounted or unmounted: $(<"$_mock_zfs_ops_log")"
+    fi
+    [[ "$out" != *"Mounted threeamigos/zfsutilities temporarily"* ]] \
+        || test_fail "no temporary-mount line for a dataset that was mounted"
+    test_pass
+}
+
+test_unmounted_dataset_is_temporarily_mounted() {
+    test_start "A dataset unmounted at runtime is mounted for the run and unmounted after"
+    make_settings
+    reset_mocks
+    register_online_pool threeamigos
+    set_dataset_unmounted threeamigos
+    local out rc=0
+    out=$(main 2>&1) || rc=$?
+    [[ $rc -eq 0 ]] || test_fail "backup should succeed (rc=$rc): $out"
+    grep -q "INFO:   ✓ Mounted threeamigos/zfsutilities temporarily" <<< "$out" \
+        || test_fail "expected the temporary-mount line, got: $out"
+    local mnt ts ops
+    mnt=$(state_dataset_mountpoint_of threeamigos)
+    # Unmounted again: the files are back in the dataset, off the path.
+    ts=$(find "${mnt}.__dataset/settings-backups" -mindepth 1 -maxdepth 1 -type d \
+        -printf '%f\n' | sort | tail -1)
+    [[ -n "$ts" && -f "${mnt}.__dataset/settings-backups/${ts}/config.json" ]] \
+        || test_fail "the backup should be written on the temporarily mounted dataset"
+    [[ ! -e "$mnt" ]] || test_fail "the temporary mountpoint directory should be gone"
+    ops=$(grep -E '^(mount|unmount) ' "$_mock_zfs_ops_log")
+    assert_equals "mount threeamigos/zfsutilities
+unmount threeamigos/zfsutilities" "$ops"
+    test_pass
+}
+
+test_leftover_directory_never_takes_the_backup() {
+    test_start "A leftover directory under an unmounted dataset never takes the backup"
+    make_settings
+    reset_mocks
+    register_online_pool threeamigos
+    # The dataset is not mounted and an empty directory sits at its path
+    # (the residue a failed export leaves on the boot disk). The old
+    # directory test took that for the dataset and wrote the boot disk.
+    set_dataset_unmounted threeamigos leftover
+    local out rc=0
+    out=$(main 2>&1) || rc=$?
+    [[ $rc -eq 0 ]] || test_fail "backup should succeed (rc=$rc): $out"
+    local ops
+    ops=$(<"$_mock_zfs_ops_log")
+    grep -q '^mount threeamigos/zfsutilities$' "$_mock_zfs_ops_log" \
+        || test_fail "the dataset must be mounted before anything is written: $ops"
+    local mnt
+    mnt=$(state_dataset_mountpoint_of threeamigos)
+    [[ -d "${mnt}.__dataset/settings-backups" ]] \
+        || test_fail "the backup belongs on the dataset, not in the leftover directory"
+    # A directory that was there before the mount is left as it was found.
+    [[ -d "$mnt" && -z "$(ls -A "$mnt")" ]] \
+        || test_fail "the leftover directory should still be there, empty"
+    test_pass
+}
+
+test_shadowed_path_is_refused() {
+    test_start "A mountpoint path that leads elsewhere is refused, not written"
+    make_settings
+    reset_mocks
+    register_online_pool threeamigos
+    # ZFS says mounted, but another mount covers the path: a write through
+    # it would land in the covering filesystem.
+    _mock_shadowed["$(state_dataset_mountpoint_of threeamigos)"]="/ /dev/fake-pve-root ext4"
+    local out rc=0
+    out=$(main 2>&1) || rc=$?
+    [[ $rc -ne 0 ]] || test_fail "a pool whose path leads elsewhere must not be reported as written"
+    local want="WARN: /.*does not lead to dataset threeamigos/zfsutilities "
+    want+="(findmnt: / /dev/fake-pve-root ext4)"
+    grep -q "$want" <<< "$out" \
+        || test_fail "expected the path WARN naming what the path leads to, got: $out"
+    [[ -z "$(latest_backup_ts threeamigos)" ]] \
+        || test_fail "nothing may be written through the path"
+    if grep -qE '^(mount|unmount) ' "$_mock_zfs_ops_log"; then
+        test_fail "the run must not mount or unmount here: $(<"$_mock_zfs_ops_log")"
+    fi
+    test_pass
+}
+
+test_mount_refusal_names_the_error() {
+    test_start "A refused mount is reported with zfs's own error text"
+    make_settings
+    reset_mocks
+    register_online_pool threeamigos
+    set_dataset_unmounted threeamigos
+    _mock_mount_rc=1
+    _mock_mount_err="cannot mount 'threeamigos/zfsutilities': permission denied"
+    local out rc=0
+    out=$(main 2>&1) || rc=$?
+    [[ $rc -ne 0 ]] || test_fail "no pool took the backup, so the run must fail"
+    local want="WARN: Could not mount threeamigos/zfsutilities for this run "
+    want+="(zfs: cannot mount 'threeamigos/zfsutilities': permission denied) "
+    want+="— pool threeamigos skipped"
+    grep -qF "$want" <<< "$out" \
+        || test_fail "expected the mount WARN with zfs's error text, got: $out"
+    grep -q "FATAL: Settings backup was not written to any pool" <<< "$out" \
+        || test_fail "expected the no-pool FATAL, got: $out"
+    test_pass
+}
+
+test_unmount_guard_leaves_dataset_mounted() {
+    test_start "A mount beneath the dataset keeps it mounted, with a WARN"
+    make_settings
+    reset_mocks
+    register_online_pool threeamigos
+    set_dataset_unmounted threeamigos
+    # zfs unmount would cascade into whatever is mounted beneath.
+    _mock_mounts_beneath["$(state_dataset_mountpoint_of threeamigos)"]=1
+    local out rc=0
+    out=$(main 2>&1) || rc=$?
+    [[ $rc -eq 0 ]] || test_fail "the backup itself should succeed (rc=$rc): $out"
+    grep -q "WARN: Left threeamigos/zfsutilities mounted — other mount(s) sit beneath" \
+        <<< "$out" || test_fail "expected the left-mounted WARN, got: $out"
+    if grep -q '^unmount ' "$_mock_zfs_ops_log"; then
+        test_fail "the unmount guard must keep zfs unmount from running: $(<"$_mock_zfs_ops_log")"
+    fi
+    test_pass
+}
+
+test_locked_dataset_is_skipped_naming_holder() {
+    test_start "A locked dataset is skipped and the WARN names the holder"
+    make_settings
+    reset_mocks
+    register_online_pool threeamigos
+    set_dataset_unmounted threeamigos
+    use_real_conflict_holder
+    local lock_file
+    lock_file=$(mktemp)
+    printf '{"dataset":"threeamigos/zfsutilities","type":"w","pid":4242,%s' \
+        '"script":"zfsretain",' > "$lock_file"
+    printf '"acquired":"2026-11-30T00:17:01-05:00","description":"prune"}\n' >> "$lock_file"
+    zfslock_acquire() {
+        if [[ "$1" == "threeamigos/zfsutilities" ]]; then
+            zfslock_conflict_info="$lock_file"
+            return 1
+        fi
+        zfslock_id="/tmp/mock_lock_$$"
+        return 0
+    }
+    local out rc=0
+    out=$(main 2>&1) || rc=$?
+    restore_lock_stubs
+    rm -f "$lock_file"
+    [[ $rc -ne 0 ]] || test_fail "a locked pool must not be reported as written"
+    local want="WARN: threeamigos/zfsutilities is locked by zfsretain "
+    want+="(pid 4242, since 2026-11-30T00:17:01-05:00) — pool threeamigos skipped"
+    grep -qF "$want" <<< "$out" \
+        || test_fail "expected the lock WARN naming the holder, got: $out"
+    if grep -qE '^(mount|unmount) ' "$_mock_zfs_ops_log"; then
+        test_fail "a refused pool must not be touched: $(<"$_mock_zfs_ops_log")"
+    fi
+    [[ ! -d "$(state_dataset_mountpoint_of threeamigos)" ]] \
+        || test_fail "a refused pool's dataset must stay unmounted"
+    test_pass
+}
+
+test_exit_trap_unmounts_after_abnormal_end() {
+    test_start "An abnormal end still unmounts the temporary mount (EXIT trap)"
+    make_settings
+    reset_mocks
+    register_online_pool threeamigos
+    set_dataset_unmounted threeamigos
+    # Direct calls in a subshell: the library arms that subshell's own EXIT
+    # trap at the first temporary mount, and it fires when the subshell
+    # dies — the backstop for a run that never reaches its normal end.
+    local rc=0
+    (
+        state_dataset_mount threeamigos >/dev/null 2>&1 || exit 9
+        exit 3
+    ) || rc=$?
+    [[ $rc -eq 3 ]] || test_fail "the trap must preserve the exit status (got $rc)"
+    assert_equals "mount threeamigos/zfsutilities
+unmount threeamigos/zfsutilities" "$(grep -E '^(mount|unmount) ' "$_mock_zfs_ops_log")"
+    test_pass
+}
+
+test_list_and_restore_reach_an_unmounted_dataset() {
+    test_start "--list and --restore reach a backup on an unmounted dataset"
+    make_settings
+    reset_mocks
+    register_online_pool threeamigos
+    local _out ts out rc=0
+    _out=$(main 2>/dev/null) || test_fail "backup should succeed"
+    ts=$(latest_backup_ts threeamigos)
+    set_dataset_unmounted threeamigos
+
+    list_only=true
+    out=$(main 2>/dev/null)
+    list_only=false
+    assert_equals "${ts}|threeamigos|4" "$out"
+    # Listed through a temporary mount, unmounted again afterwards.
+    [[ ! -e "$(state_dataset_mountpoint_of threeamigos)" ]] \
+        || test_fail "--list must leave the dataset unmounted"
+
+    printf '{"config_version": 33, "marker": "changed"}\n' > "$_state/config.json"
+    restore_ts="$ts"
+    out=$(main 2>/dev/null) || rc=$?
+    [[ $rc -eq 0 ]] || test_fail "restore from the unmounted dataset should succeed (rc=$rc): $out"
+    grep -q '"marker": "live"' "$_state/config.json" \
+        || test_fail "the restore should bring back the backup from the unmounted dataset"
+    [[ ! -e "$(state_dataset_mountpoint_of threeamigos)" ]] \
+        || test_fail "--restore must leave the dataset unmounted"
+    test_pass
+}
+
+test_readers_never_create_the_dataset() {
+    test_start "--list and --restore never create a state dataset"
+    make_settings
+    reset_mocks
+    # Online, but the pool has no zfsutilities dataset yet.
+    POOL_TARGET[freshpool]="freshpool"
+    _mock_pools_root=$(mktemp -d)
+    _mock_zpool_list="freshpool"
+    local out rc=0
+    list_only=true
+    out=$(main 2>/dev/null) || test_fail "--list should succeed"
+    list_only=false
+    assert_equals "" "$out"
+    restore_ts="19990101T000000"
+    out=$(main 2>/dev/null) || rc=$?
+    [[ $rc -ne 0 ]] || test_fail "--restore without any backup should fail"
+    [[ ! -s "$_mock_zfs_create_logfile" ]] \
+        || test_fail "readers must not create the dataset: $(<"$_mock_zfs_create_logfile")"
+    test_pass
+}
+
+# ------------------------------------------------------------------
+# The copy onto the pool
+# ------------------------------------------------------------------
+
+test_backup_survives_a_pool_that_refuses_acls() {
+    test_start "A pool that refuses ACL preservation still gets the backup, modes intact"
+    make_settings
+    reset_mocks
+    printf '{"smtp": true}\n' > "$_etc/smtp-credentials.json"
+    chmod 600 "$_etc/smtp-credentials.json"
+    register_online_pool threeamigos
+    # One settings file with the ACL the production config.json carried.
+    cp() { acl_refusing_cp "$@"; }
+    local out rc=0
+    out=$(main 2>&1) || rc=$?
+    unset -f cp
+    [[ $rc -eq 0 ]] \
+        || test_fail "the backup must not depend on cp's mode preservation (rc=$rc): $out"
+    if grep -qE "Could not stage|Could not copy|not backed up" <<< "$out"; then
+        test_fail "no settings file may be dropped on a pool that refuses ACLs: $out"
+    fi
+    local dir mode
+    dir="$(pool_backup_root threeamigos)/$(latest_backup_ts threeamigos)"
+    for f in config.json node.conf profiles/root-daily.json smtp-credentials.json; do
+        [[ -f "${dir}/${f}" ]] || test_fail "${f} should reach the pool"
+    done
+    mode=$(stat -c '%a' "${dir}/smtp-credentials.json")
+    [[ "$mode" == "600" ]] || test_fail "0600 should survive the backup (got $mode)"
+    test_pass
+}
+
+test_copy_failure_names_the_error() {
+    test_start "A failed copy onto the pool is reported with tar's own error text"
+    make_settings
+    reset_mocks
+    register_online_pool threeamigos
+    tar() {
+        if [[ "$3" == "-xf" ]]; then
+            echo "tar: ${2}/config.json: Cannot open: Permission denied" >&2
+            return 2
+        fi
+        command tar "$@"
+    }
+    local out rc=0
+    out=$(main 2>&1) || rc=$?
+    unset -f tar
+    [[ $rc -ne 0 ]] || test_fail "no pool took the backup, so the run must fail"
+    grep -qF "Cannot open: Permission denied) — pool threeamigos skipped" <<< "$out" \
+        || test_fail "expected the copy WARN with tar's error text, got: $out"
+    if find "$(pool_backup_root threeamigos)" -maxdepth 1 -name '.staging.*' | grep -q .; then
+        test_fail "the failed staging directory should be removed"
+    fi
+    test_pass
+}
+
+# ------------------------------------------------------------------
+# The open's refusals (lib/iscsi-lib.sh state_dataset_mount)
+# ------------------------------------------------------------------
+
+# The suite's zfs mock under its own name, for a test that replaces zfs
+# with a stand-in refusing one operation: call this for everything else.
+_load_real_zfs_mock() {
+    eval "$(declare -f zfs | sed '1s/^zfs /_zfs_real /')"
+}
+
+# A zfslock_release stand-in that records the call instead of doing nothing.
+_recording_lock_release() { echo "release $1" >> "$_mock_lock_log"; }
+
+test_open_fails_closed_without_the_lock_manager() {
+    test_start "Without the lock manager loaded no dataset is opened"
+    make_settings
+    reset_mocks
+    register_online_pool threeamigos
+    local out rc=0
+    out=$(
+        unset -f zfslock_acquire
+        state_dataset_mount threeamigos 2>&1
+    ) || rc=$?
+    [[ $rc -eq 1 ]] || test_fail "the open must refuse (got rc=$rc)"
+    grep -qF "WARN: Pool threeamigos skipped — the lock manager is not loaded" <<< "$out" \
+        || test_fail "expected the lock-manager WARN, got: $out"
+    assert_equals "" "$(cat "$_mock_zfs_ops_log")"
+    test_pass
+}
+
+test_unverifiable_lock_refuses_the_pool() {
+    test_start "A lock the manager cannot verify refuses the pool"
+    make_settings
+    reset_mocks
+    register_online_pool threeamigos
+    local out rc=0
+    out=$(
+        zfslock_acquire() { zfslock_id=""; return 2; }
+        state_dataset_mount threeamigos 2>&1
+    ) || rc=$?
+    [[ $rc -eq 1 ]] || test_fail "the open must refuse (got rc=$rc)"
+    grep -qF "WARN: Could not verify the lock on threeamigos/zfsutilities" <<< "$out" \
+        || test_fail "expected the lock WARN, got: $out"
+    assert_equals "" "$(cat "$_mock_zfs_ops_log")"
+    test_pass
+}
+
+test_dataset_create_failure_names_the_error() {
+    test_start "A refused dataset creation is reported with zfs's own error text"
+    make_settings
+    reset_mocks
+    # Online, but the pool has no zfsutilities dataset yet.
+    POOL_TARGET[freshpool]="freshpool"
+    _mock_pools_root=$(mktemp -d)
+    _mock_zpool_list="freshpool"
+    local out rc=0
+    out=$(
+        _load_real_zfs_mock
+        zfs() {
+            if [[ "$1" == "create" ]]; then
+                echo "create $2" >> "$_mock_zfs_ops_log"
+                echo "zfs: cannot create '$2': permission denied" >&2
+                return 1
+            fi
+            _zfs_real "$@"
+        }
+        zfslock_release() { _recording_lock_release "$@"; }
+        state_dataset_mount freshpool 2>&1
+    ) || rc=$?
+    [[ $rc -eq 1 ]] || test_fail "the open must refuse (got rc=$rc)"
+    local want="WARN: Could not create dataset freshpool/zfsutilities "
+    want+="(zfs: cannot create 'freshpool/zfsutilities': permission denied) "
+    want+="— pool freshpool skipped"
+    grep -qF "$want" <<< "$out" || test_fail "expected the create WARN, got: $out"
+    assert_equals "create freshpool/zfsutilities" "$(cat "$_mock_zfs_ops_log")"
+    grep -q '^release ' "$_mock_lock_log" \
+        || test_fail "a refused open must not leave the dataset's lock held"
+    test_pass
+}
+
+test_unusable_mountpoint_refuses_the_pool() {
+    test_start "A dataset with no usable mountpoint is refused, its lock released"
+    make_settings
+    reset_mocks
+    register_online_pool threeamigos
+    local value out rc=0
+    for value in legacy none -; do
+        _mock_zfs_mountpoint[threeamigos/zfsutilities]="$value"
+        : > "$_mock_zfs_ops_log"
+        : > "$_mock_lock_log"
+        rc=0
+        out=$(
+            zfslock_release() { _recording_lock_release "$@"; }
+            state_dataset_mount threeamigos 2>&1
+        ) || rc=$?
+        [[ $rc -eq 1 ]] || test_fail "'$value': the open must refuse (got rc=$rc)"
+        grep -qF "WARN: Dataset threeamigos/zfsutilities has no usable mountpoint" \
+            <<< "$out" || test_fail "'$value': expected the mountpoint WARN, got: $out"
+        [[ "$out" == *"('${value}') — pool threeamigos skipped"* ]] \
+            || test_fail "'$value': the WARN must name the mountpoint value, got: $out"
+        [[ -z "$(cat "$_mock_zfs_ops_log")" ]] \
+            || test_fail "'$value': no mount or create may happen: $(<"$_mock_zfs_ops_log")"
+        assert_equals "1" "$(grep -c '^release ' "$_mock_lock_log")"
+    done
+    test_pass
+}
+
+test_silent_findmnt_refuses_the_pool() {
+    test_start "A mountpoint findmnt cannot answer for is refused, not trusted"
+    make_settings
+    reset_mocks
+    register_online_pool threeamigos
+    local out rc=0
+    out=$(
+        findmnt() { return 1; }
+        zfslock_release() { _recording_lock_release "$@"; }
+        state_dataset_mount threeamigos 2>&1
+    ) || rc=$?
+    [[ $rc -eq 1 ]] || test_fail "the open must refuse (got rc=$rc)"
+    grep -qF "WARN: Could not verify the mountpoint of threeamigos/zfsutilities " <<< "$out" \
+        || test_fail "expected the findmnt WARN, got: $out"
+    [[ "$out" == *"(findmnt gave no answer) — pool threeamigos skipped"* ]] \
+        || test_fail "the WARN must say findmnt gave no answer, got: $out"
+    assert_equals "1" "$(grep -c '^release ' "$_mock_lock_log")"
+    test_pass
+}
+
+# ------------------------------------------------------------------
+# The close's outcomes (lib/iscsi-lib.sh state_dataset_finish)
+# ------------------------------------------------------------------
+
+# Knob for _finish_with_unmount_error: what its zfs stand-in writes to
+# stderr for `unmount`.
+_mock_unmount_err=""
+
+# Mount the registered, unmounted dataset in a subshell whose zfs refuses
+# `unmount` with $_mock_unmount_err on stderr, then close it again: the
+# library's two messages on stdout.
+_finish_with_unmount_error() {
+    _load_real_zfs_mock
+    zfs() {
+        if [[ "$1" == "unmount" ]]; then
+            echo "unmount $2" >> "$_mock_zfs_ops_log"
+            echo "zfs: $_mock_unmount_err" >&2
+            return 1
+        fi
+        _zfs_real "$@"
+    }
+    zfslock_release() { _recording_lock_release "$@"; }
+    state_dataset_mount threeamigos 2>&1 || exit 9
+    state_dataset_finish 2>&1
+}
+
+test_failed_unmount_is_reported_and_the_lock_released() {
+    test_start "A failed unmount keeps the dataset mounted, says so, and frees the lock"
+    make_settings
+    reset_mocks
+    register_online_pool threeamigos
+    set_dataset_unmounted threeamigos
+    _mock_unmount_err="cannot unmount 'x': directory not empty"
+    local out rc=0
+    out=$(_finish_with_unmount_error) || rc=$?
+    [[ $rc -eq 0 ]] || test_fail "the close itself must not fail (got rc=$rc)"
+    local want="WARN: Left threeamigos/zfsutilities mounted — unmount failed "
+    want+="(zfs: cannot unmount 'x': directory not empty)"
+    grep -qF "$want" <<< "$out" || test_fail "expected the unmount-failed WARN, got: $out"
+    assert_equals "mount threeamigos/zfsutilities
+unmount threeamigos/zfsutilities" "$(grep -E '^(mount|unmount) ' "$_mock_zfs_ops_log")"
+    assert_equals "1" "$(grep -c '^release ' "$_mock_lock_log")"
+    test_pass
+}
+
+test_unmount_of_an_unmounted_dataset_counts_as_done() {
+    test_start "zfs reporting 'not currently mounted' at the close is the goal state"
+    make_settings
+    reset_mocks
+    register_online_pool threeamigos
+    set_dataset_unmounted threeamigos
+    _mock_unmount_err="cannot unmount 'x': not currently mounted"
+    local out rc=0
+    out=$(_finish_with_unmount_error) || rc=$?
+    [[ $rc -eq 0 ]] || test_fail "the close itself must not fail (got rc=$rc)"
+    if grep -q "WARN" <<< "$out"; then
+        test_fail "an already-unmounted dataset is no alarm, got: $out"
+    fi
+    grep -qF "VERB: Unmounted threeamigos/zfsutilities" <<< "$out" \
+        || test_fail "expected the unmounted VERB, got: $out"
+    assert_equals "1" "$(grep -c '^release ' "$_mock_lock_log")"
+    test_pass
+}
+
+test_exit_trap_is_armed_once() {
+    test_start "The EXIT-trap backstop is armed once, however often a run remounts"
+    make_settings
+    reset_mocks
+    register_online_pool threeamigos
+    set_dataset_unmounted threeamigos
+    declare -F append_exit_trap >/dev/null 2>&1 \
+        || test_fail "the harness does not provide append_exit_trap"
+    # Open, lose the open (a refused mountpoint verification does this),
+    # open again: the handler list must still name the finish exactly once.
+    local ds="threeamigos/zfsutilities"
+    local out rc=0
+    out=$(
+        state_dataset_mount threeamigos >/dev/null 2>&1 || exit 9
+        _state_ds_forget "$ds" >/dev/null 2>&1
+        state_dataset_mount threeamigos >/dev/null 2>&1 || exit 8
+        local handler armed=0
+        for handler in "${_EXIT_TRAP_HANDLERS[@]}"; do
+            [[ "$handler" == state_dataset_finish ]] && armed=$((armed + 1))
+        done
+        echo "ARMED=${armed}"
+        exit 3
+    ) 2>/dev/null || rc=$?
+    [[ $rc -eq 3 ]] || test_fail "the trap must preserve the exit status (got $rc)"
+    assert_equals "ARMED=1" "$out"
+    assert_equals "mount threeamigos/zfsutilities
+unmount threeamigos/zfsutilities
+mount threeamigos/zfsutilities
+unmount threeamigos/zfsutilities" "$(grep -E '^(mount|unmount) ' "$_mock_zfs_ops_log")"
+    test_pass
+}
+
+test_run_fails_closed_when_the_lock_manager_is_unavailable() {
+    test_start "A run whose lock manager cannot start opens nothing and fails"
+    make_settings
+    reset_mocks
+    register_online_pool threeamigos
+    local out rc=0
+    zfslock_init() { return 1; }
+    out=$(main 2>&1) || rc=$?
+    restore_lock_stubs
+    [[ $rc -eq 1 ]] || test_fail "the run must fail (got rc=$rc)"
+    grep -qF "FATAL: Lock manager unavailable — no pool dataset can be opened" <<< "$out" \
+        || test_fail "expected the lock-manager FATAL, got: $out"
+    assert_equals "" "$(latest_backup_ts threeamigos 2>/dev/null)"
+    test_pass
+}
+
+# ------------------------------------------------------------------
 # Suite bootstrap
 # ------------------------------------------------------------------
 
@@ -695,7 +1446,29 @@ test_restore_fails_when_backup_holds_no_settings
 test_profile_with_unusable_name_is_skipped
 test_existing_destination_refreshes_files_in_place
 test_run_sweeps_stale_staging_dir
+test_mounted_dataset_is_left_alone
+test_unmounted_dataset_is_temporarily_mounted
+test_leftover_directory_never_takes_the_backup
+test_shadowed_path_is_refused
+test_mount_refusal_names_the_error
+test_unmount_guard_leaves_dataset_mounted
+test_locked_dataset_is_skipped_naming_holder
+test_exit_trap_unmounts_after_abnormal_end
+test_list_and_restore_reach_an_unmounted_dataset
+test_readers_never_create_the_dataset
+test_backup_survives_a_pool_that_refuses_acls
+test_copy_failure_names_the_error
+test_open_fails_closed_without_the_lock_manager
+test_unverifiable_lock_refuses_the_pool
+test_dataset_create_failure_names_the_error
+test_unusable_mountpoint_refuses_the_pool
+test_silent_findmnt_refuses_the_pool
+test_failed_unmount_is_reported_and_the_lock_released
+test_unmount_of_an_unmounted_dataset_counts_as_done
+test_exit_trap_is_armed_once
+test_run_fails_closed_when_the_lock_manager_is_unavailable
 
 [[ -n "$_mock_pools_root" && -d "$_mock_pools_root" ]] && rm -rf "$_mock_pools_root"
+rm -f "$_mock_zfs_ops_log"
 
 test_summary

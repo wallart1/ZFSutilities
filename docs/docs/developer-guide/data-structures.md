@@ -644,6 +644,15 @@ Rules that hold across the layout:
 - The timestamp directory name is local time, the format the writer and
   the prune both parse. Directories with any other name are left
   untouched.
+- Every pool-resident access — the backup, `--list`, and `--restore` —
+  opens `<pool>/zfsutilities` under its dataset lock. A dataset that is not
+  mounted is mounted for the run only and unmounted afterwards; a
+  mountpoint directory the mount had to create is removed again, one that
+  was already there stays. The mountpoint path must lead to the dataset
+  itself. Readers never create the dataset.
+- A pool copy carries each file's content, mode, owner, and timestamps,
+  never its access-control list. A pool dataset with ACLs disabled refuses
+  an ACL, and a restore does not recreate one.
 - `manifest.json` records `version`, `generated`, `host`, `node_mode`,
   `retention_days`, and a `files` array of `{name, mode, bytes}`. A file's
   mode travels with the copied file itself; the manifest only records it.
@@ -1069,7 +1078,8 @@ Semantics:
 
 - **Authoritative for recovery.** The map is written by `export-iscsi-state`
   to every online pool in the node config (the `zfsutilities` dataset is
-  created on first use; offline pools are skipped with a warning). It is
+  created on first use and mounted for the run when it is not mounted;
+  offline pools are skipped with an informational note). It is
   installed atomically — temp file + `mv` in the destination directory —
   and refreshed by
   [safe-iscsi-save](../commands-and-modules/two-node.md#safe-iscsi-save-storage-node)

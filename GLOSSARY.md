@@ -1020,12 +1020,15 @@ anything firing.
 
 A dated copy of every settings file (the main config, the profiles, and
 the administrator files in `/etc/zfsutilities`), written by
-`backup-settings` into `<pool>/zfsutilities/settings-backups/` on every
-online pool so an OS-disk loss cannot lose them. Copies are kept for a
-configurable number of days (35 by default) and pruned automatically. The
-name covers the whole mechanism: the nightly cron run, the GUI's
-**Settings → Backup Settings...** menu item, and the restore that stages
-the current settings aside before overwriting them.
+`backup-settings` into the [state dataset](#state-dataset) of every online
+pool (under `settings-backups/`) so an OS-disk loss cannot lose them. A
+pool whose dataset is not mounted still gets its copy, through a
+[temporary mount](#temporary-mount). The copy keeps each file's ordinary
+permissions, owner, and timestamps, but not a POSIX ACL on the file.
+Copies are kept for a configurable number of days (35 by default) and
+pruned automatically. The name covers the whole mechanism: the nightly
+cron run, the GUI's **Settings → Backup Settings...** menu item, and the
+restore that stages the current settings aside before overwriting them.
 
 ## shadowed mount
 
@@ -1070,6 +1073,16 @@ per tick, which flooded the compute node's journal (~14,000 lines/hour at
 the 30 s default). With reuse plus the batched probe
 (`dashboard_page._probe_remote_host`), a refresh rides one existing
 connection and the poll becomes invisible in the remote journal.
+
+## state dataset
+
+The dataset `<pool>/zfsutilities` on each pool. It holds the product's own
+pool-resident files: the iSCSI state map (`iscsi-state.json`), a copy of
+`node.conf`, and the [settings backups](#settings-backup). The scripts
+`export-iscsi-state` and `backup-settings` create it on first use. A script
+that reads or writes it takes the dataset's [dataset lock](#dataset-lock)
+first. A state dataset that is not mounted gets a
+[temporary mount](#temporary-mount) for the run.
 
 ## state dir
 
@@ -1122,6 +1135,17 @@ guests with no /dev/kvm passthrough, so every lab VM boots under TCG
 ("a TCG boot", `kvm=0`): much slower than KVM but faithful, which is
 why lab boot proofs are timed generously and judged by behavior, not
 speed.
+
+## temporary mount
+
+A mount a script makes for the length of one run and removes at the end. A
+[state dataset](#state-dataset) that is not mounted when a run starts is
+mounted this way, used, and unmounted again, so a pool that is kept
+unmounted still receives its state map and settings backups. A dataset
+that is already mounted is used as it is and is never unmounted by the
+run. The script first checks that the mountpoint path really leads to the
+mounted dataset: a leftover directory or a [shadowed mount](#shadowed-mount)
+would take the write instead.
 
 ## TPG
 

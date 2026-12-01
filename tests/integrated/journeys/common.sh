@@ -1193,7 +1193,11 @@ itf_journey_stage_test_pools() {
 set -e
 # parted/partprobe are not part of a base Debian install, and a plain
 # desktop OS (the mint leg) ships the ZFS kernel module but not the
-# userland — install both so the recipe is self-sufficient.
+# userland — install both so the recipe is self-sufficient.  The package
+# lists are refreshed first: a template's lists go stale between builds,
+# and the mirror then answers 404 for the version they name
+# (run-20261130-105346: libparted2t64 3.6-5 was gone).
+apt-get update -qq
 apt-get install -y parted zfsutils-linux
 modprobe zfs || true
 parted -s /dev/sdb mklabel gpt

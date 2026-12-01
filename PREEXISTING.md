@@ -160,3 +160,58 @@ root on stewie (edit the root-owned `.desktop` to
 
 ---
 
+## Seven survey rows pass without checking anything
+
+`tests/integrated/survey/universe.tsv` has seven `deep` rows that name an
+invoke but `-` for both `rcs` and `assert`:
+`cli-check-prerequisites`, `cli-zfslockctl`, `cli-zfsreapplyholds`,
+`cli-zfsscruball`, `cli-zfsshowbigstuff`, `cli-zfsunmount`, and
+`cli-iscsi-add-encrypted-luns`. The generic executor
+(`itf_survey_run_cli_item`, `tests/integrated/journeys/survey-lib.sh`)
+passes such a row on any exit code and any output, so only a timeout or a
+crash can fail it. `cli-backup-settings` was the eighth; it became a
+bespoke recipe (`survey_recipe_backup_settings`) on 2026-11-30.
+
+What exists: the library's comment warns about the vacuous-pass shape,
+and `tests/python/test_survey_sample.py` validates each row's shape —
+eleven fields and a legal depth — but not that a non-bespoke row expects
+a result.
+
+Fix shape: give each row an expected exit code and an `assert` regex on a
+line the command prints on success, or a bespoke recipe where the command
+needs setup first. Read one retained `items/<id>.log` under
+`tests/integrated/results/` per row to pick that line.
+
+Red-proof: a static check in `tests/python/test_survey_sample.py` that
+fails for any non-bespoke row with `-` in both `rcs` and `assert`.
+
+Found 2026-11-30 during the pool-resident temporary-mount work.
+
+---
+
+## Lab: the compute guest refuses ssh for about 45 seconds after `restart-iscsi-services`
+
+In survey run `run-20261130-115530-j22-function-survey`, the four items
+that ran on the compute guest right after `cli-restart-iscsi-services`
+failed: `cli-unarchive-vm` ("System is going down", then
+`cd: /root/ZFSutilities: No such file or directory`), `cli-zfsaddisk`
+(connection refused), `cli-remove-vm` and `cli-enroll-efi-keys-vm`
+(connection timed out). The guest was up the whole time (booted 16:58,
+never rebooted) and answered again about 45 seconds later. The same four
+items passed in the two runs of the same day with the same product tree,
+so this is a race, not a product regression.
+
+Suspect, not verified: the restart item stops or restarts something on
+the compute guest (an sshd or session manager restart that briefly leaves
+`/etc/nologin` in place, or a PVE firewall reload).
+
+Fix shape: read `tests/integrated/journeys/survey-lib.sh`'s
+`cli-restart-iscsi-services` row and the command it runs; wait in the
+survey for the compute guest's ssh to answer again before the next item.
+
+Red-proof: run the two items back to back ten times against a kept lab.
+
+Found 2026-11-30 during the pool-resident temporary-mount work.
+
+---
+

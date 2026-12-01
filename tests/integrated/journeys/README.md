@@ -261,7 +261,11 @@ archive.
   send stream into a `receive -s` partial, `zfsdelallsnaps` stages a
   held-and-cloned snapshot under its own label, the vm-disk rows run on
   the lab VM's scratch disks (an empty survey VM stands in where a
-  second VM is required — never a full clone), and `zfscleanup` /
+  second VM is required — never a full clone), `backup-settings` is a
+  bespoke row running the real pool-resident settings backup — onto the
+  pools this node writes to, then a temporarily mounted dataset reached
+  again by `--list` and `--restore` — destroying only the state
+  datasets it created and leaving the others as found, and `zfscleanup` /
   `zfsdailybackup` are bespoke rows running BOTH legs: the override
   test in the item (a retention dry-run against the ladder; a real
   send into the scratch receive tree), plus a full-function leg in a
