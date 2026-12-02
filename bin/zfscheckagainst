@@ -91,8 +91,12 @@ function checkagainst {
     # the markers at exit with checkagainst_sweep_print_once_markers
     # (bin/bashinit), which owns the marker-name list.
     _ca_marker() {
-        mkdir -p "$ZFSUTILITIES_CHECKAGAINST_MARKER_DIR" 2>/dev/null || true
-        printf '%s/%s.%s\n' "$ZFSUTILITIES_CHECKAGAINST_MARKER_DIR" "$1" "$PPID"
+        local _dir="${ZFSUTILITIES_CHECKAGAINST_MARKER_DIR:-}"
+        # Without the run dir there is nowhere root-owned to keep a marker;
+        # the caller then reports on every pass rather than once.
+        [[ -n "$_dir" ]] || return 1
+        mkdir -p "$_dir" 2>/dev/null || true
+        printf '%s/%s.%s\n' "$_dir" "$1" "$PPID"
     }
     # Log an absent counterpart dataset (its pool is online but the dataset
     # does not exist) once per run at INFO, then at VERB - keyed on the

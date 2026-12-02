@@ -492,6 +492,18 @@ class TestDatasetsPageSpec(unittest.TestCase):
             buttons,
         )
 
+    def test_migrate_button_present(self):
+        buttons = action_dispatch.PAGE_SPECS["datasets"]["buttons"]
+        self.assertIn(
+            (
+                "Migrate…",
+                "edit-copy",
+                "_ds_migrate_btn",
+                "Rewrite the selected dataset(s) so a dataset profile applies to their data.",
+            ),
+            buttons,
+        )
+
     def test_rewrite_data_button_present(self):
         buttons = action_dispatch.PAGE_SPECS["datasets"]["buttons"]
         self.assertIn(
@@ -641,6 +653,10 @@ class TestDatasetsHandlers(unittest.TestCase):
     def test_rewrite_data_handler(self):
         handler = action_dispatch.ACTION_HANDLERS["datasets"]["Rewrite Data"]
         self.assertIs(handler, action_dispatch.on_datasets_rewrite_data)
+
+    def test_migrate_handler(self):
+        handler = action_dispatch.ACTION_HANDLERS["datasets"]["Migrate…"]
+        self.assertIs(handler, action_dispatch.on_datasets_migrate)
 
     def test_manage_profiles_handler(self):
         handler = action_dispatch.ACTION_HANDLERS["datasets"]["Advanced: Manage Profiles…"]

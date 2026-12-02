@@ -66,6 +66,25 @@ _RSYNC_EXIT_CODES = {
     35: "timeout waiting for daemon connection",
 }
 
+# How the paced transport's processes (lib/pace_stream.py,
+# lib/rsync-paced-rsh) speak: a line starting with their name and a colon,
+# and only when they fail. They speak once, right before rsync's own error
+# lines pile up after them — a stalled pull buried the cause under 70 lines
+# of fallout (2026-12-01) — so a failed step always carries their lines,
+# from wherever they sit in the captured stream.
+_RSYNC_TRANSPORT_SPEAKERS = ("pace_stream", "rsync-paced-rsh")
+_RSYNC_TRANSPORT_PATTERN = "|".join(f"{speaker}: " for speaker in _RSYNC_TRANSPORT_SPEAKERS)
+_RSYNC_TRANSPORT_LINES = 10
+
+
+def _rsync_transport_lines(stderr_lines):
+    """The transport's own lines from a failed step's captured output."""
+    return [
+        line
+        for line in stderr_lines
+        if any(f"{speaker}: " in line.lower() for speaker in _RSYNC_TRANSPORT_SPEAKERS)
+    ]
+
 
 def _diagnose_rsync_failure(rc, stderr_lines):
     """Return a human-readable diagnosis for a failed rsync step.
@@ -81,6 +100,15 @@ def _diagnose_rsync_failure(rc, stderr_lines):
         return ""
 
     text = "\n".join(stderr_lines).lower()
+
+    # The paced transport failed. Its own line is the cause; rsync's
+    # broken-pipe and end-of-stream lines that follow are fallout.
+    for line in _rsync_transport_lines(stderr_lines):
+        for speaker in _RSYNC_TRANSPORT_SPEAKERS:
+            marker = f"{speaker}: "
+            position = line.lower().find(marker)
+            if position >= 0:
+                return f"The paced transport failed: {line[position + len(marker) :].strip()}"
 
     # Network/transport-level failures (SSH failed to connect or talk to rsync).
     if rc in (5, 10, 255) or "ssh:" in text:
@@ -168,14 +196,59 @@ def _is_local_host(host):
     return host == _get_local_hostname()
 
 
+class RsyncEndpointError(ValueError):
+    """An rsync endpoint that names a user the step cannot connect as."""
+
+    def __init__(self, user, accepted_form):
+        if user:
+            detail = f"names the user {user!r}; this product connects as root"
+        else:
+            detail = "has an '@' without a user or a host"
+        super().__init__(f"{detail} — write it as {accepted_form}")
+        self.user = user
+        self.accepted_form = accepted_form
+
+
 def parse_rsync_endpoint(endpoint):
-    """Parse an rsync endpoint into (host_or_None, path)."""
+    """Parse an rsync endpoint into (host_or_None, path).
+
+    ``host:path`` names another host; anything else is a local path. The
+    product connects as root and adds ``root@`` itself, so a leading
+    ``root@`` on the host is dropped: ``root@host:path`` and ``host:path``
+    are one endpoint. Any other user, or an ``@`` with nothing on either
+    side of it, raises RsyncEndpointError — every connection a step makes
+    runs as root, so the step cannot honor one and must not guess at the
+    other.
+    """
     if ":" in endpoint and not endpoint.startswith("/"):
         host, path = endpoint.split(":", 1)
+        user, at, host_only = host.rpartition("@")
+        if at:
+            accepted = path if _is_local_host(host_only) else f"{host_only}:{path}"
+            if user != "root" or not host_only:
+                raise RsyncEndpointError(user if user != "root" else "", accepted)
+            host = host_only
         if _is_local_host(host):
             return None, path
         return host, path
     return None, endpoint
+
+
+def rsync_endpoint_problem(source, dest):
+    """Return why an rsync step cannot serve its endpoints, "" when it can.
+
+    The step-level form of ``parse_rsync_endpoint``'s refusal: the message
+    names the field (source or destination), the user it carries, and the
+    form the product accepts. Run it before a step is parsed or built, so a
+    bad endpoint is skipped with this WARN instead of reaching ssh, which
+    answers ``root@user@host`` with a silent exit 255.
+    """
+    for role, endpoint in (("source", source), ("destination", dest)):
+        try:
+            parse_rsync_endpoint(endpoint)
+        except RsyncEndpointError as exc:
+            return f"the {role} {endpoint!r} {exc}"
+    return ""
 
 
 def _rsync_log_setup_script(log_path):
@@ -213,13 +286,23 @@ def _rsync_failure_tail_script():
     stream to the rsync log; when rsync fails, this snippet prints a header
     plus the last few captured lines to stdout — the lines the profile runner
     writes to the session log and feeds to the rsync diagnosis — and exits
-    with rsync's own rc either way.
+    with rsync's own rc either way. The paced transport's own lines follow
+    the tail when the capture holds any, each with its line number in the
+    full rsync output: they sit above the tail whenever rsync kept printing
+    after the transport died.
     """
     return (
         f"_rc=${{PIPESTATUS[0]}}; "
         f'if [ "$_rc" -ne 0 ]; then '
         f'echo "rsync exited rc=$_rc; last output lines:"; '
         f'tail -n {_RSYNC_FAILURE_TAIL_LINES} "$_t"; '
+        f'_td="$(grep -inE "{_RSYNC_TRANSPORT_PATTERN}" "$_t" '
+        f'| tail -n {_RSYNC_TRANSPORT_LINES})"; '
+        f'if [ -n "$_td" ]; then '
+        f'echo "paced transport diagnostics (pace_stream / rsync-paced-rsh; '
+        f'line: text, from the complete rsync output):"; '
+        f'echo "$_td"; '
+        f"fi; "
         f'fi; rm -f "$_t"; exit "$_rc"'
     )
 
@@ -301,8 +384,8 @@ def build_rsync_command(source, dest, remote_log_path=None, excludes=None, rate_
     """Build an rsync command list from source and dest strings.
 
     Args:
-        source: Source endpoint, e.g. "/src", "tweety:/src".
-        dest: Destination endpoint, e.g. "/dst", "tweety:/dst".
+        source: Source endpoint, e.g. "/src", "backuphost:/src".
+        dest: Destination endpoint, e.g. "/dst", "backuphost:/dst".
         remote_log_path: If set and the step is a pull, rsync output is streamed
             to this file on the source host (locally for a local->local step).
             The file is truncated the first time it is used each day and

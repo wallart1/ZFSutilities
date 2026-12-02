@@ -27,9 +27,9 @@ journey_main() {
     # node.conf, so a bare baseline cannot carry this journey: refuse it
     # by name, before anything is cloned.
     local profile="${ITF_JOURNEY_TEMPLATE:-storage}"
-    local placement template base product
-    placement="$(itf_journey_profile_placement "$profile")" || return 1
-    read -r template base product <<< "$placement"
+    local template base product
+    itf_journey_profile_placement "$profile" > /dev/null || return 1
+    read -r template base product <<< "$ITF_PROFILE_PLACEMENT"
 
     itf_step info "journey start" \
         "j11 payload e2e; profile=$profile template=$template base=$base;" \

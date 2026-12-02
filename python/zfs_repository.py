@@ -158,11 +158,15 @@ def validate_dest_mount_chain(dest):
 
 
 def _covering_datasets(abs_path, rows):
-    """Datasets whose mountpoint lies on *abs_path*, deepest mountpoint first."""
+    """Datasets whose mountpoint lies on *abs_path*, deepest mountpoint first.
+
+    A filesystem mounted at ``/`` lies on every path: the ``mountpoint + "/"``
+    test below cannot see it (``"//"`` prefixes nothing).
+    """
     chain = [
         (name, mountpoint, mounted)
         for name, mountpoint, mounted in rows
-        if abs_path == mountpoint or abs_path.startswith(mountpoint + "/")
+        if abs_path == mountpoint or abs_path.startswith(mountpoint + "/") or mountpoint == "/"
     ]
     chain.sort(key=lambda item: len(item[1]), reverse=True)
     return chain
@@ -1822,6 +1826,30 @@ class ZfsRepository:
             if prop not in values:
                 values[prop] = "-"
         return values
+
+    def get_properties_recursive(
+        self, pool: str, props: list[str], timeout: int | None = 30
+    ) -> dict[str, dict[str, str]]:
+        """Return property->value maps for every dataset under *pool* in one call.
+
+        Runs ``zfs get -H -r -o name,property,value <props> <pool>`` so a
+        caller that needs the same properties on many datasets (the Migrate
+        dialog's scope list) does not start one subprocess per dataset.
+        Datasets are keyed by name; a dataset missing from the output (one
+        created in between, or a property that does not apply) simply has
+        no entry, and ``-`` marks a property without a value.
+        """
+        cmd = self._zfs("get", "-H", "-r", "-o", "name,property,value", ",".join(props), pool)
+        result = self._run(cmd, timeout=timeout)
+        by_dataset: dict[str, dict[str, str]] = {}
+        for line in result.stdout.split("\n"):
+            if not line.strip():
+                continue
+            parts = line.split("\t")
+            if len(parts) != 3:
+                continue
+            by_dataset.setdefault(parts[0], {})[parts[1]] = parts[2]
+        return by_dataset
 
     def dataset_block_properties(
         self, pool: str, timeout: int | None = None

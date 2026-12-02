@@ -15,6 +15,13 @@ A few scripts produce a human-formatted interactive UI where the `bashinit` `fil
 
 These files should not be converted to `log_msg` without an explicit decision to change their user-facing format.
 
+## Transport helpers that cannot open a session log
+
+Two helpers sit inside a transfer's data path, where sourcing `bashinit` would open a session log per step and compete with the runner's single writer. They stay silent while they work and write one plain line to stderr when they fail, in the form `pace_stream: ...` or `rsync-paced-rsh: ...`. The rsync wrappers search the captured output for those lines and repeat them in the step's failure tail (see the messages manual).
+
+- `lib/pace_stream.py` (Python)
+- `lib/rsync-paced-rsh`
+
 ## Sourced function and data modules
 
 These files are designed to be `source`d by callers that have already initialized `bashinit`. They do not bootstrap logging themselves, and their `echo`/`printf` usage is either data return or pre-bootstrap guard output:

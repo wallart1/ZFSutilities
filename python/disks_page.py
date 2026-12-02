@@ -554,7 +554,7 @@ def create_disks_page(app):
     scrolled.add(page_box)
     # NATURAL vscroll policy: the section tables' capped windows have
     # tiny minimums, and the default MINIMUM policy would crush them at
-    # short window heights (dashboard-page idiom).
+    # short window heights (the dashboard page's pattern).
     viewport = scrolled.get_child()
     if hasattr(viewport, "set_vscroll_policy"):
         viewport.set_vscroll_policy(Gtk.ScrollablePolicy.NATURAL)

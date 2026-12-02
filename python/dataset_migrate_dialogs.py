@@ -160,14 +160,34 @@ def load_dataset_facts(repository, pool: str) -> tuple[list[DatasetFacts], set[s
         parent, _, _leaf = row.name.rpartition("/")
         if parent:
             children[parent].append(row.name)
-    facts: list[DatasetFacts] = []
-    for row in rows:
-        if row.name == pool or row.ds_type not in ("volume", "filesystem"):
-            continue
-        if is_transient_copy_name(row.name):
-            continue
+    candidates = [
+        row
+        for row in rows
+        if row.name != pool
+        and row.ds_type in ("volume", "filesystem")
+        and not is_transient_copy_name(row.name)
+    ]
+    # Every candidate's properties in one read where the repository offers
+    # it: a pool with hundreds of datasets would otherwise cost a subprocess
+    # each, on the GUI thread while the dialog opens. A dataset the batched
+    # read does not answer for falls back to its own read.
+    props = list(ZFS_GET_PROPERTIES)
+    batched: dict[str, dict[str, str]] = {}
+    batch = getattr(repository, "get_properties_recursive", None)
+    if callable(batch) and candidates:
         try:
-            live_props = dict(repository.get_properties(row.name, list(ZFS_GET_PROPERTIES)))
+            answered = batch(pool, props)
+            if isinstance(answered, dict):
+                batched = answered
+        except Exception as exc:  # pragma: no cover - defensive
+            log_msg(f"WARN: Could not read the properties under pool '{pool}' in one pass: {exc}")
+    facts: list[DatasetFacts] = []
+    for row in candidates:
+        try:
+            if row.name in batched:
+                live_props = dict(batched[row.name])
+            else:
+                live_props = dict(repository.get_properties(row.name, props))
         except Exception as exc:
             log_msg(f"WARN: Could not read the properties of {row.name}: {exc}")
             continue
@@ -291,7 +311,7 @@ class DatasetScope:
             0,
         )
 
-        # The dataset list: a checkbox picker (the growth dialogs' idiom).
+        # The dataset list: a checkbox picker, like the growth dialogs' list.
         self._store = Gtk.ListStore(bool, str, str, str, str, str, bool)
         view = Gtk.TreeView(model=self._store)
         view.get_selection().set_mode(Gtk.SelectionMode.NONE)
@@ -615,7 +635,7 @@ def _engine_step(request: DatasetMigrationRequest, entry, action: str, descripti
             blocksize=entry.target_blocksize if action == ENGINE_ACTION_BUILD else "",
             old_policy=request.old_policy,
             holding_pool=entry.holding_pool,
-            property_sets=entry.property_sets if action == "build" else (),
+            property_sets=entry.property_sets if action == ENGINE_ACTION_BUILD else (),
             rate_limit=request.rate_limit,
         ),
         description,
@@ -744,11 +764,19 @@ def on_dataset_migrate(app, request: DatasetMigrationRequest) -> None:
         _refresh_views(app)
         log_msg("INFO: Dataset migration finished")
 
+    def _stop_cancelled(dataset: str) -> None:
+        # A cancel ends the whole chain: the datasets after this one are not
+        # touched, exactly as a cancel while setting properties does.
+        _refresh_views(app)
+        log_msg(f"INFO: Dataset migration cancelled at {dataset}; later datasets were not touched")
+
     def _after_swap(entry, swapped: bool):
         def _done(cancelled=False, rc=None):
             verb = "Swap" if swapped else "Discard"
             if cancelled:
                 log_msg(f"INFO: {verb} of {entry.dataset} cancelled")
+                _stop_cancelled(entry.dataset)
+                return
             elif rc == 2:
                 log_msg(
                     f"WARN: The {verb.lower()} of {entry.dataset} stopped mid-way — "
@@ -788,7 +816,7 @@ def on_dataset_migrate(app, request: DatasetMigrationRequest) -> None:
                     f"WARN: The build of {entry.dataset} was cancelled; the partial "
                     "copy stays until you discard it (open Migrate on the dataset)"
                 )
-                _next_rewrite(index + 1)
+                _stop_cancelled(entry.dataset)
                 return
             if rc:
                 log_msg(
@@ -806,7 +834,7 @@ def on_dataset_migrate(app, request: DatasetMigrationRequest) -> None:
                 )
                 _next_rewrite(index + 1)
                 return
-            swapped = choice == ENGINE_ACTION_SWAP
+            swapped = choice == "swap"
             if swapped:
                 action = (
                     ENGINE_ACTION_SWAP if entry.route == ROUTE_IN_PLACE else ENGINE_ACTION_REBUILD

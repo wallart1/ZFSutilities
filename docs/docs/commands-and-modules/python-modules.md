@@ -339,6 +339,7 @@ and tests easy to mock.
 | `zvol_device_path(dataset)`              | Return the `/dev/zvol/…` block-device path for a ZFS volume                                                                                            |
 | `get_property(dataset, prop)`            | Value of a single ZFS property                                                                                                                         |
 | `get_properties(dataset, props)`         | Values for a list of ZFS properties; missing properties return `"-"`                                                                                   |
+| `get_properties_recursive(pool, props)`  | The same properties for every dataset under a pool in one `zfs get -r` (dataset → property → value); the Migrate dialog's scope list reads them this way instead of one subprocess per dataset |
 | `ZfsRepository.dataset_block_properties(pool)` | `recordsize`/`volblocksize` rows for every filesystem/volume under a pool (Alignment view)                                                        |
 | `get_all_properties(dataset)`            | All ZFS properties for *dataset*                                                                                                                       |
 | `set_property(dataset, prop, value)`     | Set a ZFS property; returns success/failure                                                                                                            |
@@ -864,7 +865,8 @@ offsite, restore, and retention runners.
 
 | Function                                                           | Purpose                                                                                                                                                                                                        |
 | ------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `parse_rsync_endpoint(endpoint)`                                   | Split `user@host:path` into host and path                                                                                                                                                                      |
+| `parse_rsync_endpoint(endpoint)`                                   | Split an rsync endpoint into host and path: `host:path` is remote, anything else a local path, and this host's own name means local. A leading `root@` is dropped, because the product connects as root and adds `root@` itself. Any other user raises `RsyncEndpointError`, because every connection a step makes runs as root |
+| `rsync_endpoint_problem(source, dest)`                             | The WARN text for the first endpoint a step cannot serve — it names the field, the user, and the accepted form — or `""` when both can be served. The runners call it before a pull or the keys copy is parsed or built |
 | `prepare_rsync_destination(source, dest, dryrun)`                  | Fence a local rsync destination: validate its ZFS mount chain (refusing shadowed/unmounted/unverifiable chains) and create a missing destination directory below the deepest dataset mountpoint (never in dry-run) |
 | `resolve_rsync_rate(source, dest, activity_rate="", repository=None)` | Effective rate for an rsync step — the rsync side of "the lower wins": the minimum of the activity rate (the job's `transfer_rate_limit`) and the enclosure caps of the pools the step touches locally (destination of a pull, source of a push, both ends of a local copy), resolved through `ZfsRepository.effective_transfer_rate` and failing open the same way. Logs every rate the operator did not type (cap applied; for a remote→remote step also the average limiter and rsync's 1K floor or 2T ceiling). `None` after a WARN when the rate is outside the pacer grammar, or when `lib/rsync-paced-rsh` is missing for a shape that needs it — the step is then skipped |
 | `rsync_bwlimit(rate)`                                              | Translate a pacer-grammar rate into rsync's `--bwlimit=<whole KiB>K`; the rate is parsed by the one parser the pipelines use and re-emitted in whole KiB because rsync's own grammar differs (bare digits are KiB/s there, `MB` is 1000-based, `E` is unknown). Floors between the bounds so a pull never runs above the configured rate; clamps to the bounds outside them; raises `ValueError` on invalid grammar (zero included — rsync reads 0 as "no limit"). Serves only the remote→remote shape, the one `lib/rsync-paced-rsh` cannot carry |
@@ -1095,7 +1097,7 @@ as the GUI runners but writes its own session logs and history entries.
 
 | Function                                                         | Purpose                                                                               |
 | ---------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
-| `run_backup_profile(profile)`                                    | Build and run a backup profile; every rsync step (pulls and the keys copy) gets its rate from `resolve_rsync_rate`, and a refused rate marks the run rc=11 like any other refused pull |
+| `run_backup_profile(profile)`                                    | Build and run a backup profile; every rsync step (pulls and the keys copy) is refused up front when an endpoint names a user other than root (`rsync_endpoint_problem`), gets its rate from `resolve_rsync_rate`, and a refused step marks the run rc=11 like any other refused pull |
 | `run_offsite_profile(profile)`                                   | Build and run an offsite profile                                                      |
 | `run_restore_profile(profile)`                                   | Build and run a restore profile                                                       |
 | `run_retention_profile(profile)`                                 | Run retention/cleanup for configured pools                                            |
@@ -1137,7 +1139,10 @@ as the GUI runners but writes its own session logs and history entries.
 Failed rsync steps log the raw exit code and a human-readable diagnosis
 (for example, `rc=24` is reported as "Source files vanished during transfer")
 so cron logs and session logs explain the failure without looking up rsync
-exit codes manually. Output the runner pipes into the persistent rsync log
+exit codes manually. A line from the paced transport's own processes
+(`pace_stream:` or `rsync-paced-rsh:`) outranks every other diagnosis: that
+line is the cause, and the broken-pipe and end-of-stream lines rsync prints
+after it are fallout. Output the runner pipes into the persistent rsync log
 goes through `_write_rsync_log_chunk`, which prefixes every line with this
 host's `[hostname]` tag — a partial trailing line is carried until its
 newline arrives so chunk boundaries never split a tag off its line.
@@ -1621,7 +1626,7 @@ snapshot-name generation.
 | `create_backup_page(ctx, ...)`                     | Build the Backup tab widget                  |
 | `load_backup_config()` / `collect_backup_config()` | Move data between UI and config dict         |
 | `check_backup_dirty()` / `mark_backup_clean()`     | Track unsaved changes                        |
-| `on_backup_run()`                                  | Build `BashStep`s and start a `BackupRunner`; every local rsync destination (steps and keys) is fenced through `prepare_rsync_destination` and gets its rate from `resolve_rsync_rate` |
+| `on_backup_run()`                                  | Build `BashStep`s and start a `BackupRunner`; every rsync step (steps and keys) is refused up front when an endpoint names a user other than root (`rsync_endpoint_problem`), every local destination is fenced through `prepare_rsync_destination`, and each gets its rate from `resolve_rsync_rate` |
 | `on_backup_cancel()`                               | Cancel the running backup                    |
 | `on_backup_save()` / `on_backup_revert()`          | Persist or revert config                     |
 | `backup_set_all_active()`                          | Toggle all step Active checkboxes            |

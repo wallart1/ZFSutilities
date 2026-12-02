@@ -628,6 +628,9 @@ register it on the Pools tab first.
   
   - **Source** — the remote hostname or IP and file path to pull from. Examples:
     `proxmox1:/etc`, `192.168.1.50:/root`, `backup-server.local:/home`.
+    ZFSutilities connects as `root`: a leading `root@` is accepted and no other
+    user can be used. See
+    [Daily Backup — Writing an Endpoint](daily-backup.md#writing-an-endpoint).
   - **Destination path** — the local directory where pulled files are placed.
     Example: `/backups/proxmox1`
   - **Excludes** — optional rsync exclude patterns as a space-separated list.

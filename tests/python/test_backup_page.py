@@ -894,6 +894,74 @@ class TestBackupRunDialog(unittest.TestCase):
 
             backup_page.build_rsync_command.assert_not_called()
 
+    def test_pull_source_spelling_the_root_user_is_built(self):
+        """root@remote:/src is remote:/src: the page hands the typed source to the builder."""
+        with mock_gtk(fresh=True):
+            import backup_page
+
+        app = _FakeBackupApp()
+        app.backup_nextsnap_entry.set_text("@daily-2026-06-11T12:00-d")
+        app.backup_pull_steps_active.set_active(True)
+        app.backup_pull_store.append([True, "root@remote:/src", "/dst", ""])
+        self._ok_dialog(backup_page)
+
+        with self._patch_run(backup_page):
+            backup_page.on_backup_run(app, app.ctx)
+
+            backup_page.build_rsync_command.assert_called_once_with(
+                "root@remote:/src", "/dst", excludes=[], rate_limit=""
+            )
+
+    def test_pull_source_naming_a_user_skips_rsync_step(self):
+        """A source naming a user the step cannot connect as is refused before the fence."""
+        with mock_gtk(fresh=True):
+            import backup_page
+
+        app = _FakeBackupApp()
+        app.backup_nextsnap_entry.set_text("@daily-2026-06-11T12:00-d")
+        app.backup_pull_steps_active.set_active(True)
+        app.backup_pull_store.append([True, "alice@remote:/src", "/dst", ""])
+        self._ok_dialog(backup_page)
+
+        with self._patch_run(backup_page):
+            with patch.object(backup_page, "log_msg") as mock_log:
+                backup_page.on_backup_run(app, app.ctx)
+
+            backup_page.build_rsync_command.assert_not_called()
+            backup_page.prepare_rsync_destination.assert_not_called()
+            backup_page.resolve_rsync_rate.assert_not_called()
+            mock_log.assert_any_call(
+                "WARN: Skipping alice@remote:/src -> /dst: the source 'alice@remote:/src' names "
+                "the user 'alice'; this product connects as root — write it as remote:/src"
+            )
+
+    def test_zfs_keys_path_naming_a_user_skips_keys_step(self):
+        """The keys copy is refused the same way, before the encrypted-destination gate."""
+        with mock_gtk(fresh=True):
+            import backup_page
+
+        app = _FakeBackupApp()
+        app.backup_nextsnap_entry.set_text("@daily-2026-06-11T12:00-d")
+        self._ok_dialog(backup_page)
+
+        with self._patch_run(backup_page):
+            collected = backup_page.collect_backup_config.return_value
+            collected["zfs_keys_path"] = "alice@remote:/keys/src"
+            collected["zfs_keys_dest"] = "/tank/keys"
+            with (
+                patch.object(backup_page, "is_dataset_encrypted", return_value=True) as gate,
+                patch.object(backup_page, "log_msg") as mock_log,
+            ):
+                backup_page.on_backup_run(app, app.ctx)
+
+            backup_page.build_rsync_command.assert_not_called()
+            gate.assert_not_called()
+            mock_log.assert_any_call(
+                "WARN: Skipping ZFS keys alice@remote:/keys/src -> /tank/keys: the source "
+                "'alice@remote:/keys/src' names the user 'alice'; this product connects as "
+                "root — write it as remote:/keys/src"
+            )
+
     def test_zfs_keys_copy_is_built_with_the_resolved_rate(self):
         with mock_gtk(fresh=True):
             import backup_page

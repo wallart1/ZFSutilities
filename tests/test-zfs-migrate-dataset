@@ -1763,6 +1763,43 @@ test_holding_rebuild_keep_with_replica() {
     assert_contains "$(md_log)" "The pre-migrate copy is kept as $REPLICA"
 }
 
+test_holding_rebuild_keep_reholds_the_original_after_failed_destroy() {
+    test_start "a failed removal of the original puts its released holds back"
+    md_reset
+    md_need_dev || return 0
+    md_use_holding "$SRC2"
+    old_policy="keep"
+    zfs snapshot "$SRC2@weekly-1"
+    zfs hold keep "$SRC2@weekly-1"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+    migrate_action="rebuild"
+    touch "$MOCK_ZFS_FAIL_DIR/destroy"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 1 "$?"
+    zfs holds -H "$SRC2@weekly-1" 2>/dev/null | grep -q keep \
+        && test_pass || test_fail "the original lost its hold"
+    rm -f "$MOCK_ZFS_FAIL_DIR/destroy"
+    zfs_migrate_dataset >/dev/null 2>&1
+    assert_rc 0 "$?"
+}
+
+test_build_volume_rate_limit() {
+    test_start "a rate limit reaches the volume copy's rate resolver"
+    md_reset
+    md_need_dev || return 0
+    local _orig
+    _orig=$(declare -f archive_resolve_rate)
+    archive_resolve_rate() { printf 'RATE-ARG=%s\n' "${3:-}" >> "$OPLOG"; }
+    transfer_rate_limit="10m"
+    zfs_migrate_dataset >/dev/null 2>&1
+    local rc=$?
+    eval "$_orig"
+    assert_rc 0 "$rc"
+    [[ "$(md_oplog)" == *"RATE-ARG=10m"* ]] && test_pass \
+        || test_fail "rc=$rc oplog=[$(md_oplog)] tail=[$(md_log | tail -n 3)]"
+}
+
 test_holding_rebuild_resume_after_source_removed() {
     test_start "an interrupted copy-back resumes after the original is gone"
     md_reset
@@ -2093,7 +2130,7 @@ test_discard_undoes_an_interrupted_swap() {
 }
 
 test_swap_filesystem_mount_restore_failure_finishes_on_rerun() {
-    test_start "a mount setting that will not restore stops the swap at rc 2 and a re-run finishes it"
+    test_start "a mount setting that will not restore stops the swap at rc 2; a re-run finishes it"
     md_reset
     md_use_fs
     zfs set canmount=noauto "$SRC_FS"
@@ -2115,7 +2152,7 @@ test_swap_filesystem_mount_restore_failure_finishes_on_rerun() {
 }
 
 test_swap_refuses_when_the_source_will_not_unmount() {
-    test_start "a filesystem in use is not swapped: the copy stays and a re-run after the unmount finishes"
+    test_start "a filesystem in use is not swapped: the copy stays; a re-run after unmount finishes"
     md_reset
     md_use_fs
     zfs set mounted=yes "$SRC_FS"
@@ -2161,9 +2198,11 @@ test_state_dir_follows_the_state_dir_variable() {
     chmod +x "$stub/id"
     # The real bootstrap, in a child shell (a source wrapper distorts
     # bashreturn's exit).
-    out=$(env -u ZFSUTILITIES_MIGRATE_STATE_DIR ZFSUTILITIES_STATE_DIR="$_mock_zfs_state_dir/state/" \
+    local state="$_mock_zfs_state_dir/state/"
+    local ask='source "$1"; printf "STATE_DIR=%s\n" "$migrate_dataset_state_dir"'
+    out=$(env -u ZFSUTILITIES_MIGRATE_STATE_DIR ZFSUTILITIES_STATE_DIR="$state" \
         PATH="$stub:$PATH" ZFSUTILITIES_LOG_FILE="$stub/child.log" \
-        bash -c 'source "$1"; printf "STATE_DIR=%s\n" "$migrate_dataset_state_dir"' _ "$engine" 2>&1)
+        bash -c "$ask" _ "$engine" 2>&1)
     rc=$?
     assert_rc 0 "$rc"
     assert_contains "$out" "STATE_DIR=$_mock_zfs_state_dir/state/migrate-dataset"
@@ -2447,6 +2486,8 @@ test_holding_rebuild_keeps_local_properties
 test_holding_rebuild_exact_space_check
 test_holding_rebuild_exact_space_boundary
 test_holding_rebuild_keep_with_replica
+test_holding_rebuild_keep_reholds_the_original_after_failed_destroy
+test_build_volume_rate_limit
 test_holding_rebuild_resume_after_source_removed
 test_holding_rebuild_interrupted_copyback_resumes_from_the_token
 test_holding_rebuild_failed_copyback_keeps_state

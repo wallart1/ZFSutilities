@@ -1,5 +1,86 @@
 # Changelog
 
+## 0.145.2
+
+*Released 2026-12-01*
+
+### Fixed
+
+- **A limited pull step no longer dies when its receiver pauses.** The
+  first production runs of 0.145.0 and 0.145.1 broke a `/home` pull
+  mid-stream with `error in socket I/O` (rc 10) or `error in rsync
+  protocol data stream` (rc 12). rsync starts its remote shell with a
+  non-blocking stdout, and the pacer took the "would block" that a busy
+  receiver produces as an error. The pacer now waits for room and resumes
+  where it stopped. A pull from a source that changes while it is read
+  may still end with `Source files vanished during transfer` (rc 24);
+  that is the source, not the transfer.
+
+- **A failed pull shows the transport's own line.** The failure tail
+  held only the last fifteen output lines, which buried the cause under
+  rsync's follow-on errors. Every `pace_stream:` and `rsync-paced-rsh:`
+  line now follows the tail with its position in the complete output,
+  and the step's warning reads `The paced transport failed: ...`.
+
+- **A pull source typed as `root@host:/path` runs.** The product adds
+  `root@` itself, so the typed prefix produced `root@root@host` and the
+  step failed with a silent `ssh` exit 255 and a warning about host
+  reachability. The prefix is now accepted as the same endpoint. Any
+  other user is refused before anything runs, with a warning that names
+  the field and shows the accepted form; the run then finishes with
+  rc=11 like any other refused step, and a dry run shows the same
+  warning.
+
+- **A volume migration obeys the typed rate limit.** In the Migrate
+  dialog, a transfer rate limit reached the copy of a filesystem but
+  was silently dropped for a volume, so only enclosure caps applied.
+
+- **Cancelling a dataset migration stops the whole chain.** A cancel
+  during one dataset's build or swap let the migration continue with the
+  next selected datasets. It now ends at the cancelled dataset, logs
+  which datasets were not touched, and leaves a partial copy for the
+  next Migrate on that dataset to discard.
+
+- **A failed removal keeps the original's holds.** On a migration
+  through a holding pool with a kept copy, a failed removal of the
+  original re-applied the holds to the kept copy instead of back onto
+  the original. The holds now return to the original, and the message
+  says that the original is kept instead of "nothing was changed".
+
+- **A rollback that stops says why.** Two rollback paths returned with
+  only the raw `zfs` error and could leave a filesystem unmounted. They
+  now log the cause and the next step, and remount where they can.
+
+- **The holding-pool space check no longer over-refuses.** With the
+  default policy, copies are built one at a time, so only the largest
+  has to fit. The check demanded the sum of all of them.
+
+- **An enclosure's rate cap applies on a root-on-ZFS system.** A pool
+  whose filesystem is mounted at `/` was invisible to the cap resolver,
+  so a pull step landing there ran without the cap.
+
+- **Migrate… from a selection of root-pool datasets gives the real
+  reason.** It said the pool has no datasets; it now says the pool hosts
+  the root filesystem and cannot be exported.
+
+### Changed
+
+- **The pacer never waits forever.** A connected peer that neither sends
+  nor closes now fails the pacer after an hour of silence, with a
+  `pace_stream:` line. `PACE_STREAM_MAX_IDLE_SECONDS` raises the bound
+  for a source known to pause long.
+
+- **The Migrate dialog opens faster on a large pool.** It read the
+  dataset properties one command per dataset; it now reads them in one
+  command, and a run with nothing to change is refused up front.
+
+- **Test harness (test framework).** The mock `log_msg` wrote `Y-` in
+  place of the year in every retained suite log; a real-rsync test
+  could wait forever; a journey step that failed inside a command
+  substitution moved no failure count. Each is fixed and pinned. The
+  new journey `j26-paced-pull-live-source` proves the paced pull against
+  a live-changing source and a paused receiver.
+
 ## 0.145.1
 
 *Released 2026-12-01*

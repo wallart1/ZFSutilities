@@ -156,23 +156,35 @@ itf_mint_provision_boot() {
         'PROV1=[0-9]'
         "mkdir -p /pm; mount -t ext4 -o rw /dev/sda3 /pm; echo PROV2=\$?"
         'PROV2=[0-9]'
-        "mount --bind /proc /pm/proc; mount --bind /sys /pm/sys; mount --bind /dev /pm/dev; echo PROV3=\$?"
+        "mount --bind /proc /pm/proc; mount --bind /sys /pm/sys; mount --bind /dev /pm/dev; echo \
+PROV3=\$?"
         'PROV3=[0-9]'
-        ". /scripts/functions; configure_networking; cp /etc/resolv.conf /pm/etc/resolv.conf; echo PROV4=\$?"
+        ". /scripts/functions; configure_networking; cp /etc/resolv.conf /pm/etc/resolv.conf; echo \
+PROV4=\$?"
         'PROV4=[0-9]'
         "chroot /pm apt-get update -qq < /dev/null; echo PROV5=\$?"
         'PROV5=[0-9]'
-        "DEBIAN_FRONTEND=noninteractive chroot /pm apt-get -y -qq -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold install openssh-server qemu-guest-agent < /dev/null; echo PROV6=\$?"
+        "DEBIAN_FRONTEND=noninteractive chroot /pm apt-get -y -qq \
+-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
+install openssh-server qemu-guest-agent < /dev/null; echo \
+PROV6=\$?"
         'PROV6=[0-9]'
-        "mkdir -p /pm/root/.ssh; echo '$sshkey' > /pm/root/.ssh/authorized_keys; chmod 700 /pm/root/.ssh; chmod 600 /pm/root/.ssh/authorized_keys; echo PROV7=\$?"
+        "mkdir -p /pm/root/.ssh; echo '$sshkey' > /pm/root/.ssh/authorized_keys; chmod 700 \
+/pm/root/.ssh; chmod 600 /pm/root/.ssh/authorized_keys; echo PROV7=\$?"
         'PROV7=[0-9]'
-        "mkdir -p /pm/home/itfadmin/.ssh; echo '$sshkey' > /pm/home/itfadmin/.ssh/authorized_keys; chown -R 1000:1000 /pm/home/itfadmin/.ssh; chmod 700 /pm/home/itfadmin/.ssh; chmod 600 /pm/home/itfadmin/.ssh/authorized_keys; echo PROV8=\$?"
+        "mkdir -p /pm/home/itfadmin/.ssh; echo '$sshkey' > /pm/home/itfadmin/.ssh/authorized_keys; \
+chown -R 1000:1000 /pm/home/itfadmin/.ssh; chmod 700 /pm/home/itfadmin/.ssh; chmod 600 \
+/pm/home/itfadmin/.ssh/authorized_keys; echo PROV8=\$?"
         'PROV8=[0-9]'
-        "printf 'PasswordAuthentication no\\n' > /pm/etc/ssh/sshd_config.d/99-itf.conf; printf 'PasswordAuthentication no\\n' >> /pm/etc/ssh/sshd_config; echo PROV9=\$?"
+        "printf 'PasswordAuthentication no\\n' > /pm/etc/ssh/sshd_config.d/99-itf.conf; printf \
+'PasswordAuthentication no\\n' >> /pm/etc/ssh/sshd_config; echo PROV9=\$?"
         'PROV9=[0-9]'
-        "echo '$hostname' > /pm/etc/hostname; sed -i 's/^127\\.0\\.1\\.1.*/127.0.1.1\\t$hostname/' /pm/etc/hosts; echo PROV10=\$?"
+        "echo '$hostname' > /pm/etc/hostname; sed -i 's/^127\\.0\\.1\\.1.*/127.0.1.1\\t$hostname/' \
+/pm/etc/hosts; echo PROV10=\$?"
         'PROV10=[0-9]'
-        "sed -i 's/^#\\?GRUB_CMDLINE_LINUX=.*/GRUB_CMDLINE_LINUX=\"console=tty0 console=ttyS0,115200n8\"/' /pm/etc/default/grub; chroot /pm update-grub < /dev/null; echo PROV11=\$?"
+        "sed -i 's/^#\\?GRUB_CMDLINE_LINUX=.*/GRUB_CMDLINE_LINUX=\"console=tty0 \
+console=ttyS0,115200n8\"/' /pm/etc/default/grub; chroot /pm update-grub < /dev/null; echo \
+PROV11=\$?"
         'PROV11=[0-9]'
         "umount /pm/dev /pm/proc /pm/sys; umount /pm; poweroff -f"
     )
@@ -3106,7 +3118,7 @@ itf_journey_stage_boot_workload_lab() {
             "bash -lc 'qm create 202 --name j15-vm202 --scsihw virtio-scsi-pci'" \
             > "$ITF_RUN_DIR/qm-create-202.log" 2>&1; then
         itf_step pass "VM 202 created (stopped)" \
-            "container for the encrypted-root workload VM"
+            "carrying the encrypted-root workload"
     else
         itf_step fail "VM 202 created" "see qm-create-202.log"
         return 1
@@ -3224,16 +3236,19 @@ itf_journey_stage_boot_workload_lab() {
 
 # itf_journey_profile_placement <profile>
 #
-# Echoes "<template> <base host> <product>" for a baseline profile: the
-# facts a single-node lab needs to clone the right template, to attach its
-# pool disk on the host that runs it, and to know whether the template
-# carries a ZFSutilities install (installed|bare).  Compute lives on the
-# compute base; storage, ubuntu, and mint on the storage base.  Only the
-# storage template carries the product today.  An unknown profile, or one
-# the site config cannot place, fails its step and echoes nothing, so a
-# journey stops before it clones instead of silently running on another
-# baseline.
+# Sets ITF_PROFILE_PLACEMENT to "<template> <base host> <product>" for a
+# baseline profile and echoes the same text: the facts a single-node lab
+# needs to clone the right template, to attach its pool disk on the host
+# that runs it, and to know whether the template carries a ZFSutilities
+# install (installed|bare).  Compute lives on the compute base; storage,
+# ubuntu, and mint on the storage base.  Only the storage template carries
+# the product today.  An unknown profile, or one the site config cannot
+# place, fails its step and returns 1, so a journey stops before it clones
+# instead of silently running on another baseline.  Journeys read the
+# variable rather than capture the echo: a step that fails inside a
+# command substitution would move no counters and print no console line.
 itf_journey_profile_placement() {
+    ITF_PROFILE_PLACEMENT=""
     local profile="${1:-storage}" template="" base="" product=bare
     local storage_base="${ITF_STORAGE_BASE:-${ITF_BASE_HOSTS[0]:-}}"
     case "$profile" in
@@ -3266,7 +3281,8 @@ itf_journey_profile_placement() {
             "check the site config keys for the profile"
         return 1
     fi
-    echo "$template $base $product"
+    ITF_PROFILE_PLACEMENT="$template $base $product"
+    echo "$ITF_PROFILE_PLACEMENT"
 }
 
 # itf_single_node_lab_main <gname> [--template T] [--base B] [--bare-baseline]

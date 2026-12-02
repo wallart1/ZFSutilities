@@ -61,7 +61,11 @@ OS_PACKAGE_KINDS = frozenset(
 )
 DELEGATED_KINDS = frozenset({"pip-package"})
 
-# Debian package names: lowercase letters, digits, and . + -.
+# Regex: ^[a-z0-9][a-z0-9.+-]*$
+# Purpose: Match a legal Debian binary-package name (a letter or digit, then
+# letters, digits, dot, plus, hyphen). Matches: zfsutils-linux, qemu-utils,
+# linux-headers-amd64. Rejects descriptions, versions, and paths, none of
+# which may become a pkg:deb URL.
 DEB_PACKAGE_RE = re.compile(r"^[a-z0-9][a-z0-9.+-]*$")
 
 

@@ -232,6 +232,23 @@ class TestLoadDatasetFacts(unittest.TestCase):
         self.assertEqual(facts, [])
         self.assertTrue(any(f"Could not read the properties of {VOL}" in line for line in logs))
 
+    def test_properties_come_from_one_batched_read(self):
+        # One subprocess for the whole pool; a dataset the batch does not
+        # answer for falls back to its own read.
+        repo = _repo({"pool1": [_row("pool1", "filesystem", "1K"), _row(VOL), _row(FS)]})
+        repo.get_properties.side_effect = lambda dataset, props: {
+            "volblocksize": "8K",
+            "recordsize": "8K",
+        }
+        repo.get_properties_recursive.return_value = {VOL: {"volblocksize": "32K"}}
+        facts, _names = self.dmd.load_dataset_facts(repo, "pool1")
+        by_name = {f.name: f for f in facts}
+        self.assertEqual(by_name[VOL].blocksize, "32K")
+        self.assertEqual(by_name[FS].blocksize, "8K")
+        repo.get_properties_recursive.assert_called_once()
+        repo.get_properties.assert_called_once()
+        self.assertEqual(repo.get_properties.call_args.args[0], FS)
+
 
 class TestChangeHandlers(unittest.TestCase):
     def setUp(self):
@@ -747,6 +764,25 @@ class TestExecution(unittest.TestCase):
         with stack:
             app.dataset_runner.finish(cancelled=True)
         self.assertTrue(any("build of" in line and "cancelled" in line for line in logs))
+
+    def test_a_cancel_ends_the_chain(self):
+        # The datasets after the cancelled one are not touched, on a
+        # cancelled build and on a cancelled swap alike.
+        request = _request(
+            self.dm, [_entry(self.dm), _entry(self.dm, "pool1/proxmox/vm-101-disk-0")]
+        )
+        app, _zlm, logs, stack = self._run(request)
+        with stack:
+            app.dataset_runner.finish(cancelled=True)
+        self.assertEqual(app.dataset_runner.starts, 1)
+        self.assertTrue(any("cancelled at" in line for line in logs))
+        self.assertFalse(any("finished" in line for line in logs))
+        app, _zlm, logs, stack = self._run(request)
+        with stack:
+            app.dataset_runner.finish(rc=0)
+            app.dataset_runner.finish(cancelled=True)
+        self.assertEqual(app.dataset_runner.starts, 2)
+        self.assertTrue(any("cancelled at" in line for line in logs))
 
     def test_properties_run_first_under_locks(self):
         setter = _entry(

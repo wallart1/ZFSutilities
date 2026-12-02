@@ -18,6 +18,13 @@
 #     For a pull the data arrives on this host's transport stdout, so one
 #     local pacer caps the bulk direction; nothing has to exist on the
 #     remote host.
+#
+#     rsync starts its remote shell with a NON-BLOCKING stdout (rsync's own
+#     comment: ssh relies on that), and the stdout-side pacer inherits it.
+#     The pacer waits out a would-block (lib/pace_stream.py); one that could
+#     not would die the first moment rsync stopped reading — busy with the
+#     filesystem — while data kept arriving (2026-12-01: two production
+#     /home pulls ended that way).
 # Usage: started by rsync only, never typed:
 #     rsync-paced-rsh [--local] <rate> <host> <remote command...>
 #     --local   run <remote command> on this host instead of over ssh (a

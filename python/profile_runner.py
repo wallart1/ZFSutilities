@@ -56,6 +56,9 @@ from command_builders import (
 from command_builders import (
     resolve_rsync_rate as _resolve_rsync_rate,
 )
+from command_builders import (
+    rsync_endpoint_problem as _rsync_endpoint_problem,
+)
 from config_core import get_paths_config, load_config, prune_old_logs
 from cron_manager import _match_weekday_ordinal, _parse_weekday, converge_scheduler_files
 from feature_config import (
@@ -542,6 +545,13 @@ def run_backup_profile(profile, config, parent_dir, session_log_file=None):
     repository = ZfsRepository()
 
     for source, dest, excludes in active_pulls:
+        # Before the step is parsed or built: an endpoint naming a user the
+        # step cannot connect as would otherwise fail inside ssh, silently.
+        endpoint_problem = _rsync_endpoint_problem(source, dest)
+        if endpoint_problem:
+            log_msg(f"WARN: Skipping {source} -> {dest}: {endpoint_problem}")
+            refused = True
+            continue
         src_host, src_path = _parse_rsync_endpoint(source)
         if src_host is None and src_path.startswith("/mnt/"):
             mount_path = src_path.rstrip("/")
@@ -577,7 +587,17 @@ def run_backup_profile(profile, config, parent_dir, session_log_file=None):
     # Optional ZFS keys backup
     zfs_keys_path = cfg.get("zfs_keys_path", "").strip()
     zfs_keys_dest = cfg.get("zfs_keys_dest", "").strip()
-    if zfs_keys_path and zfs_keys_dest:
+    keys_endpoint_problem = (
+        _rsync_endpoint_problem(zfs_keys_path, zfs_keys_dest)
+        if zfs_keys_path and zfs_keys_dest
+        else ""
+    )
+    if keys_endpoint_problem:
+        log_msg(
+            f"WARN: Skipping ZFS keys {zfs_keys_path} -> {zfs_keys_dest}: {keys_endpoint_problem}"
+        )
+        refused = True
+    elif zfs_keys_path and zfs_keys_dest:
         keys_dest_ok = _prepare_rsync_destination(zfs_keys_path, zfs_keys_dest, dryrun)
         src_host, src_path = _parse_rsync_endpoint(zfs_keys_path)
         if src_host not in done_hosts:

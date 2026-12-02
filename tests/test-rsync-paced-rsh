@@ -178,8 +178,13 @@ test_no_pacer_outlives_rsync() {
         2>/dev/null
     rc=$?
     assert_rc 0 "$rc"
-    sleep 0.5
-    left=$(pgrep -f "pace_stream[.]py $PACED_MARK_RATE" || true)
+    # Bounded poll: the side-process pacers exit moments after rsync.
+    local i
+    for i in $(seq 1 50); do
+        left=$(pgrep -f "pace_stream[.]py $PACED_MARK_RATE" || true)
+        [[ -z "$left" ]] && break
+        sleep 0.1
+    done
     assert_equals "" "$left"
 }
 

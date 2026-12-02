@@ -287,6 +287,9 @@ Executed by the Migrate dialog's Datasets scope, not for direct CLI use. Each ac
 | `FATAL: lib/paths.sh did not load; the state directory is unknown.` | The engine's bootstrap found no path layout | The install is incomplete; reinstall |
 | `FATAL: Could not rename ... to ... — re-run to finish.` | The swap stopped between two renames | Re-run the dialog's Migrate action to finish |
 | `WARN: Could not remove the staging copy ...` | The staging copy survived the cleanup | Remove it on the Datasets tab |
+| `FATAL: Could not remove ... — it is kept, and the copy stays.` | A copy-back finished, but the original refused to go; with the keep policy the holds released for the removal are put back on the original first | Nothing was lost; remove what holds the original (a dependent clone, a hold) and re-run |
+| `WARN: Could not remove ...@... (held?).` | A migration snapshot outlived its step — something holds it | Release the hold; the next build names the leftover |
+| `FATAL: Could not unmount ... — re-run to roll back.` / `FATAL: Could not remove ... — the kept copy is intact; re-run.` | A rollback stopped before the kept copy returned; the filesystem is mounted again where that is possible | Re-run Roll back |
 | `INFO: ✓ ... rewritten (...; block size ... → ...).` | The migration completed | Informational |
 
 ### [backup_page](../commands-and-modules/python-modules.md#backup_pagepy)
@@ -312,6 +315,8 @@ GUI Backup tab. Builds and launches the backup run; also owns the snapfile (prev
 | `INFO: Rate limit '...' is above rsync's 2T ceiling; pulling at 2147483647K (... -> ...)` | Only for a step between other hosts: its rate exceeds what rsync can carry, so the step runs at rsync's fastest limit instead | Informational |
 | `WARN: Skipping ... -> ...: invalid rate limit '...' — use a rate value such as 100M` | Safety gate — `transfer_rate_limit` is outside the rate grammar (zero included: rsync would read 0 as "no limit") | That step skipped; with no other steps, "No active steps to run" aborts the run |
 | `WARN: Skipping ... -> ...: rate limit set but lib/rsync-paced-rsh was not found` | Safety gate — the step needs the paced transport and the helper is not installed; a limited step never runs silently unlimited | That step skipped; with no other steps, "No active steps to run" aborts the run |
+| `WARN: Skipping ... -> ...: the source '...' names the user '...'; this product connects as root — write it as ...` (also `the destination '...'`) | Safety gate — a pull step's source or destination names a user other than `root`; every connection a step makes runs as root, so the step cannot honor another user. The message shows the accepted form; a leading `root@` needs no warning, it is accepted | That pull step skipped; rewrite the field as the message shows |
+| `WARN: Skipping ZFS keys ... -> ...: the source '...' names the user '...'; this product connects as root — write it as ...` | The same gate on the ZFS keys copy | Keys backup skipped; rewrite the field as the message shows |
 | `WARN: Skipping ZFS keys ... -> ...: ... is not mounted` / `... is not accessible` | Keys-path mount/accessibility gate failed | Keys backup skipped |
 | `WARN: Skipping ZFS keys backup — destination is not encrypted. Set zfs_keys_dest to an encrypted dataset.` | Safety gate — the keys destination dataset is not encrypted, so raw keys are refused | Keys backup skipped; set an encrypted destination |
 | `VERB: Prune step restricted to the ... send/receive step(s)' source and destination datasets (derived at prune time).` | Decision — prune scope narrowed to the active send/receive datasets | Prune step built with that scope |
@@ -346,6 +351,7 @@ Executes a built step list (backup, offsite, restore, prune) in the GUI. Message
 | `VERB: Rsync log on ...: /var/log/zfsutilities/rsync-backup.log` | Pointer to the dedicated rsync output log, naming the local host that stores it | Operator can inspect the file on that host |
 | `WARN: Step exited with rc=...` | Any step finished non-zero | Failure handling follows (rc=9 user abort, fatal abort, or continue) |
 | `WARN: ... failed: ...` | Rsync-specific diagnosis for the failed step; for log-wrapped pull steps it ends with `(full rsync output: host:/var/log/zfsutilities/rsync-pull.log)` naming where the complete transfer record lives, and the wrapper's failure tail (header plus the last output lines) appears just above it in the log | Diagnostic |
+| `WARN: ... failed: The paced transport failed: ...` | The failed step's output held a `pace_stream:` or `rsync-paced-rsh:` line: the pacer or the remote-shell helper failed, and rsync's own broken-pipe lines after it are fallout; the diagnosis quotes the transport's line, and the wrapper's `paced transport diagnostics` block just above lists each such line with its position in the complete rsync output | Diagnostic |
 | `INFO: ... aborted by user` | Step rc=9 (user abort) | Run ends cancelled, the same as a Cancel: followed by `INFO: ... cancelled` |
 | `FATAL: Aborting ... because step failed` | A step marked fatal failed | Post-backup step runs first (if any), then the run finishes with the step's rc |
 | `WARN: ... failed (rc=...)` | Final summary when the run finishes non-zero | History entry recorded as failed |
@@ -2249,6 +2255,7 @@ The Migrate dialog's Datasets scope and its executor (storage host only).
 | `WARN: The discard of ... stopped mid-way — open Migrate on it to finish, discard, or roll back` | A discard was interrupted | Open Migrate… on the pool to retry |
 | `WARN: The swap of ... failed (rc=...); the copy is kept — open Migrate on it to retry or discard it` | The swap was refused (the engine's reason precedes) | Fix the cause, then retry or discard the copy |
 | `INFO: ✓ ... rewritten (... → ...)` | A rewritten dataset was swapped in | Informational |
+| `INFO: ... of ... cancelled` / `WARN: The build of ... was cancelled; the partial copy stays ...` / `INFO: Dataset migration cancelled at ...; later datasets were not touched` | The operator cancelled a step; a cancel ends the chain, so the datasets after the cancelled one are not touched | The partial copy, if any, is offered for discard by the next Migrate on the dataset |
 | `INFO: Dataset migration finished` | Every dataset had its turn | Informational |
 | `WARN: Select one or more datasets to migrate` | The Datasets page's **Migrate…** was pressed without a dataset selected | Select dataset rows first |
 | `WARN: Select datasets of one pool; Migrate… works per pool — pools selected: ...` | The Datasets page's **Migrate…** was pressed with datasets of more than one pool selected | Select the datasets of one pool |
@@ -2988,6 +2995,7 @@ Headless runner for scheduled profiles (cron): loads a profile JSON, builds its 
 | `FATAL: Profile cancelled by operator — aborting before next step` | Cancellation was observed at a step boundary | Remaining steps skipped; run recorded as cancelled with rc=125 |
 | `FATAL: Aborting run because step failed` | A fatal step failed; the remaining steps are skipped | The run aborts with the step's rc |
 | `WARN: ... failed: ...` | Rsync failure diagnosis appended to the step | Informational; run continues per fatality |
+| `WARN: ... failed: The paced transport failed: ...` | The failed step's output held a `pace_stream:` or `rsync-paced-rsh:` line: the pacer or the remote-shell helper failed, and rsync's own broken-pipe lines after it are fallout; the diagnosis quotes the transport's line, and the wrapper's `paced transport diagnostics` block just above lists each such line with its position in the complete rsync output | Diagnostic |
 | `WARN: Error running step: ...` | Spawning the step raised | Step counted as rc=1 |
 | `FATAL: Operation aborted due to lock conflict in headless mode.` | Step rc=9 — the bash side hit the headless dataset-lock wait limit | The whole run aborts immediately |
 | `VERB: Could not list profiles for scope validation: ...` | Profile listing failed; scope checks skipped | Run continues without scope warnings |
@@ -3008,6 +3016,8 @@ Headless runner for scheduled profiles (cron): loads a profile JSON, builds its 
 | `INFO: Rate limit '...' is above rsync's 2T ceiling; pulling at 2147483647K (... -> ...)` | Only for a step between other hosts: its rate exceeds what rsync can carry, so the step runs at rsync's fastest limit instead | Informational |
 | `WARN: Skipping ... -> ...: invalid rate limit '...' — use a rate value such as 100M` | Safety gate — the profile's `transfer_rate_limit` is outside the rate grammar (zero included: rsync would read 0 as "no limit") | That step skipped; the run finishes rc=11 unless another step failed |
 | `WARN: Skipping ... -> ...: rate limit set but lib/rsync-paced-rsh was not found` | Safety gate — the step needs the paced transport and the helper is not installed; a limited step never runs silently unlimited | That step skipped; the run finishes rc=11 unless another step failed |
+| `WARN: Skipping ... -> ...: the source '...' names the user '...'; this product connects as root — write it as ...` (also `the destination '...'`) | Safety gate — a pull step's source or destination names a user other than `root`; every connection a step makes runs as root, so the step cannot honor another user. The message shows the accepted form; a leading `root@` needs no warning, it is accepted. A dry run shows the same warning | That pull step skipped; the run finishes rc=11 unless another step failed |
+| `WARN: Skipping ZFS keys ... -> ...: the source '...' names the user '...'; this product connects as root — write it as ...` | The same gate on the ZFS keys copy | Keys backup skipped; the run finishes rc=11 unless another step failed |
 | `WARN: Skipping ZFS keys ... -> ...: ... is not mounted` / `... is not accessible` | Keys-path mount/accessibility gate failed | Keys backup skipped |
 | `WARN: Skipping ZFS keys backup — destination is not encrypted. Set zfs_keys_dest to an encrypted dataset.` | Safety gate — keys would land on an unencrypted dataset | Keys backup skipped; set an encrypted destination |
 | `VERB: Prune step restricted to the ... send/receive step(s)' source and destination datasets (derived at prune time).` | Prune scope narrowed to the active send/receive datasets | Informational |

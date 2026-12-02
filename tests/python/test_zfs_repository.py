@@ -198,6 +198,23 @@ class TestZfsRepositoryReads(unittest.TestCase):
         self.assertEqual(props["recordsize"], "128K")
         self.assertEqual(props["compression"], "zstd")
 
+    def test_get_properties_recursive_groups_rows_by_dataset(self):
+        stdout = (
+            "tank/a\trecordsize\t128K\n"
+            "tank/a\tcompression\tzstd\n"
+            "tank/b\trecordsize\t64K\n"
+            "tank/b\tcompression\t-\n"
+        )
+        repo = self._repo(stdout)
+        props = repo.get_properties_recursive("tank", ["recordsize", "compression"])
+        self.assertEqual(
+            props,
+            {
+                "tank/a": {"recordsize": "128K", "compression": "zstd"},
+                "tank/b": {"recordsize": "64K", "compression": "-"},
+            },
+        )
+
     def test_get_properties_returns_dash_for_missing_properties(self):
         stdout = "recordsize\t128K\n"
         repo = self._repo(stdout)
@@ -1908,6 +1925,33 @@ class TestParseLsblkPartitions(unittest.TestCase):
             ],
         )
 
+    def test_bare_device_with_filesystem_becomes_single_entry(self):
+        raw = """
+        {
+          "blockdevices": [
+            {"name": "loop0", "type": "loop", "fstype": "xfs",
+             "mountpoint": null, "size": "50G"}
+          ]
+        }
+        """
+        parts = _parse_lsblk_partitions(raw, "/dev/loop0")
+        self.assertEqual(parts, [LoopPartition("/dev/loop0", "xfs", "", True)])
+
+    def test_bare_device_without_filesystem_has_none(self):
+        raw = """
+        {
+          "blockdevices": [
+            {"name": "loop0", "type": "loop", "fstype": null,
+             "mountpoint": null, "size": "50G"}
+          ]
+        }
+        """
+        parts = _parse_lsblk_partitions(raw, "/dev/loop0")
+        self.assertEqual(parts, [LoopPartition("/dev/loop0", "", "", False)])
+
+    def test_empty_output_returns_no_partitions(self):
+        self.assertEqual(_parse_lsblk_partitions('{"blockdevices": []}', "/dev/loop0"), [])
+
 
 class TestListExportDatasetProps(unittest.TestCase):
     """ZfsRepository.list_export_dataset_props batches export-relevant properties."""
@@ -1968,33 +2012,6 @@ class TestListExportDatasetProps(unittest.TestCase):
                 },
             ],
         )
-
-    def test_bare_device_with_filesystem_becomes_single_entry(self):
-        raw = """
-        {
-          "blockdevices": [
-            {"name": "loop0", "type": "loop", "fstype": "xfs",
-             "mountpoint": null, "size": "50G"}
-          ]
-        }
-        """
-        parts = _parse_lsblk_partitions(raw, "/dev/loop0")
-        self.assertEqual(parts, [LoopPartition("/dev/loop0", "xfs", "", True)])
-
-    def test_bare_device_without_filesystem_has_none(self):
-        raw = """
-        {
-          "blockdevices": [
-            {"name": "loop0", "type": "loop", "fstype": null,
-             "mountpoint": null, "size": "50G"}
-          ]
-        }
-        """
-        parts = _parse_lsblk_partitions(raw, "/dev/loop0")
-        self.assertEqual(parts, [LoopPartition("/dev/loop0", "", "", False)])
-
-    def test_empty_output_returns_no_partitions(self):
-        self.assertEqual(_parse_lsblk_partitions('{"blockdevices": []}', "/dev/loop0"), [])
 
 
 class TestValidateDestMountChain(unittest.TestCase):
@@ -2123,6 +2140,23 @@ class TestPoolCoveringPath(unittest.TestCase):
         with mock_subprocess() as m:
             self._fake_mount_rows(m, [("tank", "/tank", "yes")])
             self.assertIsNone(pool_covering_path("/var/backups"))
+
+    def test_root_mounted_pool_covers_every_path(self):
+        # A filesystem mounted at "/" is the pool under any path not taken
+        # by a deeper dataset (root-on-ZFS systems).
+        with mock_subprocess() as m:
+            self._fake_mount_rows(
+                m,
+                [("rpool", "/", "yes"), ("rpool/ROOT/default", "/root", "yes")],
+            )
+            self.assertEqual(pool_covering_path("/var/lib/zfsutilities/backup"), "rpool")
+            self.assertEqual(pool_covering_path("/root/Downloads"), "rpool")
+        with mock_subprocess() as m:
+            self._fake_mount_rows(
+                m,
+                [("rpool", "/", "yes"), ("tank/data", "/tank/data", "yes")],
+            )
+            self.assertEqual(pool_covering_path("/tank/data/x"), "tank")
 
     def test_empty_path_has_no_pool(self):
         self.assertIsNone(pool_covering_path(""))

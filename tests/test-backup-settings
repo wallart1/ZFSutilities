@@ -643,6 +643,29 @@ test_pool_copy_failure_names_the_tool_error() {
     test_pass
 }
 
+test_pool_chmod_refusal_names_the_error() {
+    test_start "A refused mode step skips the pool, and the WARN carries chmod's error"
+    make_settings
+    reset_mocks
+    register_online_pool threeamigos
+    chmod() {
+        if [[ "${1:-}" == --reference=* ]]; then
+            echo "chmod: cannot operate on '${*: -1}': Operation not supported" >&2
+            return 1
+        fi
+        command chmod "$@"
+    }
+    local out rc=0
+    out=$(main 2>&1) || rc=$?
+    unset -f chmod
+    [[ $rc -ne 0 ]] || test_fail "no pool took a complete backup, so the run must fail"
+    grep -qF "Could not set the mode of" <<< "$out" || test_fail "expected the mode WARN: $out"
+    grep -qF "Operation not supported" <<< "$out" \
+        || test_fail "the WARN must carry chmod's own error text: $out"
+    [[ -z "$(latest_backup_ts threeamigos)" ]] || test_fail "the pool took a backup"
+    test_pass
+}
+
 test_pool_timestamps_are_optional() {
     test_start "A pool that refuses timestamps still receives the backup"
     make_settings
@@ -1533,15 +1556,24 @@ test_unmount_of_an_unmounted_dataset_counts_as_done() {
     register_online_pool threeamigos
     set_dataset_unmounted threeamigos
     _mock_unmount_err="cannot unmount 'x': not currently mounted"
-    local out rc=0
+    local out rc=0 logfile line="VERB: Unmounted threeamigos/zfsutilities"
+    logfile=$(mktemp)
+    # Default: the unmount note is VERB — off the terminal, in the session log.
+    export ZFSUTILITIES_LOG_FILE="$logfile" ZFSUTILITIES_LOG_INHERIT=N
     out=$(_finish_with_unmount_error) || rc=$?
+    unset ZFSUTILITIES_LOG_FILE ZFSUTILITIES_LOG_INHERIT
     [[ $rc -eq 0 ]] || test_fail "the close itself must not fail (got rc=$rc)"
     if grep -q "WARN" <<< "$out"; then
         test_fail "an already-unmounted dataset is no alarm, got: $out"
     fi
-    grep -qF "VERB: Unmounted threeamigos/zfsutilities" <<< "$out" \
-        || test_fail "expected the unmounted VERB, got: $out"
+    if [[ "$out" == *"$line"* ]]; then
+        test_fail "the unmounted note is VERB and must stay off the terminal: $out"
+    fi
+    grep -qF "$line" "$logfile" \
+        || test_fail "the session log should keep the unmounted VERB: $(cat "$logfile")"
+    rm -f "$logfile"
     assert_equals "1" "$(grep -c '^release ' "$_mock_lock_log")"
+    # The gate itself is log_verb's (tests/test-logging).
     test_pass
 }
 
@@ -1594,7 +1626,7 @@ test_run_fails_closed_when_the_lock_manager_is_unavailable() {
 }
 
 test_verb_lines_stay_off_default_stderr_and_reach_session_log() {
-    test_start "Optional-file skip, missing-profiles skip, and prune VERB lines stay off default stderr"
+    test_start "Optional-file skip, missing-profiles skip, and prune VERB lines stay off stderr"
     make_settings
     rm -rf "$_state/profiles"
     reset_mocks
@@ -1638,6 +1670,7 @@ test_optional_files_and_mode_preservation
 test_pool_write_needs_no_cp_attribute_preservation
 test_pool_copy_failure_names_the_tool_error
 test_pool_timestamps_are_optional
+test_pool_chmod_refusal_names_the_error
 test_modes_survive_a_restrictive_umask
 test_prune_removes_old_entries_keeps_recent
 test_prune_matches_only_whole_timestamp_names
@@ -1678,6 +1711,6 @@ test_run_fails_closed_when_the_lock_manager_is_unavailable
 test_verb_lines_stay_off_default_stderr_and_reach_session_log
 
 [[ -n "$_mock_pools_root" && -d "$_mock_pools_root" ]] && rm -rf "$_mock_pools_root"
-rm -f "$_mock_zfs_ops_log"
+rm -f "$_mock_zfs_ops_log" "$_mock_lock_log" "$_mock_zfs_create_logfile"
 
 test_summary

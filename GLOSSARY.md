@@ -493,6 +493,14 @@ cannot hold a copy beside the original: the reblocking copy is built on
 the holding pool, and once verified it is sent back after the original is
 removed. The holding pool keeps its own name and datasets throughout.
 
+## idle bound
+
+The longest the transfer pacer waits for a peer that is connected but
+sends nothing. Waiting itself is normal: the other side may be busy with
+its disks. Waiting forever is not. After an hour without a single byte
+(`PACE_STREAM_MAX_IDLE_SECONDS`), the pacer stops with a reason instead of
+hanging the step; the bound can be raised for a source known to pause long.
+
 ## idiom
 
 A recurring, recognized code pattern that other work reuses by
@@ -807,12 +815,29 @@ each read forwards what has arrived, as soon as it arrives — so
 `lib/rsync-paced-rsh` can place it inside rsync's connection, in both
 directions, and give limited rsync steps the same hard cap.
 
+The pacer also waits instead of failing when its output is a
+non-blocking descriptor — one where a write that cannot finish at once
+reports "would block" instead of waiting. rsync starts its remote shell
+with such a stdout, and a receiver busy with the filesystem stops
+reading for moments at a time. The pacer waits for room and resumes
+where it stopped; only a real end of stream ends the copy.
+
 ## package URL (purl)
 
 A standard way to name a package from any ecosystem in one string:
 `pkg:<type>/<name>`. `pkg:deb/debian/pv` is the Debian package `pv`;
 `pkg:pypi/pytest` is the PyPI package `pytest`. A version after `@` is
 optional. The dependency snapshot carries package URLs.
+
+## paced transport
+
+The chain that carries a rate-limited rsync step: the helper
+`lib/rsync-paced-rsh` stands in for `ssh` as rsync's remote shell, with a
+[pacer](#pacer) on each side of the connection. The transport's parts
+speak only when they fail, each with a line that starts with its own name
+(`pace_stream:` or `rsync-paced-rsh:`). A failed step lists those lines in
+the session log, and its warning names the cause with `The paced
+transport failed: ...`.
 
 ## Phase-4 precedent
 

@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -387,6 +388,152 @@ class TestCli(unittest.TestCase):
         finally:
             proc.stdin.close()
             self.assertEqual(proc.wait(timeout=10), 0)
+
+    # FIONREAD: the bytes waiting in a pipe, readable from either end.
+    _FIONREAD = 0x541B
+
+    @staticmethod
+    def _pipe_bytes(fd):
+        import fcntl
+        import struct
+
+        return struct.unpack("I", fcntl.ioctl(fd, TestCli._FIONREAD, struct.pack("I", 0)))[0]
+
+    @classmethod
+    def _pipe_capacity(cls):
+        # A pipe is full when the unread count stops growing; measured, not
+        # assumed, because a restricted environment can size pipes down.
+        read_fd, write_fd = os.pipe()
+        os.set_blocking(write_fd, False)
+        filled = 0
+        try:
+            while True:
+                filled += os.write(write_fd, b"x" * 4096)
+        except BlockingIOError:
+            pass
+        finally:
+            os.close(write_fd)
+            os.close(read_fd)
+        return filled
+
+    @staticmethod
+    def _wait_until(predicate, what, timeout=15.0):
+        import time as time_module
+
+        deadline = time_module.monotonic() + timeout
+        while not predicate():
+            if time_module.monotonic() >= deadline:
+                raise AssertionError(f"timed out waiting for {what}")
+            time_module.sleep(0.01)
+
+    def test_non_blocking_stdout_waits_out_a_stalled_consumer(self):
+        # rsync hands its remote shell a NON-BLOCKING stdout
+        # (lib/rsync-paced-rsh), and a receiver busy with the filesystem
+        # stops reading while data keeps arriving. "Would block" is not an
+        # error: the pacer waits for room and resumes where it stopped, and
+        # every byte arrives exactly once. (2026-12-01: the pacer died on
+        # the would-block, and two production /home pulls went with it.)
+        import threading
+
+        data = os.urandom(3 * 1024 * 1024)
+        capacity = self._pipe_capacity()
+        read_fd, write_fd = os.pipe()
+        os.set_blocking(write_fd, False)  # the description the remote shell inherits
+        proc = subprocess.Popen(
+            [sys.executable, str(PACER_PATH), "1G"],
+            stdin=subprocess.PIPE,
+            stdout=write_fd,
+            stderr=subprocess.PIPE,
+        )
+        os.close(write_fd)
+
+        def feed():
+            try:
+                proc.stdin.write(data)
+                proc.stdin.close()
+            except OSError:
+                pass
+
+        threading.Thread(target=feed, daemon=True).start()
+        try:
+            # Hold the consumer back until both pipes are full: the pacer has
+            # data to move and nowhere to put it.
+            self._wait_until(
+                lambda: (
+                    self._pipe_bytes(read_fd) >= capacity
+                    and self._pipe_bytes(proc.stdin.fileno()) >= capacity
+                ),
+                "the stalled pacer",
+            )
+            if proc.poll() is not None:
+                self.fail(
+                    "the pacer exited on a would-block: "
+                    + proc.stderr.read().decode(errors="replace")
+                )
+            received = bytearray()
+            while True:
+                chunk = os.read(read_fd, 65536)
+                if not chunk:
+                    break
+                received.extend(chunk)
+            self.assertEqual(proc.wait(timeout=15), 0)
+            self.assertEqual(proc.stderr.read(), b"")
+            self.assertEqual(bytes(received), data)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.stdin.close()
+            os.close(read_fd)
+            proc.wait(timeout=10)
+
+    def test_non_blocking_stdin_is_waited_out(self):
+        # The reading side under the same rule: a source that has nothing
+        # yet is not EOF. The pacer is started on an empty non-blocking
+        # pipe; the bytes arrive afterwards, and the EOF after them.
+        data = os.urandom(32 * 1024)
+        in_read, in_write = os.pipe()
+        os.set_blocking(in_read, False)
+        proc = subprocess.Popen(
+            [sys.executable, str(PACER_PATH), "1G"],
+            stdin=in_read,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        os.close(in_read)
+        try:
+            self.assertEqual(os.write(in_write, data), len(data))
+            os.close(in_write)
+            received, stderr = proc.communicate(timeout=15)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+        self.assertEqual(proc.returncode, 0, stderr)
+        self.assertEqual(received, data)
+
+
+class TestWaitReadyBound(unittest.TestCase):
+    """_wait_ready never waits forever: a silent peer ends the pacer's wait."""
+
+    def test_a_silent_descriptor_fails_after_the_idle_bound(self):
+        pacer = load_pacer()
+        read_fd, write_fd = os.pipe()  # a writer that stays connected, silent
+        self.addCleanup(os.close, read_fd)
+        self.addCleanup(os.close, write_fd)
+        with (
+            unittest.mock.patch.object(pacer, "WAIT_SLICE", 0.05),
+            unittest.mock.patch.object(pacer, "MAX_IDLE", 0.12),
+        ):
+            with self.assertRaisesRegex(OSError, "no progress for 0s"):
+                pacer._wait_ready(read_fd, pacer.selectors.EVENT_READ)
+
+    def test_a_ready_descriptor_returns_at_once(self):
+        pacer = load_pacer()
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        self.addCleanup(os.close, write_fd)
+        os.write(write_fd, b"x")
+        pacer._wait_ready(read_fd, pacer.selectors.EVENT_READ)
+        self.assertEqual(os.read(read_fd, 1), b"x")
 
 
 if __name__ == "__main__":

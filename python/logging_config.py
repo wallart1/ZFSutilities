@@ -40,7 +40,7 @@ _TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\s+")
 
 # Regex: ^\[[^\]\s]+\]\s*
 # Purpose: Match the bracketed hostname tag written between the timestamp
-# and the file:line prefix of session log lines ("... [stewie]  ...").
+# and the file:line prefix of session log lines ("... [storagehost]  ...").
 # Lines written before the tag existed carry no bracket, so this match is
 # always optional. rsync's own persistent-log lines use the same tag.
 _HOST_TAG_RE = re.compile(r"^\[[^\]\s]+\]\s*")

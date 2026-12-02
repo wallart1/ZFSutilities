@@ -234,7 +234,7 @@ def create_datasets_page(app):
     scrolled.add(box)
     # NATURAL vscroll policy: the tree's capped window has a tiny minimum,
     # and the default MINIMUM policy would clamp the page to the window
-    # height and shrink-crush it (dashboard-page idiom).
+    # height and shrink-crush it (the dashboard page's pattern).
     viewport = scrolled.get_child()
     if hasattr(viewport, "set_vscroll_policy"):
         viewport.set_vscroll_policy(Gtk.ScrollablePolicy.NATURAL)

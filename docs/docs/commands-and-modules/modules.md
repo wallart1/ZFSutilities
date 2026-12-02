@@ -784,6 +784,16 @@ a request/response stream is never held back to fill a chunk. A lead shorter
 than 5 ms is carried into the next sleep rather than slept away, which keeps
 the burst bound at two chunks for every rate below about 6 GiB/s.
 
+The pacer waits out a non-blocking descriptor instead of failing. rsync
+starts its remote shell with a non-blocking stdout, and `rsync-paced-rsh`
+hands that stdout to the pacer that drains the transport. When the receiving
+rsync pauses — it is busy with the filesystem — the pacer's next write would
+block. The pacer waits for room and resumes where it stopped; only a real
+end of stream ends the copy. The wait is bounded: a descriptor that stays
+silent for an hour (`PACE_STREAM_MAX_IDLE_SECONDS`) fails the pacer with a
+`pace_stream:` line, so a peer that neither sends nor closes never hangs
+the step.
+
 The command line is `pace_stream.py <rate> [--] [file]` and nothing else:
 any further word is a usage error (exit 2). The pacer is a filter, never a
 command prefix, so in a pipeline it stands as its own segment —
@@ -817,6 +827,10 @@ other drains its stdout — and the transport then replaces the helper
 waited on the stdin-side pacer would deadlock at teardown: that pacer waits
 for rsync to close the pipe. For a pull the data arrives on this host's side
 of the connection, so nothing has to exist on the remote host.
+
+rsync starts its remote shell with a non-blocking stdout, and the pacer that
+drains the transport inherits it. The pacer waits out a would-block (see
+[`pace_stream.py`](#pace_streampy)).
 
 Exit codes: the transport's own (an `ssh` failure is 255; the remote rsync's
 code reaches the local rsync through the protocol); 2 on misuse or when

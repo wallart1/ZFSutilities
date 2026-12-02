@@ -64,6 +64,80 @@ class TestParseRsyncEndpoint(unittest.TestCase):
         self.assertIsNone(host)
         self.assertEqual(path, "/mnt/backup")
 
+    def test_root_user_is_dropped(self):
+        # The product connects as root and adds root@ itself: an endpoint
+        # that spells that user out is the same endpoint, never a second
+        # root@ (ssh answers root@root@host with a silent exit 255).
+        host, path = command_builders.parse_rsync_endpoint("root@server:/mnt/backup")
+        self.assertEqual(host, "server")
+        self.assertEqual(path, "/mnt/backup")
+
+    def test_root_user_on_the_local_host_normalizes_to_a_local_path(self):
+        hn = command_builders._get_local_hostname()
+        host, path = command_builders.parse_rsync_endpoint(f"root@{hn}:/mnt/backup")
+        self.assertIsNone(host)
+        self.assertEqual(path, "/mnt/backup")
+
+    def test_any_other_user_is_refused(self):
+        with self.assertRaises(command_builders.RsyncEndpointError) as caught:
+            command_builders.parse_rsync_endpoint("alice@server:/mnt/backup")
+        self.assertEqual(caught.exception.user, "alice")
+        self.assertEqual(caught.exception.accepted_form, "server:/mnt/backup")
+
+    def test_refusal_offers_the_local_form_for_the_local_host(self):
+        hn = command_builders._get_local_hostname()
+        with self.assertRaises(command_builders.RsyncEndpointError) as caught:
+            command_builders.parse_rsync_endpoint(f"alice@{hn}:/mnt/backup")
+        self.assertEqual(caught.exception.accepted_form, "/mnt/backup")
+
+    def test_lone_at_sign_is_refused(self):
+        # Neither side of the '@' may be empty; the form is not guessed at.
+        for endpoint in ("root@:/mnt/backup", "@remotehost:/mnt/backup"):
+            with (
+                self.subTest(endpoint=endpoint),
+                self.assertRaises(command_builders.RsyncEndpointError) as caught,
+            ):
+                command_builders.parse_rsync_endpoint(endpoint)
+            self.assertIn("without a user or a host", str(caught.exception))
+
+    def test_at_sign_in_the_path_is_not_a_user(self):
+        # Only the part before the colon can name a user.
+        for endpoint, host in (("server:/data/user@host/", "server"), ("/data/user@host/", None)):
+            with self.subTest(endpoint=endpoint):
+                parsed_host, path = command_builders.parse_rsync_endpoint(endpoint)
+                self.assertEqual(parsed_host, host)
+                self.assertEqual(path, "/data/user@host/")
+
+
+class TestRsyncEndpointProblem(unittest.TestCase):
+    """rsync_endpoint_problem: the WARN text for an endpoint a step cannot serve."""
+
+    def test_servable_endpoints_report_nothing(self):
+        for source, dest in (
+            ("remote:/src", "/dst"),
+            ("/src", "/dst"),
+            ("root@remote:/src", "/dst"),
+            ("", ""),
+        ):
+            with self.subTest(source=source, dest=dest):
+                self.assertEqual(command_builders.rsync_endpoint_problem(source, dest), "")
+
+    def test_source_naming_a_user_names_the_field_and_the_accepted_form(self):
+        problem = command_builders.rsync_endpoint_problem("alice@remote:/src", "/dst")
+        self.assertEqual(
+            problem,
+            "the source 'alice@remote:/src' names the user 'alice'; this product connects "
+            "as root — write it as remote:/src",
+        )
+
+    def test_destination_naming_a_user_names_the_field(self):
+        problem = command_builders.rsync_endpoint_problem("/src", "bob@remote:/dst")
+        self.assertEqual(
+            problem,
+            "the destination 'bob@remote:/dst' names the user 'bob'; this product connects "
+            "as root — write it as remote:/dst",
+        )
+
 
 class TestRsyncBwlimit(unittest.TestCase):
     """rsync_bwlimit: the pacer grammar translated into rsync's --bwlimit."""
@@ -168,6 +242,13 @@ class TestBuildRsyncCommand(unittest.TestCase):
         step = command_builders.build_rsync_command("remote:/src", "/dst")
         self.assertIn("pull", step.description)
         golden.check(self, step.command)
+
+    def test_pull_source_spelling_the_root_user_builds_the_same_command(self):
+        # root@remote:/src is remote:/src to the builder: one user on the
+        # endpoint, never root@root@remote.
+        step = command_builders.build_rsync_command("root@remote:/src", "/dst")
+        plain = command_builders.build_rsync_command("remote:/src", "/dst")
+        self.assertEqual(step.command, plain.command)
 
     def test_push_rsync(self):
         step = command_builders.build_rsync_command("/src", "remote:/dst")
@@ -412,7 +493,7 @@ class TestRsyncLogWrapperBehavior(unittest.TestCase):
 
     _LINE_COUNT = 20
 
-    def _run_wrapper(self, rc, source):
+    def _run_wrapper(self, rc, source, extra_lines=""):
         """Build the wrapper against fakes; return (proc, log_text)."""
         with tempfile.TemporaryDirectory() as tmpdir:
             bindir = os.path.join(tmpdir, "bin")
@@ -420,7 +501,7 @@ class TestRsyncLogWrapperBehavior(unittest.TestCase):
             lines = "\n".join(f"echo line-{i}" for i in range(self._LINE_COUNT))
             self._write_executable(
                 os.path.join(bindir, "rsync"),
-                f"#!/bin/bash\n{lines}\nexit {rc}\n",
+                f"#!/bin/bash\n{extra_lines}\n{lines}\nexit {rc}\n",
             )
             # The fake ssh executes its last argument (the remote command
             # string) in a local shell, so the log-ship "cat >> $_rl" appends
@@ -474,6 +555,32 @@ class TestRsyncLogWrapperBehavior(unittest.TestCase):
         self.assertEqual(proc.returncode, 23)
         self.assertIn("rsync exited rc=23; last output lines:", proc.stdout)
         self.assertEqual(log_text.count("line-"), self._LINE_COUNT)
+
+    def test_failure_also_echoes_the_transports_own_lines(self):
+        # The paced transport's processes speak once, right before rsync's
+        # fallout buries the line under progress output (2026-12-01: the
+        # pacer's would-block message sat 70 lines above the tail). Their
+        # lines are echoed from wherever they sit in the captured stream,
+        # with their position in it; the tail itself is unchanged.
+        speaker = "pace_stream: [Errno 11] write could not complete without blocking"
+        proc, _ = self._run_wrapper(12, "remote:/src", extra_lines=f'echo "{speaker}"')
+        self.assertEqual(proc.returncode, 12)
+        self.assertIn("rsync exited rc=12; last output lines:", proc.stdout)
+        self.assertIn(
+            "paced transport diagnostics (pace_stream / rsync-paced-rsh; "
+            "line: text, from the complete rsync output):",
+            proc.stdout,
+        )
+        # Line 1 of the capture: the speaker ran before the 20 numbered lines.
+        self.assertIn(f"1:{speaker}", proc.stdout)
+        tail_lines = command_builders._RSYNC_FAILURE_TAIL_LINES
+        self.assertNotIn(f"line-{self._LINE_COUNT - tail_lines - 1}\n", proc.stdout)
+
+    def test_transport_lines_are_echoed_for_a_local_copy_too(self):
+        speaker = "rsync-paced-rsh: pace_stream.py not found beside it"
+        proc, _ = self._run_wrapper(2, "/src", extra_lines=f'echo "{speaker}"')
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn(f"1:{speaker}", proc.stdout)
 
 
 class TestSendReceiveMetadata(unittest.TestCase):
@@ -664,6 +771,28 @@ class TestRsyncFailureDiagnosis(unittest.TestCase):
 
     def test_success_returns_empty(self):
         self.assertEqual(command_builders._diagnose_rsync_failure(0, []), "")
+
+    def test_paced_transport_failure_is_named_before_rsyncs_fallout(self):
+        # The transport's own message is the cause; rsync's broken-pipe and
+        # end-of-stream lines that follow are fallout (2026-12-01).
+        diagnosis = command_builders._diagnose_rsync_failure(
+            12,
+            [
+                "pace_stream: [Errno 11] write could not complete without blocking",
+                "rsync: [sender] write error: Broken pipe (32)",
+                "rsync error: error in socket IO (code 10) at io.c(883) [sender=3.2.8]",
+                "rsync: connection unexpectedly closed (35927758 bytes received so far) [receiver]",
+            ],
+        )
+        self.assertIn("paced transport failed", diagnosis.lower())
+        self.assertIn("[Errno 11] write could not complete without blocking", diagnosis)
+
+    def test_transport_helper_failure_is_named_too(self):
+        diagnosis = command_builders._diagnose_rsync_failure(
+            10, ["rsync-paced-rsh: pace_stream.py not found beside it"]
+        )
+        self.assertIn("paced transport failed", diagnosis.lower())
+        self.assertIn("not found beside it", diagnosis)
 
     def test_partial_transfer(self):
         diagnosis = command_builders._diagnose_rsync_failure(

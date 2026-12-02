@@ -1658,7 +1658,10 @@ itf_survey_run_cli_item() {
     # Route to the guest that owns the command (two-node items).
     local target_ip="$guest_ip"
     if [[ "$node" == "compute" ]]; then
-        target_ip="$(itf_survey_compute_ip)" || return 1
+        # The helper's failing step runs here, not in a substitution: a
+        # step that fails in a subshell moves no counter and prints nothing.
+        itf_survey_compute_ip || return 1
+        target_ip="$(awk '{print $3}' "$ITF_RUN_DIR/guest-compute.txt")"
     fi
 
     local log="$ITF_RUN_DIR/items/$id.log"
@@ -2243,8 +2246,13 @@ zfs unmount "$ds" 2>/tmp/leg-err || leg_fail "zfs unmount $ds: $(cat /tmp/leg-er
 rmdir -- "$mnt" 2>/dev/null \
     || leg_fail "the mountpoint directory $mnt is not empty after the unmount"
 [[ ! -e "$mnt" ]] || leg_fail "the mountpoint directory $mnt could not be removed"
-# A new backup needs a new second.
-while [[ "$(date +%Y%m%dT%H%M%S)" == "$ts1" ]]; do sleep 1; done
+# A new backup needs a new second (bounded: a clock that does not advance
+# fails the leg instead of waiting on the enclosing timeout).
+for _ in $(seq 1 5); do
+    [[ "$(date +%Y%m%dT%H%M%S)" != "$ts1" ]] && break
+    sleep 1
+done
+[[ "$(date +%Y%m%dT%H%M%S)" != "$ts1" ]] || leg_fail "the clock did not leave second $ts1"
 rc=0
 ./bin/backup-settings </dev/null >/tmp/leg-bs-2.log 2>&1 || rc=$?
 cat /tmp/leg-bs-2.log

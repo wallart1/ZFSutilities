@@ -38,6 +38,8 @@ if PYTHON_SRC not in sys.path:
 import command_builders
 
 _TIMEOUT_SECONDS = 120
+# How long the paused-receiver check holds its stopped rsync client.
+_PAUSE_SECONDS = float(os.environ.get("ZFSU_TEST_PACED_PAUSE_SECONDS", "1.0"))
 # A rate nothing else in a parallel test run is likely to pace at, so the
 # leftover check finds this suite's pacers alone.
 _MARK_RATE = "9876543"
@@ -121,6 +123,56 @@ class TestPacedRshReal(unittest.TestCase):
             time.sleep(0.1)
         self.assertEqual(self._paced_pacers(), [])
 
+    def test_a_paused_receiver_does_not_break_the_transport(self):
+        # rsync hands its remote shell a NON-BLOCKING stdout (its own comment:
+        # "ssh relies on stdout being non-blocking"), and the stdout-side
+        # pacer inherits it. A receiver that stops reading mid-file — busy
+        # with the filesystem, the way a /home full of live browser cache
+        # keeps it — fills the socket, and the pacer's next write would
+        # block. It must wait, not die. (2026-12-01: it died, and two
+        # production /home pulls went with it.)
+        import signal
+
+        # The pull shape: the remote side sends, this host receives. (A push
+        # paces the other direction, whose pacer writes a blocking pipe.)
+        path = self._write("paused", 48 * 1024 * 1024)
+        dest_file = os.path.join(self.dst, "paused")
+        proc = subprocess.Popen(
+            ["rsync", "-a", self._local_rsh("32M"), f"localhost:{path}", f"{self.dst}/"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+        )
+        try:
+            # rsync writes under a temporary name and renames at the end, so
+            # progress shows as bytes under the destination directory, not
+            # as the final file.
+            def bytes_landed():
+                try:
+                    return any(entry.stat().st_size > 0 for entry in os.scandir(self.dst))
+                except OSError:
+                    return False
+
+            deadline = time.monotonic() + 30.0
+            while not bytes_landed():
+                if proc.poll() is not None or time.monotonic() > deadline:
+                    self.fail("the copy never started: " + proc.communicate(timeout=10)[1])
+                time.sleep(0.005)
+            os.kill(proc.pid, signal.SIGSTOP)
+            # The stopped receiver stops draining; at 32M the socket and the
+            # pipe between the sender and it fill within milliseconds. The
+            # hold leaves the pacer waiting on the would-block long enough
+            # to be seen.
+            time.sleep(_PAUSE_SECONDS)
+        finally:
+            if proc.poll() is None:
+                os.kill(proc.pid, signal.SIGCONT)
+        out, err = proc.communicate(timeout=_TIMEOUT_SECONDS)
+        self.assertEqual(proc.returncode, 0, out + err)
+        with open(path, "rb") as src_fh, open(dest_file, "rb") as dst_fh:
+            self.assertEqual(dst_fh.read(), src_fh.read())
+
     def test_built_command_runs_end_to_end(self):
         # The command build_rsync_command builds for a local copy — helper
         # path, --local transport, localhost destination, --whole-file —
@@ -130,7 +182,12 @@ class TestPacedRshReal(unittest.TestCase):
         # land in the destination, as the backup's local pull steps do.
         step = command_builders.build_rsync_command(self.src + os.sep, self.dst, rate_limit="400K")
         result = subprocess.run(
-            step.command, capture_output=True, text=True, errors="replace", check=False
+            step.command,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            check=False,
+            timeout=_TIMEOUT_SECONDS,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         with open(path, "rb") as src_fh, open(os.path.join(self.dst, "built"), "rb") as dst_fh:

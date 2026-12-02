@@ -858,7 +858,7 @@ class _ReviewScaffold:
 
 
 def _show_info_dialog(parent, text: str, secondary: str = "") -> None:
-    """Show a modal info dialog and return (checkagainst_page idiom)."""
+    """Show a modal info dialog and return (the checkagainst page's pattern)."""
     dialog = Gtk.MessageDialog(
         transient_for=parent,
         modal=True,

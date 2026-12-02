@@ -794,7 +794,7 @@ def _refresh_chrome(caption, back_btn, next_btn, create_btn, state, ctx) -> None
 
 
 def _show_validation_error(parent, message: str) -> None:
-    """Show a modal warning and return (checkagainst_page idiom)."""
+    """Show a modal warning and return (the checkagainst page's pattern)."""
     err = Gtk.MessageDialog(
         transient_for=parent,
         modal=True,

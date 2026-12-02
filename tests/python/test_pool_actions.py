@@ -1840,6 +1840,9 @@ class TestExportRegressionGuards(unittest.TestCase):
         repo = MagicMock()
         repo.export_pool_detailed.side_effect = slow_export
 
+        # The mock Gtk is shared: put its pump hooks back for later tests.
+        self.addCleanup(setattr, pa.Gtk, "events_pending", pa.Gtk.events_pending)
+        self.addCleanup(setattr, pa.Gtk, "main_iteration_do", pa.Gtk.main_iteration_do)
         pa.Gtk.events_pending = events_pending
         pa.Gtk.main_iteration_do = main_iteration
         with patch.object(pa, "_GTK_PUMP_INTERVAL_S", 0.01):

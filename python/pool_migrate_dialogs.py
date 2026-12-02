@@ -70,7 +70,6 @@ from dataset_migrate_dialogs import (
     run_recovery,
     show_recovery_dialog,
 )
-from datasets_page import get_tree_selection_items
 from disk_repository import DiskInfo, format_bytes
 from disks_page import (
     managed_display_pool_names,
@@ -86,6 +85,7 @@ from gui_helpers import (
     combo_text,
     create_dialog,
     create_scrolled_dialog,
+    get_tree_selection_items,
     run_dialog,
     set_action_tooltip,
 )
@@ -2237,7 +2237,16 @@ def on_migrate(app, preselected_datasets: list[str] | None = None) -> None:
     if ticked:
         preselected = ticked[0].split("/", 1)[0]
         if preselected not in pools:
-            log_msg(f"WARN: Pool '{preselected}' has no datasets to migrate")
+            if preselected == root_pool:
+                # The same reason the Disks-page selector gives below.
+                _show_info_dialog(
+                    app,
+                    "Pool cannot be migrated",
+                    f"Pool '{preselected}' hosts the root filesystem and "
+                    "cannot be exported or migrated.",
+                )
+            else:
+                log_msg(f"WARN: Pool '{preselected}' has no datasets to migrate")
             return
     else:
         preselected = app._disks_pool_selector.get_active_text()

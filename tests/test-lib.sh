@@ -117,7 +117,7 @@ function log_msg {
         prefix="zfsutilities:"
     fi
     local _ts
-    _ts=$(date '+Y-%m-%d %H:%M:%S')
+    _ts=$(date '+%Y-%m-%d %H:%M:%S')
     echo -e "${_ts}  ${prefix} $*" >> "${_TEST_LOG_FILE}" 2>/dev/null || true
 }
 

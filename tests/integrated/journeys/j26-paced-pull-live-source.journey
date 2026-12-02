@@ -1,0 +1,569 @@
+#!/usr/bin/env bash
+# j26-paced-pull-live-source.journey — a rate-limited rsync pull over real
+# ssh from a source that changes while it is being read.
+#
+# The paced transport (lib/rsync-paced-rsh + lib/pace_stream.py) met a real
+# remote host for the first time in production on 2026-12-01, and two /home
+# pulls died inside their first minutes: rsync hands its remote shell a
+# NON-BLOCKING stdout, and the pacer treated the would-block that follows a
+# receiver's pause as an error. The real-rsync suite covers the helper's
+# local transport; this journey adds the leg it cannot reach — ssh, a second
+# host, a ZFS destination, and a source tree that keeps changing.
+#
+# Lab: the storage-side guest (the storage baseline: Debian 13, today's
+# tree, the three test pools) and a source guest (the ubuntu baseline —
+# rsync 3.2.x, the production sender's generation) cloned side by side on
+# the storage base, root key storage -> source, the source's host key
+# accepted the way an operator does it once.
+#
+# Legs:
+#   1. live source — a /home shaped like the production one (Brave's cache
+#      trees: tens of thousands of tiny files, more around them) is pulled
+#      through a saved backup profile at 150M while a mutator creates,
+#      deletes and overwrites cache files.  The pull must finish rc=0 on the
+#      paced transport.
+#   2. paused receiver + cap — a 192 MiB payload at 20M: the receiving rsync
+#      is SIGSTOPped for a few seconds mid-file (the socket between it and
+#      the pacer fills; the pacer must wait, not die), then resumed.  The
+#      copy must be byte-identical and the run no faster than its rate
+#      allows.
+#
+# Guest state required: ITF_TEMPLATE_NAME and ITF_UBUNTU_TEMPLATE_NAME on the
+# storage base.  Snapshots produced: as-cloned on both guests (each clone
+# stage's own checkpoint).
+
+# shellcheck source=common.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
+
+# The source tree's shape, the mutator's life, the paused leg's hold, and
+# the payload.  The tree's sizes are the production /home's order of
+# magnitude: the destination of the failing pull held 566,129 files.
+J26_CACHE_FILES="${ITF_J26_CACHE_FILES:-150000}"
+J26_CODECACHE_FILES="${ITF_J26_CODECACHE_FILES:-40000}"
+J26_HOME_FILES="${ITF_J26_HOME_FILES:-310000}"
+J26_PRE_DELETE="${ITF_J26_PRE_DELETE:-15000}"
+J26_MUTATE_SECONDS="${ITF_J26_MUTATE_SECONDS:-600}"
+J26_MIN_MUTATIONS="${ITF_J26_MIN_MUTATIONS:-100}"
+J26_PAUSE_SECONDS="${ITF_J26_PAUSE_SECONDS:-3}"
+J26_PAYLOAD_MIB="${ITF_J26_PAYLOAD_MIB:-192}"
+J26_LIVE_RATE="150M"
+J26_CAP_RATE="20M"
+# Everything the journey stages inside the storage guest lives under these
+# names, so the teardown can name it all.
+J26_STATE_DIR=/root/j26-state
+J26_DEST_DS="zfstest1/j26-pull"
+J26_PAYLOAD_SRC=/srv/j26-payload
+# The account whose /home tree is built and pulled.
+J26_HOME_OWNER="${ITF_J26_HOME_OWNER:-dan}"
+
+# _j26_profile <name> <tab> <rate> <source> <dest> — one saved profile in
+# profile_manager's own schema: a single pull step at <rate>, no schedule
+# (it is run on demand, --ignore-schedule).
+_j26_profile() {
+    local name="$1" tab="$2" rate="$3" source="$4" dest="$5" out="$6"
+    python3 - "$name" "$tab" "$rate" "$source" "$dest" "$out" <<'PYEOF'
+import json, sys
+
+name, tab, rate, source, dest, out = sys.argv[1:7]
+profile = {
+    "profile_name": name,
+    "tab_type": tab,
+    "created_at": "2026-12-01T12:00:00",
+    "config": {
+        "variables": {"label": "j26", "transfer_rate_limit": rate},
+        "pull_steps_active": True,
+        "pull_steps": [{"active": True, "source": source, "dest": dest, "excludes": []}],
+        "send_receive_steps": [],
+        "post_steps": {},
+    },
+    "dry_run": False,
+    "cron": {"minute": "0", "hour": "2", "day": "*", "month": "*", "weekday": "*",
+             "condition": ""},
+    "active": False,
+    "comment": "staged by j26-paced-pull-live-source",
+}
+with open(out, "w") as fh:
+    json.dump(profile, fh, indent=2)
+PYEOF
+}
+
+# _j26_put <guest-ip> <name> <local-file> <remote-path> — push one payload
+# file, reported as the step's own detail on failure.
+_j26_put() {
+    local ip="$1" name="$2" local_file="$3" remote="$4"
+    if ! itf_guest_put "$ip" "$local_file" "$remote" > "$ITF_RUN_DIR/j26-put-$name.log" 2>&1; then
+        itf_step fail "$name staged" "push to $ip failed — see j26-put-$name.log"
+        return 1
+    fi
+}
+
+journey_main() {
+    local gname="j26"
+
+    local template base product source_template
+    itf_journey_profile_placement storage || return 1
+    read -r template base product <<< "$ITF_PROFILE_PLACEMENT"
+    itf_journey_profile_placement ubuntu || return 1
+    read -r source_template _ <<< "$ITF_PROFILE_PLACEMENT"
+    if [[ "$product" != installed ]]; then
+        # Every pull reads the installed product's node.conf and runs today's
+        # tree beside it: a bare baseline cannot carry this journey.
+        itf_step fail "baseline for the paced pull" \
+            "template $template carries no ZFSutilities install — j26 runs on the storage baseline"
+        return 1
+    fi
+
+    itf_step info "journey start" \
+        "j26 paced pull, live source; storage=$template source=$source_template base=$base;" \
+        "sw-source=$ITF_SW_SOURCE repo=$ITF_GITHUB_REPO"
+
+    # ------------------------------------------------------------------
+    # Stage T + D: the storage-side guest (clone, installed-state verify,
+    # test pools) and TODAY's tree in it
+    # ------------------------------------------------------------------
+
+    itf_single_node_lab_main "$gname" --template "$template" --base "$base" \
+        || return 1
+    local guest_ip="$J_GUEST_IP"
+    itf_journey_stage_download "$guest_ip" || return 1
+
+    # ------------------------------------------------------------------
+    # Stage S: the source guest
+    # ------------------------------------------------------------------
+
+    itf_journey_stage_from_template "$gname-source" --template "$source_template" \
+        --base "$base" --role source || return 1
+    local source_ip="$J_GUEST_IP"
+
+    # ------------------------------------------------------------------
+    # Stage K: root key storage -> source, and the source's host key
+    # accepted once (the modeled operator pre-work, as in j05)
+    # ------------------------------------------------------------------
+
+    local pub
+    itf_guest_exec "$guest_ip" \
+        'test -f /root/.ssh/id_ed25519 || ssh-keygen -q -t ed25519 -N "" -f /root/.ssh/id_ed25519' \
+        > /dev/null 2>&1
+    pub="$(itf_guest_exec "$guest_ip" 'cat /root/.ssh/id_ed25519.pub' 2>/dev/null)"
+    local key_log="$ITF_RUN_DIR/j26-keys.log"
+    if [[ -n "$pub" ]] \
+        && itf_guest_exec "$source_ip" \
+            "mkdir -p /root/.ssh && chmod 700 /root/.ssh \
+             && touch /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys \
+             && { grep -qxF '$pub' /root/.ssh/authorized_keys \
+                  || echo '$pub' >> /root/.ssh/authorized_keys; }" \
+            > "$key_log" 2>&1 \
+        && itf_guest_exec "$guest_ip" \
+            "ssh -o StrictHostKeyChecking=accept-new -o BatchMode=yes root@${source_ip} true" \
+            >> "$key_log" 2>&1; then
+        itf_step pass "root SSH key + host key: storage -> source" "pull host ready on $source_ip"
+    else
+        itf_step fail "root SSH key + host key: storage -> source" "see j26-keys.log"
+        return 1
+    fi
+
+    # The source must have an rsync to serve the pull; a server install can
+    # ship without one.  A guest with no route out fails here, by name.
+    local tool_log="$ITF_RUN_DIR/j26-source-tools.log"
+    if itf_guest_exec "$source_ip" \
+        'command -v rsync >/dev/null 2>&1 \
+         || { export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq \
+              rsync; }; \
+         rsync --version | head -n 1' > "$tool_log" 2>&1; then
+        itf_step pass "rsync on the source" "$(tail -n 1 "$tool_log")"
+    else
+        itf_step fail "rsync on the source" "see j26-source-tools.log"
+        return 1
+    fi
+    local storage_rsync
+    storage_rsync="$(itf_guest_exec "$guest_ip" 'rsync --version | head -n 1' 2>/dev/null)"
+    itf_step info "rsync generations" "source: $(tail -n 1 "$tool_log"); storage: $storage_rsync"
+
+    # ------------------------------------------------------------------
+    # Stage W: the source tree, the payload, and the mutator
+    # ------------------------------------------------------------------
+
+    local build_script="$ITF_RUN_DIR/j26-build-source.py"
+    cat > "$build_script" <<'PYEOF'
+#!/usr/bin/env python3
+"""Build a /home shaped like the production source: Brave's cache trees
+(hex-named files of a few KB, hundreds of thousands of them) inside an
+ordinary home tree."""
+import os
+import random
+import sys
+
+home, cache_n, code_n, other_n = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+rng = random.Random(26)
+BLOB = bytes(range(256)) * 256  # 64 KiB of fixed content, sliced per file
+
+
+def hex_name():
+    return "%016x_0" % rng.getrandbits(64)
+
+
+def brave_size():
+    """A browser cache entry's size: mostly a few KB, a few reach 64 KiB."""
+    roll = rng.random()
+    if roll < 0.80:
+        return rng.randint(0, 8192)
+    if roll < 0.95:
+        return rng.randint(8192, 32768)
+    return rng.randint(32768, 65536)
+
+
+def fill(path, count, size, hex_names):
+    os.makedirs(path, exist_ok=True)
+    for _ in range(count):
+        name = hex_name() if hex_names else "file-%016x" % rng.getrandbits(64)
+        with open(os.path.join(path, name), "wb") as fh:
+            fh.write(BLOB[: size()])
+
+
+brave = os.path.join(home, "${J26_HOME_OWNER}/.cache/BraveSoftware/Brave-Browser/Default")
+fill(os.path.join(brave, "Cache/Cache_Data"), cache_n, brave_size, True)
+fill(os.path.join(brave, "Code Cache/js"), code_n, lambda: rng.randint(0, 8192), True)
+for i in range(200):
+    fill(os.path.join(home, "${J26_HOME_OWNER}", "Documents", "tree-%03d" % i), other_n // 200,
+         lambda: rng.randint(0, 4096), False)
+print("built: %s cache files, %s code-cache files, %s other files" % (cache_n, code_n, other_n))
+PYEOF
+    local mutate_script="$ITF_RUN_DIR/j26-mutate.py"
+    cat > "$mutate_script" <<'PYEOF'
+#!/usr/bin/env python3
+"""Change the cache trees the way a running browser does — create, delete,
+overwrite — until a deadline or a stop file."""
+import os
+import random
+import sys
+import time
+
+home, seconds, stop_file, owner = sys.argv[1], float(sys.argv[2]), sys.argv[3], sys.argv[4]
+brave = os.path.join(home, owner, ".cache/BraveSoftware/Brave-Browser/Default")
+targets = [os.path.join(brave, "Cache/Cache_Data"), os.path.join(brave, "Code Cache/js")]
+rng = random.Random(2626)
+BLOB = bytes(range(256)) * 256
+names = {}
+
+
+def hex_name():
+    return "%016x_0" % rng.getrandbits(64)
+
+
+mutations = 0
+deadline = time.monotonic() + seconds
+for iteration in range(10**9):
+    if time.monotonic() >= deadline or os.path.exists(stop_file):
+        break
+    target = targets[iteration % len(targets)]
+    # Each target's name sample is refreshed once every 200 iterations (the
+    # first two iterations seed both targets).
+    if iteration % 200 < len(targets) or target not in names:
+        names[target] = os.listdir(target)
+    choice = rng.random()
+    if choice < 0.4 or not names[target]:
+        path = os.path.join(target, hex_name())
+        with open(path, "wb") as fh:
+            fh.write(BLOB[: rng.randint(0, 65536)])
+    else:
+        name = rng.choice(names[target])
+        try:
+            if choice < 0.8:
+                os.unlink(os.path.join(target, name))
+            else:
+                with open(os.path.join(target, name), "wb") as fh:
+                    fh.write(BLOB[: rng.randint(0, 65536)])
+        except OSError:
+            pass
+    mutations += 1
+    time.sleep(0.02)
+# The journey reads this line: a mutator that died early cannot pass as live.
+print("mutations: %d" % mutations, flush=True)
+PYEOF
+    local stage_log="$ITF_RUN_DIR/j26-source-tree.log"
+    itf_step_start "source tree + mutator staged" \
+        "Brave-shaped /home: $J26_CACHE_FILES + $J26_CODECACHE_FILES cache files," \
+        "$J26_HOME_FILES around them"
+    if _j26_put "$source_ip" build "$build_script" /root/j26-build-source.py \
+        && _j26_put "$source_ip" mutate "$mutate_script" /root/j26-mutate.py \
+        && itf_guest_exec "$source_ip" \
+            "timeout 1500 python3 /root/j26-build-source.py /home \
+                 $J26_CACHE_FILES $J26_CODECACHE_FILES $J26_HOME_FILES" \
+            > "$stage_log" 2>&1 \
+        && itf_guest_exec "$source_ip" \
+            "mkdir -p $J26_PAYLOAD_SRC \
+             && head -c $((J26_PAYLOAD_MIB * 1024 * 1024)) /dev/urandom \
+             > $J26_PAYLOAD_SRC/payload.bin \
+             && sha256sum $J26_PAYLOAD_SRC/payload.bin | cut -d' ' -f1" \
+            > "$ITF_RUN_DIR/j26-payload-sha.txt" 2>&1; then
+        itf_step pass "source tree + mutator staged" "$(tail -n 1 "$stage_log")"
+    else
+        itf_step fail "source tree + mutator staged" "see j26-source-tree.log"
+        return 1
+    fi
+    local payload_sha
+    payload_sha="$(tail -n 1 "$ITF_RUN_DIR/j26-payload-sha.txt")"
+
+    # ------------------------------------------------------------------
+    # Stage C: the product's footing in the storage guest — pinned state
+    # dir, pinned config (schema version from the staged tree), the two
+    # saved profiles, the destination dataset
+    # ------------------------------------------------------------------
+
+    local pdir="$ITF_RUN_DIR/j26-profiles" config="" cfgver=""
+    rm -rf "$pdir"
+    mkdir -p "$pdir"
+    _j26_profile j26-live-home backup "$J26_LIVE_RATE" \
+        "${source_ip}:/home/" "/${J26_DEST_DS}/home" "$pdir/j26-live-home.json" || return 1
+    _j26_profile j26-payload backup "$J26_CAP_RATE" \
+        "${source_ip}:${J26_PAYLOAD_SRC}/" "/${J26_DEST_DS}/payload" "$pdir/j26-payload.json" \
+        || return 1
+    itf_step_start "profiles + destination staged" \
+        "j26-live-home at $J26_LIVE_RATE, j26-payload at $J26_CAP_RATE -> $J26_DEST_DS"
+    cfgver="$(itf_guest_exec "$guest_ip" \
+        'cd /root/ZFSutilities && python3 -c "import sys; sys.path.insert(0, \"python\"); '\
+'import config_migrations; print(config_migrations.CONFIG_VERSION)"' \
+        2>/dev/null | tail -n 1)"
+    if [[ ! "$cfgver" =~ ^[0-9]+$ ]]; then
+        itf_step fail "profiles + destination staged" \
+            "could not read the staged tree's CONFIG_VERSION"
+        return 1
+    fi
+    config="$ITF_RUN_DIR/j26-config.json"
+    python3 - "$config" "$cfgver" <<'PYEOF'
+import json
+import sys
+
+cfg = {
+    "config_version": int(sys.argv[2]),
+    "pools": [{"name": p, "offsite_candidate": p == "zfstest3"}
+              for p in ("zfstest1", "zfstest2", "zfstest3")],
+    "retention": {"default": []},
+}
+with open(sys.argv[1], "w") as fh:
+    json.dump(cfg, fh, indent=1)
+PYEOF
+    local env_script="$ITF_RUN_DIR/j26-env.sh"
+    cat > "$env_script" <<EOF
+# Sourced by every product invocation j26 makes: the product's state and
+# config live under the journey's own names, never the operator's.
+export ZFSUTILITIES_STATE_DIR=$J26_STATE_DIR
+cd /root/ZFSutilities
+EOF
+    local cfg_log="$ITF_RUN_DIR/j26-config-stage.log"
+    if ! itf_guest_exec "$guest_ip" "mkdir -p $J26_STATE_DIR/profiles" > "$cfg_log" 2>&1; then
+        itf_step fail "profiles + destination staged" "$J26_STATE_DIR could not be created"
+        return 1
+    fi
+    _j26_put "$guest_ip" config "$config" "$J26_STATE_DIR/config.json" || return 1
+    _j26_put "$guest_ip" live "$pdir/j26-live-home.json" \
+        "$J26_STATE_DIR/profiles/j26-live-home.json" || return 1
+    _j26_put "$guest_ip" payload "$pdir/j26-payload.json" \
+        "$J26_STATE_DIR/profiles/j26-payload.json" || return 1
+    _j26_put "$guest_ip" env "$env_script" /root/j26-env.sh || return 1
+    if itf_guest_exec "$guest_ip" "zfs create -p $J26_DEST_DS" >> "$cfg_log" 2>&1; then
+        itf_step pass "profiles + destination staged" \
+            "config schema v$cfgver; $J26_DEST_DS created"
+    else
+        itf_step fail "profiles + destination staged" "see j26-config-stage.log"
+        return 1
+    fi
+
+    # "Yesterday's" copy: the destination starts as a full copy of the
+    # source, the way a daily pull finds it — so the live leg has real
+    # new files and real deletions to apply.
+    local seed_log="$ITF_RUN_DIR/j26-seed.log"
+    itf_step_start "seed copy" "plain unlimited pull of /home (yesterday's copy)"
+    if itf_guest_exec "$guest_ip" \
+        "mkdir -p /$J26_DEST_DS/home \
+         && timeout 1200 rsync -a --delete root@${source_ip}:/home/ /$J26_DEST_DS/home/" \
+        > "$seed_log" 2>&1; then
+        itf_step pass "seed copy" "/$J26_DEST_DS/home"
+    else
+        itf_step fail "seed copy" "see j26-seed.log"
+        return 1
+    fi
+
+    # ------------------------------------------------------------------
+    # Leg 1: live source, paced pull through a saved profile
+    # ------------------------------------------------------------------
+
+    # The source churns before the pull (a mass deletion, as the
+    # production pull met in Code Cache/js) and keeps churning throughout.
+    itf_guest_exec "$source_ip" \
+        "cd /home/$J26_HOME_OWNER/.cache/BraveSoftware/Brave-Browser/Default/Cache/Cache_Data \
+         && ls | head -n $J26_PRE_DELETE | xargs -r rm -f" > /dev/null 2>&1
+    itf_guest_exec "$source_ip" \
+        "rm -f /root/j26-mutate.stop; \
+         nohup setsid python3 /root/j26-mutate.py /home $J26_MUTATE_SECONDS /root/j26-mutate.stop \
+         $J26_HOME_OWNER > /root/j26-mutate.log 2>&1 < /dev/null &" > /dev/null 2>&1
+    local live_log="$ITF_RUN_DIR/j26-live-run.log" live_rc=0
+    itf_step_start "leg 1: paced pull of a live /home" \
+        "profile j26-live-home at $J26_LIVE_RATE, mutator running;" \
+        "rc 0, or 24 (source files vanished)"
+    if itf_guest_exec "$guest_ip" \
+        "source /root/j26-env.sh && timeout 1500 python3 python/profile_runner.py \
+         run j26-live-home --ignore-schedule" \
+        > "$live_log" 2>&1; then
+        live_rc=0
+    else
+        live_rc=$?
+    fi
+    # 24 is rsync's "source files vanished": a source that deletes files
+    # while it is read produces it, and the product reports it as the
+    # non-fatal warning "Source files vanished during transfer".  Every
+    # other rc fails the leg.
+    if [[ "$live_rc" -eq 0 || "$live_rc" -eq 24 ]]; then
+        itf_step pass "leg 1: paced pull of a live /home" "rc=$live_rc"
+    else
+        itf_step fail "leg 1: paced pull of a live /home" \
+            "rc=$live_rc — see j26-live-run.log"
+        itf_artifact "j26-live-run" "$live_log"
+        # The mutator is a background actor of this leg: stop it on the way out.
+        itf_guest_exec "$source_ip" "touch /root/j26-mutate.stop" > /dev/null 2>&1 || true
+        return 1
+    fi
+    # The mutator is time-bounded anyway; stop it by its stop file and give
+    # it a moment to print its count.  Its last line counts its operations,
+    # and a traceback means it died early — a dead mutator is not a live
+    # source, so the leg cannot pass on it.
+    itf_guest_exec "$source_ip" \
+        "touch /root/j26-mutate.stop; for _ in 1 2 3 4 5; do pgrep -f '[j]26-mutate.py' >/dev/null \
+         || break; sleep 1; done; true" \
+        > /dev/null 2>&1
+    local mutate_log="$ITF_RUN_DIR/j26-mutate-guest.log"
+    itf_guest_get "$source_ip" /root/j26-mutate.log "$mutate_log" > /dev/null 2>&1 || true
+    local mutations=""
+    mutations="$(sed -n 's/^mutations: \([0-9]\+\)$/\1/p' "$mutate_log" 2>/dev/null | tail -n 1)"
+    itf_step_start "leg 1: the source changed throughout the pull" \
+        "mutator operations >= $J26_MIN_MUTATIONS, no traceback"
+    if [[ "$mutations" =~ ^[0-9]+$ ]] && (( mutations >= J26_MIN_MUTATIONS )) \
+        && ! grep -q "Traceback" "$mutate_log"; then
+        itf_step pass "leg 1: the source changed throughout the pull" "$mutations operations"
+    else
+        itf_step fail "leg 1: the source changed throughout the pull" \
+            "operations: ${mutations:-none reported} — see j26-mutate-guest.log"
+        itf_artifact "j26-mutate" "$mutate_log"
+        return 1
+    fi
+
+    # The pull ran on the paced transport, and the transport said nothing:
+    # its processes speak only when they fail.
+    local session_log="" session_name
+    session_name="$(itf_guest_exec "$guest_ip" \
+        'ls -1t /var/log/zfsutilities/sessions/*_backup_profile-j26-live-home.log 2>/dev/null '\
+'| head -n 1' \
+        2>/dev/null | tail -n 1)"
+    if [[ -n "$session_name" ]]; then
+        session_log="$ITF_RUN_DIR/j26-live-session.log"
+        itf_guest_get "$guest_ip" "$session_name" "$session_log" > /dev/null 2>&1 || true
+    fi
+    itf_artifact "j26-live-run" "$live_log"
+    [[ -n "$session_log" ]] && itf_artifact "j26-live-session" "$session_log"
+    local transport_log="$ITF_RUN_DIR/j26-live-transport.log"
+    itf_step_start "leg 1: the pull ran on the paced transport" \
+        "session log names the helper; no transport line, no broken pipe, no closed stream"
+    # The command echo (DEBUG: bash -c) carries the wrapper's own search for
+    # the transport's lines, so the silence check reads everything else.  A
+    # transport that died leaves its own line or rsync's fallout — the
+    # broken pipe, the socket error, the stream that closed early.
+    if [[ -n "$session_log" ]] \
+        && grep -q -- '--rsh=.*rsync-paced-rsh' "$session_log" > "$transport_log" 2>&1 \
+        && ! grep -hvE 'DEBUG: bash -c' "$session_log" "$live_log" \
+            | grep -E 'pace_stream: |rsync-paced-rsh: |paced transport failed|error in socket IO|'\
+'connection unexpectedly closed|write error: Broken pipe|error in rsync protocol data stream' \
+            >> "$transport_log"; then
+        itf_step pass "leg 1: the pull ran on the paced transport" \
+            "helper named in the session log; no transport failure line outside the command echo"
+    else
+        itf_step fail "leg 1: the pull ran on the paced transport" \
+            "see j26-live-transport.log / j26-live-session.log"
+        return 1
+    fi
+
+    # ------------------------------------------------------------------
+    # Leg 2: paused receiver + cap — one run of the payload profile
+    # ------------------------------------------------------------------
+
+    # The receiver is stopped mid-file once bytes have landed under the
+    # destination (rsync writes a temporary name first).  Only the client
+    # matches: the server side of this pull runs on the source guest.
+    local pause_script="$ITF_RUN_DIR/j26-paused-run.sh"
+    cat > "$pause_script" <<EOF
+#!/bin/bash
+# usage: j26-paused-run.sh <hold-seconds>
+set -u
+source /root/j26-env.sh
+start=\$(date +%s.%N)
+timeout 600 python3 python/profile_runner.py run j26-payload --ignore-schedule \\
+    > /root/j26-payload-run.log 2>&1 &
+runner=\$!
+for _ in \$(seq 1 600); do
+    size=\$(find /$J26_DEST_DS/payload -type f -printf '%s\\n' 2>/dev/null | head -n 1)
+    [[ -n "\$size" && "\$size" -gt 0 ]] && break
+    kill -0 "\$runner" 2>/dev/null || break
+    sleep 0.05
+done
+pkill -STOP -f '^rsync --delete --progress -rav --rsh=' \\
+    || { echo "no receiving rsync to freeze: the command shape changed"; exit 3; }
+sleep "\$1"
+pkill -CONT -f '^rsync --delete --progress -rav --rsh='
+wait "\$runner"
+rc=\$?
+end=\$(date +%s.%N)
+echo "rc=\$rc elapsed=\$(awk -v a="\$start" -v b="\$end" 'BEGIN { printf "%.2f", b - a }')"
+exit "\$rc"
+EOF
+    local pause_log="$ITF_RUN_DIR/j26-paused-run.log"
+    local minimum=0
+    minimum="$(awk -v mib="$J26_PAYLOAD_MIB" -v rate="${J26_CAP_RATE%M}" \
+        'BEGIN { printf "%.1f", (mib - 2 * rate / 25) / rate }')"
+    itf_step_start "leg 2: paused receiver + cap" \
+        "$J26_PAYLOAD_MIB MiB at $J26_CAP_RATE (>= ${minimum}s)," \
+        "receiver held ${J26_PAUSE_SECONDS}s"
+    if _j26_put "$guest_ip" paused "$pause_script" /root/j26-paused-run.sh \
+        && itf_guest_exec "$guest_ip" \
+            "chmod +x /root/j26-paused-run.sh && /root/j26-paused-run.sh $J26_PAUSE_SECONDS" \
+            > "$pause_log" 2>&1; then
+        local elapsed
+        elapsed="$(sed -n 's/^rc=\([0-9]*\) elapsed=\([0-9.]*\)$/\2/p' "$pause_log" | tail -n 1)"
+        local copy_sha
+        copy_sha="$(itf_guest_exec "$guest_ip" \
+            "sha256sum /$J26_DEST_DS/payload/payload.bin | cut -d' ' -f1" 2>/dev/null | tail -n 1)"
+        itf_artifact "j26-paused-run" "$pause_log"
+        itf_guest_get "$guest_ip" /root/j26-payload-run.log "$ITF_RUN_DIR/j26-payload-run.log" \
+            > /dev/null 2>&1 || true
+        if [[ "$copy_sha" == "$payload_sha" ]] \
+            && awk -v e="$elapsed" -v m="$minimum" 'BEGIN { exit !(e >= m) }'; then
+            itf_step pass "leg 2: paused receiver + cap" \
+                "rc=0, ${elapsed}s, copy identical"
+        else
+            itf_step fail "leg 2: paused receiver + cap" \
+                "copy identical: $([[ "$copy_sha" == "$payload_sha" ]] && echo yes || echo no);" \
+                "${elapsed}s (minimum ${minimum}s)"
+            return 1
+        fi
+    else
+        itf_step fail "leg 2: paused receiver + cap" "see j26-paused-run.log"
+        itf_artifact "j26-paused-run" "$pause_log"
+        return 1
+    fi
+
+    # ------------------------------------------------------------------
+    # Teardown: the journey leaves nothing behind in the pools it borrowed
+    # ------------------------------------------------------------------
+
+    itf_guest_exec "$source_ip" \
+        "touch /root/j26-mutate.stop; rm -rf $J26_PAYLOAD_SRC" > /dev/null 2>&1 || true
+    local residue_log="$ITF_RUN_DIR/j26-residue.log"
+    itf_guest_exec "$guest_ip" "zfs destroy -r $J26_DEST_DS" > "$residue_log" 2>&1
+    if itf_guest_exec "$guest_ip" "zfs list -H -o name -r $J26_DEST_DS" >> "$residue_log" 2>&1; then
+        itf_step fail "pool residue check" "$J26_DEST_DS survived the teardown"
+        return 1
+    fi
+    itf_step pass "pool residue check" "$J26_DEST_DS destroyed"
+
+    itf_step info "journey stage reached" \
+        "paced pull over real ssh green: live source, paused receiver, cap"
+    return 0
+}

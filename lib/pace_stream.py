@@ -16,6 +16,14 @@ directions of an rsync transport. Semantics:
   * Transparent relay: a read forwards what has arrived as soon as it arrives
     — it is never held back to fill a chunk — so the pacer can sit inside a
     request/response stream such as rsync's without stalling the protocol.
+  * Non-blocking descriptors are waited out, never failed. rsync hands its
+    remote shell a NON-BLOCKING stdout (its own comment: ssh relies on that),
+    so the stdout-side pacer lib/rsync-paced-rsh splices in inherits one. A
+    receiver that stops reading for a moment — busy with the filesystem, as
+    a /home full of live browser cache keeps it — makes the pacer's next
+    write "would block": the pacer waits for room and resumes where it
+    stopped. (Until 2026-12-01 it treated that as an error and exited, and
+    the pull went down with it.)
 
 This replaces `pv -q -L`, which enforces only a long-run average: after every
 downstream stall pv spends its accumulated deficit in bursts far above the cap
@@ -32,6 +40,8 @@ bytes/s. A rate of zero is refused: pacing divides by the rate, so zero
 cannot be paced.
 """
 
+import os
+import selectors
 import signal
 import sys
 import time
@@ -60,6 +70,16 @@ READ_UNIT = 64 * 1024
 # chunk's 40 ms budget this keeps the two-chunk burst bound for every rate
 # below ~6 GiB/s (one chunk below ~3 GiB/s).
 MIN_SLEEP = 0.005
+
+# A wait for a non-blocking descriptor to become ready is sliced, so no
+# single wait runs for good. A peer that went away makes the descriptor
+# ready, and the read or write that follows raises. A peer that stays
+# connected but silent is the one case nothing else ends, so the wait is
+# bounded: past MAX_IDLE seconds without a ready descriptor the pacer fails
+# (its line reaches the step's failure tail) instead of waiting forever.
+# The bound is env-overridable for tests and for sources known to pause long.
+WAIT_SLICE = 30.0
+MAX_IDLE = float(os.environ.get("PACE_STREAM_MAX_IDLE_SECONDS", "3600"))
 
 # Injectable for tests (dependency-injection style used elsewhere in python/).
 _monotonic = time.monotonic
@@ -94,24 +114,95 @@ def chunk_size_for(rate):
     return max(MIN_CHUNK, min(rate // CHUNKS_PER_SECOND, MAX_CHUNK))
 
 
+def _fileno_of(obj):
+    """The object's descriptor, or None when it has none."""
+    try:
+        return obj.fileno()
+    except (AttributeError, OSError):
+        return None
+
+
+def _wait_ready(fd, event):
+    """Wait until *fd* can satisfy *event* (a selectors EVENT_* constant).
+
+    Raises OSError when the descriptor stays unready for MAX_IDLE seconds.
+    """
+    with selectors.DefaultSelector() as selector:
+        selector.register(fd, event)
+        waited = 0.0
+        while not selector.select(WAIT_SLICE):
+            waited += WAIT_SLICE
+            if waited >= MAX_IDLE:
+                raise OSError(
+                    f"no progress for {int(MAX_IDLE)}s: descriptor {fd} never became ready"
+                )
+
+
+def _read_piece(src, size):
+    """Read up to *size* bytes from *src*, waiting out a would-block.
+
+    A non-blocking source that has nothing yet is not at EOF: the read
+    waits for the source instead of raising. Only a real end of stream
+    returns b"".
+    """
+    read = src.read1 if hasattr(src, "read1") else src.read
+    fd = _fileno_of(src)
+    while True:
+        try:
+            data = read(size)
+        except BlockingIOError:
+            if fd is None:
+                raise
+            _wait_ready(fd, selectors.EVENT_READ)
+            continue
+        if data is None and fd is not None:
+            # A raw non-blocking read reports "nothing yet" this way.
+            _wait_ready(fd, selectors.EVENT_READ)
+            continue
+        return data
+
+
+def _write_piece(out, data):
+    """Write all of *data* to *out*, waiting out a would-block.
+
+    A real output — pipe, socket, file — is written through its
+    descriptor, because a buffered writer is ambiguous on a non-blocking
+    "would block": a write() that raises may or may not have kept its
+    bytes, so no retry can be exact (measured both ways). At the
+    descriptor every write reports what it took, and the next one resumes
+    there. An object without a descriptor (an in-memory sink) takes
+    write() and flush().
+    """
+    fd = _fileno_of(out)
+    if fd is None:
+        out.write(data)
+        out.flush()
+        return
+    view = memoryview(data)
+    while view:
+        try:
+            view = view[os.write(fd, view) :]
+        except BlockingIOError:
+            _wait_ready(fd, selectors.EVENT_WRITE)
+
+
 def paced_copy(src, out, rate):
     """Copy src to out, never exceeding rate beyond two chunk budgets.
 
     A transparent relay: each read forwards what has arrived, at most
     READ_UNIT, and is charged its own byte count, so a request/response
     stream is never held back waiting for a full chunk. The chunk stays the
-    pacing quantum — the forfeit window and the burst bound.
+    pacing quantum — the forfeit window and the burst bound. Either side
+    may be non-blocking; a would-block waits, it never ends the stream.
     """
     chunk = chunk_size_for(rate)
     budget = chunk / rate
-    read = src.read1 if hasattr(src, "read1") else src.read
     deadline = _monotonic()
     while True:
-        data = read(min(chunk, READ_UNIT))
+        data = _read_piece(src, min(chunk, READ_UNIT))
         if not data:
             break
-        out.write(data)
-        out.flush()
+        _write_piece(out, data)
         deadline += len(data) / rate
         lead = deadline - _monotonic()
         if lead >= MIN_SLEEP:

@@ -734,7 +734,10 @@ zfs_migrate_dataset_pin() {
 # it by reading $2 back. $3 is the bare snapshot name, $4 the byte size.
 zfs_migrate_dataset_copy_volume() {
     local src="$1" dest="$2" snap="$3" size="$4"
-    local snapdev_prev src_dev dest_dev _activity_rate
+    local snapdev_prev src_dev dest_dev
+    # The caller's rate is a global; read it before the local below shadows
+    # it (a bare `local` starts unset, it does not copy the global's value).
+    local _activity_rate="${transfer_rate_limit:-}"
     local transfer_rate_limit
     snapdev_prev=$(migrate_dataset_prop "$src" snapdev)
     [[ -n "$snapdev_prev" ]] || snapdev_prev="hidden"
@@ -759,7 +762,6 @@ zfs_migrate_dataset_copy_volume() {
     fi
     # The copy reads the source pool and writes the copy's pool, so both
     # enclosures' caps apply (the archive-engine rate resolver).
-    _activity_rate="${transfer_rate_limit:-}"
     transfer_rate_limit=$(archive_resolve_rate "$src" "$dest" "$_activity_rate")
     if ! archive_copy_devices "$src_dev" "$dest_dev" migrate_dataset_copy_hash "$size"; then
         log_msg "FATAL: The copy of $src onto $dest failed."
@@ -892,7 +894,9 @@ zfs_migrate_send" || rc=$?
 
 # Capture the source's snapshot holds for the kept replica on a holding
 # pool: hold tags never travel in a stream, and the replica carries the
-# snapshots under its own name, so each snapshot name is re-pointed.
+# snapshots under its own name, so each snapshot name is re-pointed. The
+# source-named capture is kept beside it: if the original cannot be removed
+# after its holds were released, they are put back from that file.
 migrate_dataset_capture_holds() {
     local raw
     migrate_dataset_holds_file="$(migrate_dataset_state_file "$sourcefs")"
@@ -902,8 +906,15 @@ migrate_dataset_capture_holds() {
     awk -v from="$1@" -v to="$2@" 'index($0, from) == 1 {
         print to substr($0, length(from) + 1); next
     } { print }' "$raw" > "$migrate_dataset_holds_file"
-    rm -f "$raw"
     migrate_dataset_state_set holds_file "$migrate_dataset_holds_file"
+    migrate_dataset_state_set holds_file_source "$raw"
+}
+
+# Remove both holds files of a finished migration (the state file keeps
+# their names until its own removal).
+migrate_dataset_remove_holds_files() {
+    rm -f "$(migrate_dataset_state_get holds_file)" 2>/dev/null || true
+    rm -f "$(migrate_dataset_state_get holds_file_source)" 2>/dev/null || true
 }
 
 # Remove what a failed build created; the original keeps its data.
@@ -920,7 +931,7 @@ zfs_migrate_dataset_build_failed() {
         zfs set "snapdev=$snapdev_prev" "$sourcefs" 2>/dev/null || true
     fi
     copy_mount=$(migrate_dataset_state_get copy_mount)
-    rm -f "$(migrate_dataset_state_get holds_file)" 2>/dev/null || true
+    migrate_dataset_remove_holds_files
     migrate_dataset_state_remove
     rm -rf "${copy_mount:-}" 2>/dev/null || true
     zfs destroy "$sourcefs@$snapname" 2>/dev/null || true
@@ -1324,14 +1335,16 @@ zfs_migrate_dataset_resume_tail() {
 zfs_migrate_dataset_finish_rebuild() {
     local kind snap="$snapname"
     kind=$(migrate_dataset_state_get kind)
-    if ! migrate_dataset_exists "$sourcefs" || ! migrate_dataset_exists "$sourcefs@$snap-staged"; then
+    if ! migrate_dataset_exists "$sourcefs" \
+        || ! migrate_dataset_exists "$sourcefs@$snap-staged"; then
         migrate_dataset_replicate "$destfs" "$sourcefs" "$snap-staged" || {
             migrate_dataset_replicate_failed "The copy-back of $sourcefs" "$?"
             log_msg "WARN: The staging copy $destfs is intact; re-run to continue."
             return 2
         }
     fi
-    zfs destroy "$sourcefs@$snap-staged" 2>/dev/null || true
+    zfs destroy "$sourcefs@$snap-staged" 2>/dev/null \
+        || log_msg "WARN: Could not remove $sourcefs@$snap-staged (held?)."
     migrate_dataset_state_set phase swapped
     zfs_migrate_dataset_finish_rebuild_tail "$kind"
 }
@@ -1369,7 +1382,7 @@ zfs_migrate_dataset_finish_rebuild_tail() {
     if [[ "$policy" == "keep" ]]; then
         reapplyholds_apply "$keptfs" "$(migrate_dataset_state_get holds_file)" N Y
     fi
-    rm -f "$(migrate_dataset_state_get holds_file)" 2>/dev/null || true
+    migrate_dataset_remove_holds_files
     # The staging copy is redundant now; the namespace levels go when empty.
     if migrate_dataset_exists "$destfs"; then
         zfs destroy -r "$destfs" \
@@ -1448,9 +1461,12 @@ zfs_migrate_dataset_rebuild() {
         reapplyholds_release "$sourcefs" N Y
     fi
     if ! zfs destroy -r "$sourcefs"; then
-        log_msg "FATAL: Could not remove $sourcefs — nothing was changed."
+        log_msg "FATAL: Could not remove $sourcefs — it is kept, and the copy stays."
         if [[ "$policy" == "keep" ]]; then
-            reapplyholds_apply "$sourcefs" "$(migrate_dataset_state_get holds_file)" N Y
+            # The holds released above go back onto the original (the file
+            # kept under its name, not the replica's re-pointed one).
+            reapplyholds_apply "$sourcefs" \
+                "$(migrate_dataset_state_get holds_file_source)" N Y
         fi
         zfs mount "$sourcefs" 2>/dev/null || true
         migrate_dataset_iscsi_reattach "$sourcefs"
@@ -1470,7 +1486,7 @@ zfs_migrate_dataset_rebuild() {
 # filesystem unmounted) is undone. Refused once the original was removed —
 # the copy is then the data — and when no complete copy would remain.
 zfs_migrate_dataset_discard() {
-    local snapdev_prev holds_file copy_mount phase kept_remains=0
+    local snapdev_prev copy_mount phase kept_remains=0
     migrate_dataset_validate || return 1
     phase=$(migrate_dataset_state_get phase)
     if [[ "$phase" == "source_removed" || "$phase" == "swapped" ]]; then
@@ -1487,8 +1503,10 @@ zfs_migrate_dataset_discard() {
             "— finish or roll back instead of discarding."
         return 1
     fi
-    migrate_dataset_lock x "$destfs" "$keptfs" || return 1
+    # The source first, like every other action: a discard racing a swap
+    # then conflicts at once instead of each waiting on the other.
     migrate_dataset_lock w "$sourcefs" || return 1
+    migrate_dataset_lock x "$destfs" "$keptfs" || return 1
     log_msg "INFO: Discarding the copy $destfs and $sourcefs@$snapname."
     zfs unmount "$destfs" 2>/dev/null || true
     if migrate_dataset_exists "$destfs"; then
@@ -1505,7 +1523,6 @@ zfs_migrate_dataset_discard() {
             || log_msg "WARN: Could not remove $sourcefs@$snapname (held?)."
     fi
     snapdev_prev=$(migrate_dataset_state_get snapdev_prev)
-    holds_file=$(migrate_dataset_state_get holds_file)
     copy_mount=$(migrate_dataset_state_get copy_mount)
     if [[ -n "$snapdev_prev" ]] && migrate_dataset_exists "$sourcefs" \
             && [[ "$(migrate_dataset_prop "$sourcefs" snapdev)" == "visible" ]]; then
@@ -1518,7 +1535,7 @@ zfs_migrate_dataset_discard() {
         fi
         migrate_dataset_iscsi_reattach "$sourcefs"
     fi
-    rm -f "${holds_file:-}" 2>/dev/null || true
+    migrate_dataset_remove_holds_files
     rm -rf "${copy_mount:-}" 2>/dev/null || true
     migrate_dataset_state_remove
     log_msg "INFO: ✓ Discarded; $sourcefs is unchanged."
@@ -1548,7 +1565,7 @@ zfs_migrate_dataset_rollback() {
     else
         zfs_migrate_dataset_rollback_holding "$kind" || return $?
     fi
-    rm -f "$(migrate_dataset_state_get holds_file)" 2>/dev/null || true
+    migrate_dataset_remove_holds_files
     migrate_dataset_state_remove
     return 0
 }
@@ -1562,10 +1579,19 @@ zfs_migrate_dataset_rollback_in_place() {
         if [[ "$kind" == "filesystem" ]] \
                 && [[ "$(migrate_dataset_prop "$sourcefs" mounted)" == "yes" ]]; then
             zfs unmount "$sourcefs" \
-                || { migrate_dataset_iscsi_reattach "$sourcefs"; return 1; }
+                || {
+                    log_msg "FATAL: Could not unmount $sourcefs — re-run to roll back."
+                    migrate_dataset_iscsi_reattach "$sourcefs"
+                    return 1
+                }
         fi
         zfs destroy -r "$sourcefs" \
-            || { migrate_dataset_iscsi_reattach "$sourcefs"; return 1; }
+            || {
+                log_msg "FATAL: Could not remove $sourcefs — the kept copy is intact; re-run."
+                [[ "$kind" != "filesystem" ]] || zfs mount "$sourcefs" 2>/dev/null || true
+                migrate_dataset_iscsi_reattach "$sourcefs"
+                return 1
+            }
     fi
     zfs rename "$keptfs" "$sourcefs" || {
         log_msg "FATAL: Could not rename $keptfs back to $sourcefs."
@@ -1598,10 +1624,19 @@ zfs_migrate_dataset_rollback_holding() {
         if [[ "$kind" == "filesystem" ]] \
                 && [[ "$(migrate_dataset_prop "$sourcefs" mounted)" == "yes" ]]; then
             zfs unmount "$sourcefs" \
-                || { migrate_dataset_iscsi_reattach "$sourcefs"; return 1; }
+                || {
+                    log_msg "FATAL: Could not unmount $sourcefs — re-run to roll back."
+                    migrate_dataset_iscsi_reattach "$sourcefs"
+                    return 1
+                }
         fi
         zfs destroy -r "$sourcefs" \
-            || { migrate_dataset_iscsi_reattach "$sourcefs"; return 1; }
+            || {
+                log_msg "FATAL: Could not remove $sourcefs — the kept copy is intact; re-run."
+                [[ "$kind" != "filesystem" ]] || zfs mount "$sourcefs" 2>/dev/null || true
+                migrate_dataset_iscsi_reattach "$sourcefs"
+                return 1
+            }
     fi
     migrate_dataset_replicate "$keptfs" "$sourcefs" "$snapname" || {
         migrate_dataset_replicate_failed "Sending $keptfs back to $sourcefs" "$?"

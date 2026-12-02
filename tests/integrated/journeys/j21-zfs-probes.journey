@@ -35,7 +35,7 @@
 #       (prompt on 2.2.2) — the manifest replay's set+load converges it
 #
 # The Migrate dialog's dataset-scope engine (bin/zfs-migrate-dataset)
-# rests on four more behaviors, measured the same way (added
+# rests on five more behaviors, measured the same way (added
 # 2026-11-30):
 #
 #   p8  zvol snapshot device               hidden by default; visible
@@ -103,9 +103,9 @@ journey_main() {
     local gname="j21"
     local profile="${ITF_JOURNEY_TEMPLATE:-storage}"
     # The resolver's third field (installed|bare) is not this journey's concern.
-    local placement template base
-    placement="$(itf_journey_profile_placement "$profile")" || return 1
-    read -r template base _ <<< "$placement"
+    local template base
+    itf_journey_profile_placement "$profile" > /dev/null || return 1
+    read -r template base _ <<< "$ITF_PROFILE_PLACEMENT"
     itf_step info "journey start" \
         "j21 ZFS probes; profile=$profile template=$template base=$base"
 

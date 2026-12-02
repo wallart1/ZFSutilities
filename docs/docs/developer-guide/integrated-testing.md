@@ -218,6 +218,37 @@ guest ssh/scp traffic uses `StrictHostKeyChecking=no` with a throwaway
 known-hosts file. A fresh guest at a previously used address presents a
 *different* host key, which `accept-new` rejects as a mismatch.
 
+## Paced rsync pull over real ssh (j26)
+
+The **j26-paced-pull-live-source** journey covers the one leg of the paced
+rsync transport the real-rsync suite cannot reach: `ssh`, a second host, a
+ZFS destination, and a source that changes while it is read.
+
+The leg matters because rsync starts its remote shell with a non-blocking
+stdout, and `lib/rsync-paced-rsh` hands that stdout to a pacer. A pacer that
+fails on a would-block passes every local-transport check and still drops a
+real pull the first time its receiver pauses. The unit suite covers the
+would-block on a pipe; the journey proves the wait on the real transport.
+
+The lab clones the storage baseline and the ubuntu baseline side by side.
+The storage guest runs today's tree and pulls from the source guest through
+a saved backup profile. Two legs run:
+
+- **Live source.** A `/home` shaped like the production one (Brave's cache
+  trees, hundreds of thousands of tiny files) is pulled at `150M` while a
+  mutator creates, deletes and overwrites cache files. The pull must finish
+  rc=0 on the paced transport, or with rsync's rc=24 when the source deleted
+  files mid-transfer (the product reports that as a non-fatal warning). The
+  transport must stay silent, and the mutator's own operation count must
+  prove the source kept changing.
+- **Paused receiver and cap.** A payload is pulled at `20M` with the
+  receiving rsync stopped mid-file. The copy must be byte-identical, and the
+  run must take at least as long as its rate allows.
+
+The tree's sizes and the legs' timing are environment knobs
+(`ITF_J26_*`, defaults in the journey file). Lower them for a quick smoke
+pass; the defaults match the production tree's order of magnitude.
+
 ## GUI payload e2e matrix
 
 The GUI does its work by building bash payloads (`python/offsite_runner.py`,

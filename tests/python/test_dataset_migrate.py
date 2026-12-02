@@ -42,7 +42,7 @@ from test_support import normalize_repo_root
 from zfs_repository import build_dataset_migrate_command
 
 _NOTHING_TO_CHANGE = (
-    "Automatic finds nothing to change: pick a dataset profile, or choose "
+    "Nothing to change on the ticked datasets: pick a dataset profile, or choose "
     "Rewrite data to repack the data at its current block size"
 )
 
@@ -237,6 +237,36 @@ class TestPlan(unittest.TestCase):
     def test_match_origin_with_automatic_has_nothing_to_do(self):
         plan = _plan([_volume()], [SRC], profile=None, profile_name="Match origin dataset")
         self.assertEqual(plan.problems, (_NOTHING_TO_CHANGE,))
+
+    def test_properties_only_with_nothing_to_set_is_refused(self):
+        # A run that would neither rewrite nor set anything is not offered.
+        plan = _plan(
+            [_volume()],
+            [SRC],
+            profile=None,
+            profile_name="Match origin dataset",
+            method=METHOD_PROPERTIES,
+        )
+        self.assertEqual(plan.problems, (_NOTHING_TO_CHANGE,))
+
+    def test_holding_space_needs_the_largest_copy_not_their_sum(self):
+        # Copies are built one at a time and discarded after the swap, so two
+        # 10 GiB datasets fit a holding pool with 11 GiB free.
+        other = _volume("pool1/proxmox/vm-101-disk-0")
+        free = {"tank": 0, "hold": 11 * GB}
+        plan = _plan(
+            [_volume(), other], [SRC], route=ROUTE_HOLDING, holding_pool="hold", pool_free=free
+        )
+        self.assertEqual(plan.problems, ())
+        plan = _plan(
+            [_volume(), other],
+            [SRC],
+            route=ROUTE_HOLDING,
+            holding_pool="hold",
+            old_policy=OLD_KEEP,
+            pool_free=free,
+        )
+        self.assertTrue(any("copies and replicas" in p for p in plan.problems))
 
     def test_keep_names_the_kept_copy(self):
         plan = _plan([_volume()], [SRC], old_policy=OLD_KEEP)

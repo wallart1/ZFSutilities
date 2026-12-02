@@ -281,7 +281,8 @@ function log_msg {
         # evaluated: if the log file vanished (e.g. the uninstaller just
         # removed the log dir), bash reports the failed >> open to the
         # then-current stderr, escaping a trailing 2>/dev/null.
-        echo -e "${_ts} [${_log_host}]  ${long_full}" 2>/dev/null >> "${ZFSUTILITIES_LOG_FILE}" || true
+        echo -e "${_ts} [${_log_host}]  ${long_full}" \
+            2>/dev/null >> "${ZFSUTILITIES_LOG_FILE}" || true
     fi
 }
 

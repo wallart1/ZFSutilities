@@ -291,6 +291,69 @@ class TestDiagnoseDatasetBusy(unittest.TestCase):
         self.assertEqual(targetcli_calls[0], ["targetcli", "/backstores/block", "ls"])
         repo.get_property.assert_not_called()
 
+    def test_scan_cache_keeps_each_vms_answer_under_its_own_vmid(self):
+        """A running VM's zvol is a holder through the cache; a same-named copy is not."""
+        import tempfile
+        from unittest.mock import MagicMock, patch
+
+        with tempfile.NamedTemporaryFile("w", delete=False) as cfg:
+            cfg.write("zfspool: live-zfs\n\tpool tank/proxmox\n")
+            cfg_path = cfg.name
+        self.addCleanup(os.unlink, cfg_path)
+
+        live = "tank/proxmox/vm-105-disk-0"
+        copy = "tank/backups/vm-105-disk-0"
+        rows = [
+            {
+                "name": name,
+                "ds_type": "volume",
+                "mounted": "-",
+                "mountpoint": "-",
+                "sharenfs": "-",
+                "sharesmb": "-",
+            }
+            for name in (copy, live)
+        ]
+        repo = MagicMock()
+        repo.list_export_dataset_props.return_value = rows
+        qm_calls = []
+
+        def handle_qm(cmd, _kw, text):
+            qm_calls.append(cmd)
+            return self._make_completed(text)
+
+        with (
+            mock_subprocess() as ms,
+            patch.object(
+                gui_helpers,
+                "_load_pve_zfspool_map",
+                return_value=gui_helpers._load_pve_zfspool_map(cfg_path),
+            ),
+            # A Proxmox host: the cache asks for qm before any VM check runs.
+            patch.object(gui_helpers.shutil, "which", return_value="/usr/bin/qm"),
+        ):
+            ms.set_command_handler(
+                r"qm status 105", lambda c, **k: handle_qm(c, k, "status: running")
+            )
+            ms.set_command_handler(
+                r"qm config 105",
+                lambda c, **k: handle_qm(c, k, "scsi0: live-zfs:vm-105-disk-0,size=32G\n"),
+            )
+            ms.set_command_handler(r"targetcli", lambda _c, **_k: self._make_completed(""))
+            ms.set_command_handler(r"ps -eo args=", lambda _c, **_k: self._make_completed(""))
+            cache = gui_helpers.build_export_scan_cache(repo, "tank")
+            holder = {}
+            for _pass in range(2):
+                for ds in (copy, live):
+                    reasons = gui_helpers.collect_dataset_busy_reasons(
+                        ds, repo=repo, for_export=True, scan_cache=cache
+                    )
+                    holder[ds] = any(r.category == "vm" for r in reasons)
+
+        self.assertEqual(holder, {copy: False, live: True})
+        # One status and one config probe: every later lookup is served by the cache.
+        self.assertEqual(len(qm_calls), 2)
+
     def test_running_vm(self):
         with capture_logs() as logs, mock_subprocess() as ms:
             self._mock_props = {

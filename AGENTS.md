@@ -21,7 +21,7 @@ once, at the end, before responding.
 9. Use concise, professional language. Use bulleted items; do not use long prose.
 10. Do not put any hard-coded or installation-specific data or names in the mainline code. These
 must be entered by the user at runtime using text-based and GUI dialogs, or dynamically by the
-code, and will usually be saved in a saved configuration file.
+code, and will usually be saved in a saved configuration file. This rule includes IP addresses and host names.
 11. Look for and correct any deprecated code and features. Do not implement any deprecated code or
 features.
 12. Take the approach that is correct even though it may be more difficult to implement.

@@ -833,3 +833,82 @@ reproduction inside /temp/extrabackups authorized.
 - Open for the owner: deploy, then check the next nightly log on stewie —
   fivebays should show "Mounted fivebays/zfsutilities temporarily" and be
   `mounted=no` again afterwards.
+
+## 2026-12-01 (pub) — Paced pull dies on a would-block: production rc 10/12 (uncommitted)
+
+- Incident: both runs of stewie's `root-backup-dailybackup2` today (12:00
+  under 0.145.0, 15:30 under 0.145.1) failed the rocky `/home` pull
+  mid-stream — the first production runs through `lib/rsync-paced-rsh`.
+  `/etc` and `/root` passed; everything after the pull succeeded.
+- Cause (owner-supplied evidence: `rocky:/var/log/zfsutilities/rsync-pull.log`):
+  `pace_stream: [Errno 11] write could not complete without blocking`.
+  rsync starts its remote shell with a NON-BLOCKING stdout (upstream
+  `pipe.c` comment: "ssh relies on stdout being non-blocking"; stdin is
+  forced blocking). The stdout-side pacer inherited it and treated the
+  would-block as an error. A receiver busy with the filesystem (hundreds of
+  thousands of tiny Brave cache files) stops reading; the socket fills; the
+  next write would block.
+- Fix: `lib/pace_stream.py` writes a real output through its descriptor
+  (`os.write` loop, waits for writability on would-block, resumes at the
+  partial-write offset) and waits out a would-block on the read side too.
+  In-memory sinks (the unit fakes) keep `write()` + `flush()`.
+- Diagnosability: the wrapper's failure snippet now also echoes every
+  `pace_stream:` / `rsync-paced-rsh:` line from the full capture with its
+  line number (the 15-line tail had buried the cause ~70 lines up);
+  `_diagnose_rsync_failure` names the paced transport ahead of rsync's
+  fallout (`The paced transport failed: ...`).
+- Tests: `test_pace_stream` (non-blocking stdout + stalled consumer, both
+  pipes full; non-blocking stdin), `test_rsync_paced_rsh_real` (pull shape,
+  receiving rsync SIGSTOPped mid-file, rc 0 + identical), `test_command_builders`
+  (transport-line echo for the pull and local wrappers, the diagnosis).
+  All red-proven on the unfixed tree first.
+- ITF: new journey `j26-paced-pull-live-source` (storage + ubuntu guests,
+  real ssh, live-changing Brave-shaped `/home`, paused receiver + cap).
+  Green at the full defaults on run-20261201-164500; the green verdict
+  tears its own guests down.
+- A genuinely live source can end the pull with rsync's rc=24 (source
+  files vanished) — non-fatal by design ("Source files vanished during
+  transfer"); the journey accepts 0 or 24 and forbids transport fallout.
+- Gotchas learned (none documented elsewhere):
+  - A `BufferedWriter.write()` that raises `BlockingIOError` is ambiguous:
+    retrying the write duplicated bytes, retrying only the flush lost
+    bytes (both measured). Never retry at the buffered level.
+  - A real-rsync repro of the pull-side pacer must use the PULL shape
+    (`localhost:<src> <local dst>`); the suite's existing push shape paces
+    the other direction, whose pacer writes a blocking pipe.
+  - rsync writes the destination under a temp name: watch bytes under the
+    destination directory, never the final file, to detect "started".
+  - Freezing the receiver halts the chain only in the pull shape; the
+    pacer dies within milliseconds even before SIGSTOP on a fast host.
+  - The ITF ubuntu template does not carry rsync; the journey installs it.
+  - A green journey can hide a dead helper: the first full-size j26 run
+    passed leg 1 while its mutator had crashed on iteration 2 (KeyError in
+    its name sampling). The journey now reads the mutator's own
+    `mutations: N` line and fails below `ITF_J26_MIN_MUTATIONS` or on a
+    traceback. Any journey that depends on a background actor must assert
+    that actor's own count, never only the outcome.
+  - Pull-step sources are `host:/path`; `root@host:/path` is accepted as
+    the same endpoint since the 0.145.2 wrap-up, and any other user is
+    refused with a WARN that names the field (`rsync_endpoint_problem`
+    in `python/command_builders.py`; both run paths call it first).
+  - The step's failure tail is `tail -n 15` of a `--progress` stream; any
+    single-line cause gets buried under fallout lines. Hence the echo.
+- Wrap-up 0.145.2 (same day): the reviewers' finds are fixed and in the
+  changelog. Laws worth keeping:
+  - `local x` starts UNSET in bash — it does not copy the global's value;
+    a function that must read a caller's global under the same name reads
+    it into another local first (the engine's volume rate limit was lost
+    this way).
+  - A step that fails inside `$(...)` moves no counter and prints no
+    console line (`itf_step fail` in a resolver): set a variable, read it
+    in the caller.
+  - The pacer's wait is bounded (`MAX_IDLE`, env
+    `PACE_STREAM_MAX_IDLE_SECONDS`, default an hour).
+  - Export-scan tests that need the VM check must patch
+    `gui_helpers.shutil.which` (the cache asks for `qm` first).
+  - The mock `log_msg` timestamp format is pinned by
+    `test_mock_log_line_starts_with_a_four_digit_year`.
+- The fix is committed with 0.145.2 (result in the turn report). Open for
+  the owner: deploy; the noon `root-backup-dailybackup2` still uses the
+  unfixed transport until then. Production confirmation = the next
+  scheduled run after deploy.

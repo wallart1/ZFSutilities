@@ -433,9 +433,9 @@ def plan_dataset_migrations(
                 },
             )
         )
-    elif method == METHOD_AUTO and not any(entry.property_sets for entry in entries):
+    elif not any(entry.property_sets for entry in entries):
         problems.append(
-            "Automatic finds nothing to change: pick a dataset profile, or choose "
+            "Nothing to change on the ticked datasets: pick a dataset profile, or choose "
             "Rewrite data to repack the data at its current block size"
         )
     return DatasetMigrationPlan(
@@ -464,13 +464,18 @@ def _space_problems(
             return ["The holding pool must differ from the source pool."]
         if root_pool and holding_pool == root_pool:
             return ["The pool hosting the root filesystem cannot be a holding pool."]
-        # The staging copies, and with keep the replicas beside them; the
-        # original's own space is reused after it is removed.
-        factor = 2 if old_policy == OLD_KEEP else 1
-        required = int(sum(needs.values()) * factor * _HEADROOM_FRACTION)
+        # The staging copies are built one after another, so with discard only
+        # the largest has to fit; with keep every copy stays as a replica
+        # beside the staging copy, so all of them do. The original's own
+        # space is reused after it is removed.
+        largest = max(needs.values(), default=0)
+        required = int(
+            (largest if old_policy == OLD_DISCARD else sum(needs.values()) + largest)
+            * _HEADROOM_FRACTION
+        )
         free = pool_free.get(holding_pool)
         if free is not None and required > free:
-            what = "copies and replicas" if factor == 2 else "copies"
+            what = "copies and replicas" if old_policy != OLD_DISCARD else "largest copy"
             return [
                 (
                     f"Not enough free space on holding pool {holding_pool} for the {what} "

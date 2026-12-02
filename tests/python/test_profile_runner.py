@@ -703,6 +703,81 @@ class TestRunBackupProfile(unittest.TestCase):
             self.assertTrue(any("invalid rate limit '10oM'" in msg for msg in logs))
             self.assertTrue(any("send-receive" in script for script in self._bash_scripts(m)))
 
+    def test_pull_source_spelling_the_root_user_runs(self):
+        # root@remote:/src is remote:/src: the pull runs, with one root@ on
+        # the endpoint (root@root@remote dies inside ssh with a silent 255).
+        with temp_config_dir():
+            profile = self._pull_profile()
+            profile["config"]["pull_steps"] = [
+                {"source": "root@remote:/src", "dest": "/dst", "active": True}
+            ]
+            config = {}
+            with mock_subprocess() as m:
+                m.set_command_handler(".*", lambda cmd, **kwargs: m._completed("", rc=0))
+                with capture_logs() as logs:
+                    rc = profile_runner.run_backup_profile(profile, config, "/bin")
+            self.assertEqual(rc, 0)
+            scripts = self._pull_scripts(m)
+            self.assertEqual(len(scripts), 1)
+            self.assertIn("root@remote:/src", scripts[0])
+            self.assertNotIn("root@root@", scripts[0])
+            self.assertFalse(any("Skipping root@remote:/src" in msg for msg in logs))
+
+    def test_pull_source_naming_a_user_skips_step_and_fails_run(self):
+        # The step cannot connect as that user, so it is refused before
+        # anything runs; the WARN names the field and the accepted form.
+        with temp_config_dir():
+            profile = self._pull_profile()
+            profile["config"]["pull_steps"] = [
+                {"source": "alice@remote:/src", "dest": "/dst", "active": True}
+            ]
+            profile["config"]["send_receive_steps"] = [
+                {"source": "tank/src", "dest": "tank/dst", "active": True}
+            ]
+            config = {}
+            with mock_subprocess() as m:
+                m.set_command_handler(".*", lambda cmd, **kwargs: m._completed("", rc=0))
+                with capture_logs() as logs:
+                    rc = profile_runner.run_backup_profile(profile, config, "/bin")
+            self.assertEqual(rc, 11)
+            self.assertEqual(self._pull_scripts(m), [])
+            self.assertTrue(any("send-receive" in script for script in self._bash_scripts(m)))
+            self.assertTrue(
+                any(
+                    "Skipping alice@remote:/src -> /dst: the source 'alice@remote:/src' names "
+                    "the user 'alice'; this product connects as root — write it as remote:/src"
+                    in msg
+                    for msg in logs
+                )
+            )
+
+    def test_zfs_keys_path_naming_a_user_skips_keys_step_and_fails_run(self):
+        with temp_config_dir():
+            profile = self._pull_profile()
+            cfg = profile["config"]
+            cfg["zfs_keys_path"] = "alice@remote:/keys/src"
+            cfg["zfs_keys_dest"] = "/tank/keys"
+            config = {}
+            with (
+                self._fixed_helper(),
+                mock_subprocess() as m,
+                patch.object(profile_runner, "is_dataset_encrypted", return_value=True),
+            ):
+                m.set_command_handler(".*", lambda cmd, **kwargs: m._completed("", rc=0))
+                with capture_logs() as logs:
+                    rc = profile_runner.run_backup_profile(profile, config, "/bin")
+            self.assertEqual(rc, 11)
+            scripts = self._pull_scripts(m)
+            self.assertEqual(len(scripts), 1)
+            self.assertIn("root@remote:/src", scripts[0])
+            self.assertTrue(
+                any(
+                    "Skipping ZFS keys alice@remote:/keys/src -> /tank/keys: the source "
+                    "'alice@remote:/keys/src' names the user 'alice'" in msg
+                    for msg in logs
+                )
+            )
+
     def test_zfs_keys_copy_carries_the_rate_limit(self):
         with temp_config_dir():
             profile = self._pull_profile(transfer_rate_limit="100M")
@@ -1899,6 +1974,35 @@ class TestDryRunProfiles(unittest.TestCase):
                 any("rsync" in s for s in bash_scripts),
                 "Did not expect any rsync commands in dry-run mode",
             )
+
+    def test_backup_dry_run_refuses_a_source_naming_a_user(self):
+        # A dry run shows the refusal the real run would make, and does not
+        # announce the pull as one it would make.
+        with temp_config_dir():
+            profile = {
+                "dry_run": True,
+                "config": {
+                    "variables": {"label": "dailybackup"},
+                    "pull_steps": [
+                        {"source": "alice@remote:/src", "dest": "/dst", "active": True},
+                    ],
+                    "send_receive_steps": [
+                        {"source": "tank/src", "dest": "tank/dst", "active": True}
+                    ],
+                    "post_steps": {"run_retention": False, "remove_snapfile": False},
+                    "pre_backup_script_enabled": False,
+                    "post_backup_script_enabled": False,
+                },
+            }
+            config = {}
+            with mock_subprocess():
+                with patch("profile_runner.subprocess.Popen") as mock_popen:
+                    mock_popen.side_effect = lambda *a, **kw: _mock_popen_process(rc=0)
+                    with capture_logs() as logs:
+                        rc = profile_runner.run_backup_profile(profile, config, "/bin")
+            self.assertEqual(rc, 11)
+            self.assertTrue(any("names the user 'alice'" in msg for msg in logs))
+            self.assertFalse(any("Would rsync alice@remote:/src" in msg for msg in logs))
 
     def test_offsite_dry_run_passed_to_command(self):
         with temp_config_dir():

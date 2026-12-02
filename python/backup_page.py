@@ -17,6 +17,7 @@ from command_builders import (
     parse_rsync_endpoint,
     prepare_rsync_destination,
     resolve_rsync_rate,
+    rsync_endpoint_problem,
 )
 from config_core import BACKUP_DEFAULTS
 from feature_config import (
@@ -222,7 +223,10 @@ def create_backup_page(app, ctx):
         columns=[(1, "Source", 120), (2, "Destination", 120), (3, "Excludes", 120)],
         column_names=["source", "dest", "excludes"],
         header_tooltips=[
-            "Remote hostname or IP and file path to pull from (e.g. proxmox1:/etc)",
+            (
+                "Remote hostname or IP and file path to pull from (e.g. proxmox1:/etc); "
+                "the connection is made as root"
+            ),
             "Local directory where the pulled files are placed",
             "Optional rsync exclude patterns as a space-separated list",
         ],
@@ -702,6 +706,12 @@ def on_backup_run(app, ctx):
     done_hosts = set()
 
     for source, dest, excludes_text in active_pulls:
+        # Before the step is parsed or built: an endpoint naming a user the
+        # step cannot connect as would otherwise fail inside ssh, silently.
+        endpoint_problem = rsync_endpoint_problem(source, dest)
+        if endpoint_problem:
+            log_msg(f"WARN: Skipping {source} -> {dest}: {endpoint_problem}")
+            continue
         src_host, src_path = parse_rsync_endpoint(source)
         if src_host is None and src_path.startswith("/mnt/"):
             mount_path = src_path.rstrip("/")
@@ -728,7 +738,16 @@ def on_backup_run(app, ctx):
     # Optional ZFS keys backup
     zfs_keys_path = backup_cfg.get("zfs_keys_path", "").strip()
     zfs_keys_dest = backup_cfg.get("zfs_keys_dest", "").strip()
-    if zfs_keys_path and zfs_keys_dest:
+    keys_endpoint_problem = (
+        rsync_endpoint_problem(zfs_keys_path, zfs_keys_dest)
+        if zfs_keys_path and zfs_keys_dest
+        else ""
+    )
+    if keys_endpoint_problem:
+        log_msg(
+            f"WARN: Skipping ZFS keys {zfs_keys_path} -> {zfs_keys_dest}: {keys_endpoint_problem}"
+        )
+    elif zfs_keys_path and zfs_keys_dest:
         keys_dest_ok = prepare_rsync_destination(zfs_keys_path, zfs_keys_dest, dryrun)
         src_host, src_path = parse_rsync_endpoint(zfs_keys_path)
         if src_host not in done_hosts:

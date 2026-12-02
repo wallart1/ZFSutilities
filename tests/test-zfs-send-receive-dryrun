@@ -169,9 +169,11 @@ test_dryrun_would_capture_property_manifest() {
         "dryrun='Y'; autoproceed='Y'; sourcefsremovequalifiers=2" || true
     restore_stderr
 
-    local log
+    local log want
     log=$(get_stderr_log)
-    if [[ "$log" != *"Dry-run: Would capture property manifest for pool/src/data under pool/dest/pool/zfsutilities-manifests"* ]]; then
+    want="Dry-run: Would capture property manifest for pool/src/data under"
+    want+=" pool/dest/pool/zfsutilities-manifests"
+    if [[ "$log" != *"$want"* ]]; then
         test_fail "Missing Would-capture line"
         return
     fi
@@ -1827,7 +1829,8 @@ test_missing_proxmox_tools_uses_log_debug() {
         builtin source "$repo_root/bin/bashinit"
         checkrunningvms() { return 2; }
         local _fn
-        _fn=$(sed -n '/^    check_running_vms_or_skip()/,/^    }/p' "$repo_root/bin/zfs-send-receive")
+        _fn=$(sed -n '/^    check_running_vms_or_skip()/,/^    }/p' \
+            "$repo_root/bin/zfs-send-receive")
         eval "$_fn"
         check_running_vms_or_skip "dest/ds" 2>&1
     )
@@ -1836,7 +1839,8 @@ test_missing_proxmox_tools_uses_log_debug() {
         builtin source "$repo_root/bin/bashinit"
         checkrunningvms() { return 2; }
         local _fn
-        _fn=$(sed -n '/^    check_running_vms_or_skip()/,/^    }/p' "$repo_root/bin/zfs-send-receive")
+        _fn=$(sed -n '/^    check_running_vms_or_skip()/,/^    }/p' \
+            "$repo_root/bin/zfs-send-receive")
         eval "$_fn"
         check_running_vms_or_skip "dest/ds" 2>&1
     )

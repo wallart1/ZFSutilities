@@ -120,7 +120,7 @@ function propmanifest_ensure_dataset {
     # readonly=on) is inherited, the store mounts read-only, and every
     # manifest write fails EROFS.
     if err=$(zfs create -pu -o readonly=off "$mds" 2>&1); then
-        log_msg "VERB: Created property-manifest dataset $mds"
+        log_verb "Created property-manifest dataset $mds"
         _propmanifest_ok="$mds"
     else
         log_msg "WARN: Could not create property-manifest dataset $mds —" \
@@ -206,7 +206,7 @@ function propmanifest_snapshot {
             "$mds$snap — retention lockstep may lag this generation."
         return 0
     fi
-    log_msg "VERB: Snapshot $mds$snap holds this generation's property manifests."
+    log_verb "Snapshot $mds$snap holds this generation's property manifests."
 }
 
 # Prune manifest files whose generation snapshot no longer exists on the
@@ -253,7 +253,7 @@ function propmanifest_prune_files {
             continue
         fi
         if rm -f "$mnt/$fname"; then
-            log_msg "VERB: Removed stale property manifest $fname from $mds."
+            log_verb "Removed stale property manifest $fname from $mds."
             removed=$((removed + 1))
         else
             # The lib's contract: every failure WARNs (a read-only store
@@ -327,7 +327,7 @@ function propmanifest_capture {
             zfslock_release "$lock_id"
             return 0
         fi
-        log_msg "VERB: Cleared readonly on $mds for manifest writes."
+        log_verb "Cleared readonly on $mds for manifest writes."
     fi
 
     propmanifest_mount "$mds"
@@ -374,7 +374,7 @@ function propmanifest_capture {
     fi
 
     count=$(printf '%s' "$body" | grep -c '=' || true)
-    log_msg "VERB: Wrote property manifest for $fs to $mds ($count properties)."
+    log_verb "Wrote property manifest for $fs to $mds ($count properties)."
 
     propmanifest_snapshot "$mds" "$snap"
     zfslock_release "$lock_id"
@@ -551,7 +551,7 @@ function propmanifest_apply_body {
         if [[ "$prop" = "keylocation" ]]; then
             if [[ "$val" = file://* ]]; then
                 if zfs load-key "$dest" 2>/dev/null; then
-                    log_msg "VERB: Loaded the key for $dest from its keylocation."
+                    log_verb "Loaded the key for $dest from its keylocation."
                 else
                     log_msg "WARN: Could not load the key for $dest" \
                         "(keylocation file missing or unreadable) — the" \
@@ -563,7 +563,7 @@ function propmanifest_apply_body {
             fi
         fi
     done <<< "$body"
-    log_msg "VERB: Replayed $applied properties onto $dest from its" \
+    log_verb "Replayed $applied properties onto $dest from its" \
         "property manifest ($skipped skipped)."
     return 0
 }

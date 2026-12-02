@@ -1599,7 +1599,7 @@ def _parse_lio_backstores(raw: str) -> dict[str, str]:
     """Map backing device paths to block backstore names from ``targetcli`` output.
 
     Matches leaf lines such as
-    ``o- vm-101-disk-0 .... [/dev/zvol/threeamigos/proxmox/vm-101-disk-0 (...)]``
+    ``o- vm-101-disk-0 .... [/dev/zvol/tank/proxmox/vm-101-disk-0 (...)]``
     so callers match zvols by their full ``/dev/zvol/<dataset>`` device path
     rather than by basename — backup zvols on another pool never match live
     production iSCSI backstores.

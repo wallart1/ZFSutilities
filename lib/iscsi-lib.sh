@@ -176,7 +176,7 @@ parse_backstores() {
     local line name dev rest
     while IFS= read -r line; do
         # Match lines like:
-        #   o- vm-101-disk-0 ........ [/dev/zvol/threeamigos/proxmox/vm-101-disk-0 (1.0MiB) ...]
+        #   o- vm-101-disk-0 ........ [/dev/zvol/tank/proxmox/vm-101-disk-0 (1.0MiB) ...]
         [[ "$line" == *"o- vm-"* ]] || continue
         rest="${line#*"o- vm-"}"
         name="vm-${rest%%[[:space:]]*}"
@@ -528,7 +528,7 @@ _state_ds_unmount() {
             return 0
         fi
     fi
-    log_msg "VERB: Unmounted ${ds} (temporary mount from this run)"
+    log_verb "Unmounted ${ds} (temporary mount from this run)"
     for ((i = 0; i < ${#_state_ds_made_dir[@]}; i++)); do
         [[ "${_state_ds_made_dir[i]}" == "$ds" ]] && made_dir=yes
     done
@@ -634,7 +634,7 @@ state_dataset_mount() {
 
     if ! zfs list -H -o name "$ds" >/dev/null 2>&1; then
         if [[ "$nocreate" == "nocreate" ]]; then
-            log_msg "VERB: Dataset ${ds} does not exist — pool ${pool} skipped"
+            log_verb "Dataset ${ds} does not exist — pool ${pool} skipped"
             _state_ds_forget "$ds"
             return 1
         fi
@@ -1276,7 +1276,7 @@ function iscsi_teardown_zvol {
     local bsname="${dataset##*/}"
 
     # Identify VM disk zvols by their naming convention.
-    # Example: "vm-105-disk-0" matches; "threeamigos/data" does not.
+    # Example: "vm-105-disk-0" matches; "tank/data" does not.
     # Bash glob + prefix/suffix stripping replaces the old vm-<N>-disk-<N>
     # regex; the reconstructed name must equal the original so that only the
     # exact vm-<N>-disk-<N> shape matches, and both parts must be non-empty

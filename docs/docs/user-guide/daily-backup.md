@@ -50,9 +50,15 @@ Different steps have different consequences when they fail:
   remote host prevent only its own pull rather than canceling the whole job.
   A failed pull is self-documenting in the session log: the last rsync output
   lines (the actual error text with file paths and errno) are recorded just
-  above the diagnosis warning, and the warning ends with a pointer to the
+  above the diagnosis warning, followed by any line the rate pacer or its
+  helper printed ([What the session log shows](#what-the-session-log-shows)),
+  and the warning ends with a pointer to the
   complete daily rsync log, which lives on the pull source host at
   `/var/log/zfsutilities/rsync-pull.log` (truncated on first use each day).
+  One warning needs no action: a source that deletes files while it is read
+  (a live browser cache) ends its pull with rc=24, reported as
+  `Source files vanished during transfer`. Those files no longer exist on the
+  source.
 
 - **ZFS keys backup (rsync)** — non-fatal. The failure is logged as a warning
   and the backup continues.
@@ -115,7 +121,8 @@ files to an encrypted destination dataset. This is configured in the GUI (Backup
 tab → Advanced expander) or in the JSON config as `zfs_keys_path` (source) and
 `zfs_keys_dest` (destination).
 
-Both fields accept rsync endpoint syntax:
+Both fields accept rsync endpoint syntax
+([Writing an Endpoint](#writing-an-endpoint)):
 
 - Local path: `/mnt/ZFSkeys/`
 - Remote path: `storage-host:/backups/zfs-keys/`
@@ -178,6 +185,21 @@ sudo ./zfsdailybackup "pull_rocky='N'; pull_tweety='N'; pull_stewie='N'"
 
 The GUI uses a single **Active** checkbox to disable the entire pull-step group, and also an **Active** checkbox for each pull step;
 these settings are applied by the Python/profile layer, not by `zfsdailybackup`.
+
+## Writing an Endpoint
+
+A pull step's **Source** and **Destination** fields, and the two ZFS keys
+fields, take the same two forms:
+
+- A local path, for example `/mnt/backup/`
+- A remote path, for example `host:/path`, with the remote host's name or
+  IP address
+
+ZFSutilities connects to a remote host as `root`, using the SSH keys that
+`root` has on this host. A leading `root@` is accepted and changes nothing:
+`root@host:/path` and `host:/path` are the same endpoint. No other user can
+be used. A field that names one, such as `user@host:/path`, is skipped with
+a warning that names the field and shows the accepted form.
 
 ## Rsync Exclude Patterns
 
@@ -284,6 +306,12 @@ as "no limit") skips that pull step with a warning that names the fix. The
 same happens when `lib/rsync-paced-rsh` is not installed: a limited step
 never runs without its limit. The other steps still run. In a scheduled
 profile the run then finishes with rc=11, like any other refused pull.
+
+A failed pull shows its cause in the session log. After the step's last
+output lines, a `paced transport diagnostics` block lists every line the
+pacer or the helper printed. Each line carries its position in the complete
+rsync output. The step's warning quotes the cause as well: a failure inside the
+pacer or the helper reads `The paced transport failed: ...`.
 
 The `zfsdailybackup` script runs its own rsync jobs from the site-specific
 `rsync-dailybackup` template. Those jobs do not use `transfer_rate_limit`.
