@@ -7,216 +7,41 @@ obsolete once its cycle is committed, durable knowledge belongs in `docs/`
 or PREEXISTING.md, and only undocumented gotchas and active threads are kept
 here. Pruned history remains recoverable from git.
 
-(2026-10-15 prune: everything through Release 0.125.0 is committed and
-documented — the itf campaign, releases 0.114.0–0.125.0, and every wrap-up
-entry were removed; recoverable via `git log`.)
-(2026-10-16 prune: the Performance-page/alignment plan run, the blocksize
-ladder, the scroll-stability work, and the zfswipe notification rework are
-committed with Release 0.126.0 — their entries were removed; recoverable
-via `git log`.)
-(2026-10-22 prune: the 0.126.1 revert-and-redo campaign through Release
-0.126.3 is committed, pushed, and released — the restore/rework/wrap-up
-entries were removed; recoverable via `git log`. Live items condensed into
-the threads below.)
-(2026-10-22 release prune: the 0.126.3 follow-up campaign — wrap-up
-usability fixes, upgrade prereq gate, rsync failure tails, CI red,
-PREEXISTING resolution pass — is committed as 1e5d92e, pushed, and
-released as 0.127.0; those entries were removed, recoverable via
-`git log`.)
-(2026-10-23 release prune: the 0.128.0 and 0.129.0 campaigns — the
-unarchive-vm live-tree iSCSI rebuild + F-020..F-024 lifecycle fixes,
-canmount profiles, probe-target dedupe, FHS conf precedence, both
-wrap-up review passes, and the zfstestvm lun-32/33 + cron.log threads —
-are committed as 3713eff/a964289, pushed, and released as v0.129.0;
-those entries were removed, recoverable via `git log`. Live items
-condensed into the threads below.)
-(2026-10-24 release prune: the 0.130.0 combined-release campaigns — the
-itf fast-re-verification + j08/j09 journeys (pub lane, 94558b8), the
-iSCSI-resilience M1/M2 state map + reconcile engine with the
-safe-iscsi-save hook and shared iscsi-lib parsers (pub2 lane, 5395aff),
-both lane wrap-ups, the lane merge ad27709, and the parallel-repo
-infrastructure notes — are committed, pushed, and released as v0.130.0;
-those entries were removed, recoverable via `git log`. The lane workflow
-and the same-version merge rule live in the shared agent memory and the
-owner's guide.)
+## Publication passes (condensed 2026-12-01; each pass pruned that cycle's entries)
 
-(2026-10-25 release prune: the 0.132.0 combined release — pub's
-strict-mode campaign with the declare -gA law, the offsite hotfixes
-(zfshold per-snapshot contract, j07's zfsdelfs/mydir fix), the j10
-journey + F-025 baseline capture, the GUI payload e2e matrix, both
-7-step wrap-ups, and (via the pub2 lane merge 6a3c26b) 0.131.0's iSCSI
-resilience M3+M4 with activation wiring, the pub3 Dashboard/GUI work,
-the lane merges, and the pub3-lane infrastructure notes — are
-committed, pushed to origin main, tagged v0.132.0, and released; those
-entries were removed, recoverable via `git log`.)
+- 2026-10-15 → 0.125.0; 2026-10-16 → 0.126.0; 2026-10-22 → 0.126.3 and
+  0.127.0 (1e5d92e); 2026-10-23 → 0.128.0/0.129.0 (3713eff/a964289);
+  2026-10-24 → 0.130.0 (two lanes, merge ad27709).
+- 2026-10-25 → 0.131.0/0.132.0 (merge 6a3c26b); 2026-10-26 → 0.133.0
+  (3187f7e, d7b7a38, 0111e0f); 2026-10-31 → 0.134.0–0.136.0 (0111e0f..
+  55d4c3d, repair plans 022–024); 2026-11-02 → 0.137.0 (0f02c90..8cf365f,
+  plans 025/026).
+- 2026-11-03 → 0.138.0 (bd4f2b3..5586740, plans 027, F-045/F-046);
+  2026-11-05 → 0.139.0 (j22 survey); 2026-11-10 → 0.140.0 (tag v0.140.0,
+  0.139.0 untagged in the same push; plans 026/027, F-048/F-049, R-08
+  pruned; template apt refresh kept the storage template's 0.118.0).
+- 2026-11-12 → 0.141.0 (6a33526; F-047/F-050 pruned; template refresh
+  skipped by user request); 2026-11-17 → 0.142.0 (6042728; base-VM apt
+  refresh ritual began); 2026-11-23 → 0.143.0 (23770ae; F-052) and
+  v0.143.1 (54cd0c0, CI repairs, generated notes).
+- 2026-11-25 → 0.144.0 (475ccbb; F-053/F-054 pruned).
+- 2026-12-01 → **0.145.2** (df53107; 0.145.0 and 0.145.1 rode the same
+  push untagged, per the standing untagged-intermediate pattern). Pushed
+  `1d2cf89..df53107`, tagged v0.145.2, released with the changelog entry
+  as body. Same pass: the three-lane 0.145.0 merge and wrap-up entries, the
+  Migrate… dataset-scope thread, the dependency-graph thread, the
+  PREEXISTING resolution pass, the pub2 and pub3 lane-history blocks and
+  their dated entries, and the 2026-12-01 paced-pull incident entry were
+  removed, recoverable via `git log`; the cycle's still-undocumented
+  gotchas moved into the gotcha list below. PREEXISTING.md is empty.
+  repair-plans/, FINDINGS.md and REQUIREMENTS.md carried nothing published
+  to prune; results/ run dirs cleared. Owner items left open after this
+  pass: read the next scheduled `root-backup-dailybackup2` on stewie (the
+  owner deployed 0.145.2 to both nodes during the pass); fast-forward
+  pub2/pub3 to df53107; confirm the GitHub dependency graph lists the 0.145.0
+  manifest (six pip packages, 15 single-node and 4 two-node OS packages,
+  `actions/checkout`).
 
-(2026-10-26 release prune: the 0.133.0 combined release — pub's
-per-enclosure rate governance campaign (P1-P3) with the j12
-interrupted-upgrade journey and the wrap-up fixes, and via the lane
-merges pub2's iSCSI resilience M5+M6 (repair-vm-disk-refs,
-export-iscsi-state --print-map, j13/j14, the F-026 fence gate fix)
-with the itf run lock and orphan fence, and pub3's scheduler
-%-escape fix, checkagainst ui_state resurrection fix, unsaved-changes
-quit guard, cron breadcrumbs, Performance fixes, README screenshots,
-and the changelog archive split — are committed (3187f7e, d7a8b38,
-0111e0f), pushed to origin main, tagged v0.133.0, and released; those
-entries were removed, recoverable via `git log`.)
-
-(2026-10-31 release prune: the 0.134.0–0.136.0 releases — pub's
-enclosure P4/P5 GUI, the iSCSI boot-incident hardening (0.135.0), the ITF
-recovery campaign G0–G5 with repair plans 022–024, pub2's shadowed-mount
-fence/cancel/mount-order work and 0.136.0's restore resume + Logs
-Miscellaneous list + sidebar tab-red, pub3's Datasets Show Details work
-and 0.136.0's notifications, and both lane-merge turn records — are
-committed, pushed to origin main (0111e0f..55d4c3d), and released as
-v0.136.0 (0.134.0/0.135.0 shipped untagged inside the same push); those
-entries were removed, recoverable via `git log`.)
-
-(2026-11-02 release prune: the 0.137.0 combined release — pub's
-storage-IP portal binding and state-map ACL grants dimension (repair
-plans 025/026) with the CI TTL-cache follow-ons, pub2's
-config-downgrade safety, natural table sizing, oldest-snapshots
-section, and j19 journey, pub3's tooltips campaign, offsite-pool
-exemption, idempotent unmount, root-cache redirect, and input-prompt
-tint, the second wrap-up (name-based fence ownership, offsite identity
-exemption, SIGTERM budget), and both lane merges — is committed
-(0f02c90..8cf365f), pushed to origin main, tagged v0.137.0, and
-released; those entries were removed, recoverable via `git log`. The
-Zensical-evaluation thread was retired by the 2026-10-26
-no-upstream-watching decision and removed.)
-
-(2026-11-03 campaign prune: the backup property fidelity campaign,
-phases P0–P6, is committed — 8cf365f for the base, then 1c06aea,
-6507911, 53f50aa, 7f3f81e, e623395, 0389018 — and its design and
-behavior live in docs/ (restore.md, offsite-backup.md, daily-backup.md,
-gtk-gui.md, global-variables.md, modules.md, python-modules.md,
-commands.md, messages, itf-coverage.md). The per-phase entries were
-condensed into the campaign summary below; full detail is recoverable
-via git log.)
-(2026-11-03 release prune: the 0.138.0 combined release — pub's backup
-property fidelity campaign P0-P7 with journeys j20/j21 and the F-045/F-046
-finds+fixes, the merged-tree wrap-up, pub2's guest-agent probe fix,
-batched SSH probes, mount-refusal visibility, Survey preload, and
-hold-reapply idempotence, pub3's rolling charts, required matplotlib,
-zero-rate refusal, and R-08's encrypted-aware boot verdict (repair plan
-027), and both lane merges — is committed (bd4f2b3..5586740), pushed to
-origin main, tagged v0.138.0, and released; the cycle entries and both
-lanes' history blocks were removed, recoverable via `git log`.)
-
-(2026-11-05 release prune: the 0.139.0 release — the j22 function
-survey (journey + survey/ engine + both test suites, proven green in
-all three modes: fresh draw, --rerun list replay, release mode against
-v0.138.0), the ITF verdict-time guest teardown + `itf guest sweep`,
-the j05 same-IP staging collision convergence, the zfsaddisk argument
-validation, the j06/j07/j14 four-field record reads, the template
-leftover-clean run-tag match, the two post-0.138.0 CI commits
-(a8263d2/f1b5495), the wrap-up review pass, and the docs/glossary
-updates — is committed in the 0.139.0 release commit on pub main;
-push/tag/release follow at the owner's cue. Design and behavior live
-in docs/ (integrated-testing.md, journeys/README, commands.md,
-coding-policies.md) and GLOSSARY.md. F-047 (cairo missing from the
-gui prereq set) remains the open product finding in FINDINGS.md,
-awaiting a repair-plan decision. The cycle entries were removed,
-recoverable via `git log`.)
-
-(2026-11-10 release prune: the 0.140.0 cycle — the loop-mounted-zvol
-unmount rewrite (device-keyed unmount, zlm fences, idempotent no-ops,
-holder diagnostics; 2026-11-09 entry), the 0.139.0 lane-merge/j11/
-wrap-up-rerun entry (committed at 0871a06), and the wrap-up additions
-below — is committed in the 0.140.0 release commit; recoverable via
-`git log`. Design and behavior live in docs/ (commands.md, modules.md,
-python-modules.md, two-node.md, architecture.md, conventions.md,
-coding-policies.md, gtk-gui.md, proxmox-integration.md, messages) and
-GLOSSARY.md. The alignment out-data decode thread (pub3's, rode
-0.139.0) is condensed to its live remainder below. NOTE: the two
-older "lane history block" markers (0.138.0/0.139.0 pub2 merges) still
-delimit accumulated cross-lane history whose boundaries are not
-cleanly separable from interleaved pub-main entries — a dedicated
-  SESSION_NOTES maintenance pass should remove them wholesale; left
-  intact here rather than risk cutting pub-main's own history on a
-  release commit.)
-
-(2026-11-10 publication pass: 0.139.0 and 0.140.0 are committed,
-pushed to origin main, tagged v0.140.0 (tip-tag precedent; 0.139.0
-ships untagged inside the push, the standing untagged-intermediate
-pattern), and released on GitHub. The dedicated maintenance pass
-happened: the j23 journey entry, the 0.140.0 wrap-up entry, and
-everything below the live-threads section — both accumulated
-lane-history blocks and the 0.138.0-cycle entries — were removed
-wholesale, recoverable via `git log`. Same pass: repair plans 026
-and 027 pruned (both verified by the user-cued j16/j15 reruns of
-2026-11-04); F-048/F-049 pruned from FINDINGS.md; R-08 pruned from
-REQUIREMENTS.md; results/ run dirs cleared except F-047's evidence
-run (one j11 dir stuck behind NFS silly-rename files held open from
-another host — remove when free); the three ITF baseline templates
-apt-upgraded in place via maintenance run
-run-20261110-201017-template-apt, preserving the deliberately stale
-0.118.0 storage product. Unresolved register rewritten in the user's
-plan dir.)
-
-(2026-11-12 publication pass: 0.141.0 is committed (the three-lane
-release + merges + wrap-up `6a33526`), pushed to origin main, tagged
-v0.141.0 (tip-tag precedent), and released on GitHub. Same pass:
-F-047 and F-050 pruned from FINDINGS.md (both verified and shipped in
-0.141.0 — the table is empty); the results/ run dirs cleared,
-including the NFS-stuck j11 dir once it freed; REQUIREMENTS.md and
-repair-plans/ carried nothing published to prune; the Unresolved
-register rewritten in the user's plan dir; memory purged with backup.
-The ITF template apt refresh was skipped at the user's request this
-cycle — templates remain as refreshed 2026-11-10.)
-
-(2026-11-17 publication pass: 0.142.0 is committed (pub 654d776 + the
-release-gate wrap-up through 6042728, the three-lane merges 5b3c7bc /
-a06f1bf, follow-up 14aa645), pushed to origin main (6a33526..6042728),
-tagged v0.142.0, and released on GitHub. Same pass: the 0.142.0 thread
-entries — pub's mint survey leg and release-gate wrap-up (binding
-fences + export-stall recovery), pub2's partition-row pools,
-scrub-pause verification, and the three docs rewrites
-(integrated-testing, data-structures, architecture C4), pub3's
-managed-pool scope, natural dialog sizing, and Detach gate — were
-removed, recoverable via `git log`; the Alignment out-data live
-remainder closed (proof confirmed 2026-11-12, evidence screenshot
-gone). Published-entry pruning of repair-plans / FINDINGS / results /
-REQUIREMENTS, the memory purge with backup, the ITF template apt
-refresh (zfstestvm1, zfstestvm2), and the Unresolved register rewrite
-in the user's plan dir rode the same pass.)
-
-(2026-11-23 publication pass: 0.143.0 is committed (release c80ea85 +
-the lane merges 02417e7 / 75ff153 + the j22 follow-up 23770ae), pushed
-to origin main (6042728..23770ae), tagged v0.143.0, and released on
-GitHub (body = the changelog entry, Released line stripped, Full
-Changelog link appended). Same pass: the 0.143.0 thread entries — the
-J22 world-enrichment phases 1-3, the cycle wrap-up, and the merged-tree
-j22 survey (F-052) — plus both accumulated lane-history blocks (pub2's
-0.142.0/0.143.0 entries, pub3's likewise) were removed, recoverable via
-`git log`; published-entry pruning of repair-plans / FINDINGS / results
-/ REQUIREMENTS, the memory purge, the ITF base-VM apt refresh
-(zfstestvm1, zfstestvm2), and the Unresolved register rewrite in the
-user's plan dir rode the same pass. Follow-ups, same cycle: the CI
-repair commits f3492b5/54cd0c0 (durable laws in agent memory,
-deferred-work note) were tagged v0.143.1 at 54cd0c0 and released with
-generated notes (no changelog entry — test-only point release); pub2
-and pub3 fast-forwarded to 54cd0c0. 0.143.0 was deployed and activated
-on both nodes by the owner (current → versions/0.143.0 verified on
-stewie and tweety 2026-11-24; owner reports no problems so far).)
-
-(2026-11-25 publication pass: 0.144.0 is committed (pub's release b01909d
-+ wrap-up c0b673c, pub2's lane wrap-up a2bb0f7 + release 86131bd, pub3's
-full-function/settings work 9b9b3ff + 9f4bb5a + lane wrap-up 036b764 +
-release 2ce6383, the PREEXISTING filing d428b91, both lane merges 78dc4e3 /
-9f4885f, and the merge follow-up 475ccbb), pushed to origin main
-(54cd0c0..475ccbb), tagged v0.144.0, and released on GitHub (body = the
-changelog entry, Released line stripped, Full Changelog link appended).
-Same pass: the 0.144.0 thread entries — the three-lane merge + wrap-up
-continuation, the J22 world-enrichment phases 2-5, and the merged-tree j22
-surveys — plus every re-arrived lane-history block (pub2's and pub3's
-0.142.0/0.143.0/0.144.0 unions) and the 0.142.0/0.143.0 cycle entries that
-rode them back in were removed, recoverable via `git log`;
-published-entry pruning of repair-plans (nothing open) / FINDINGS (F-053,
-F-054) / results (6 run dirs) / REQUIREMENTS (nothing published), the
-memory purge, the ITF base-VM apt refresh (zfstestvm1, zfstestvm2), and
-the Unresolved register rewrite in the user's plan dir rode the same
-pass.)
 ## Persistent gotchas (not documented in docs/)
 
 - Guest-agent probe: invalid ping argv was the root cause (2026-11-02):
@@ -399,64 +224,47 @@ pass.)
   rows*row_h + 60`; derive geometry tolerances from the implementation's
   pixel constants, never one host's row height.
 
+## Gotchas from the 0.145.x cycles (kept; not documented in docs/)
+
+- `local x` starts UNSET in bash — it does not copy the global's value; a
+  function that must read a caller's global of the same name reads it into
+  another local first (the migrate engine's volume rate limit was lost this
+  way).
+- A journey step that fails inside `$(...)` moves no failure counter and
+  prints no console line (`itf_step fail` in a resolver): set a variable,
+  read it in the caller.
+- Any journey that depends on a background actor must assert that actor's
+  own count, never only the outcome (j26 reads its mutator's
+  `mutations: N` line and fails below `ITF_J26_MIN_MUTATIONS` or on a
+  traceback — a first run passed with a crashed mutator).
+- Never retry a `BufferedWriter.write()` that raised `BlockingIOError`:
+  retrying the write duplicated bytes, retrying only the flush lost bytes.
+  Write real output through the descriptor (`os.write` loop).
+- A pull-step failure tail is `tail -n 15` of a `--progress` stream; any
+  single-line cause gets buried under fallout lines — echo the transport's
+  own lines with their positions.
+- Real-rsync tests: the pull shape (`localhost:<src> <local dst>`) is the
+  one whose pacer writes a non-blocking pipe; watch bytes under the
+  destination DIRECTORY (rsync writes a temp name); freezing the receiver
+  halts the chain only in the pull shape.
+- Export-scan tests that need the VM check patch `gui_helpers.shutil.which`
+  (the cache asks for `qm` first). The mock `log_msg` timestamp format is
+  pinned by `test_mock_log_line_starts_with_a_four_digit_year`.
+- The compute and ubuntu templates carry no `pv`; the ubuntu template
+  carries no rsync (j26 installs it). `zfs unmount` hides a dataset's
+  files — a scenario that writes into a mounted filesystem removes them
+  BEFORE it unmounts.
+- Never put an apostrophe in a comment inside a `bash -c '...'` block.
+- An Edit `old_string` typed with too little leading whitespace matches as
+  a substring and silently dedents the replaced lines — anchor at a line
+  start, review `git diff` + ruff after each batch.
+- `getattr(src, "read1", src.read)` evaluates the default eagerly — use
+  `hasattr`. `test_gui_infrastructure`'s import guard is full-suite-only:
+  no bare in-function GUI import in a test body.
+- Running shellcheck over the whole documented file list takes many
+  minutes — lint only the files touched.
+
 ## Active / parked threads
-
-(2026-11-17 cycle prune: the 0.142.0 campaigns — concurrency collisions
-(five fixes A-E), the campaign wrap-up pass, and the mint ITF template —
-are committed as 654d776; their thread entries were removed. Design lives
-in docs/ (concurrency-collisions, lock-manager, integrated-testing,
-itf-coverage, data-structures) and the gotchas in agent memory
-($$-in-subshell, process-substitution array appends, ScrubQueue's locked
-constructor load, the mint initrd/provision-boot laws).)
-
-- **Migrate… dataset scope (2026-11-30, done, uncommitted).** The Migrate
-  action grew a Datasets scope that rewrites one dataset with a profile
-  applied to the data itself (a new volblocksize/recordsize, recompression)
-  — in place, or through a holding pool that lends its space; the
-  pre-migrate copy is discarded (default) or kept. Pieces:
-  `bin/zfs-migrate-dataset` (a sourceable engine — actions build, swap,
-  rebuild, discard, rollback; its state file under
-  `<state dir>/migrate-dataset/` is written before any teardown so an
-  interrupted swap can be finished; device copies reuse the archive
-  engine's copy and hash helpers; filesystem copies read the dataset's
-  `.zfs/snapshot/<snap>` directory), `python/dataset_migrate.py`
-  (planning), `python/dataset_migrate_dialogs.py` (scope controls, review,
-  recovery dialog), the scope radio in `show_migrate_dialog`, the
-  Datasets-page **Migrate…** button, and the registrations (strict mode,
-  lock coverage, survey universe, requirements manifest, docs). Two
-  pre-existing library defects were fixed because the engine depends on
-  them: `iscsi_rebuild_torn_down` split its export record on colons
-  although a target IQN always contains colons (the LUN came back under a
-  scrambled name; every other suite stubs that function), and
-  `archive_create_parents` could not hand its result to a caller variable
-  named `created_root` (the archive/unarchive parent rollback never
-  fired). Test knobs: `ZFSUTILITIES_ZVOL_DEV_PREFIX` (iscsi-lib),
-  `ZFSUTILITIES_MIGRATE_STATE_DIR`, `MIGRATE_DATASET_DEV_POLL_INTERVAL` and
-  `MIGRATE_DATASET_DEV_POLLS` (engine).
-  - Measured on real ZFS (j21 probes p8–p12 on 2.2.2, 2.3.9 and 2.4.4;
-    the `migrate-*` payload scenarios through j11 on 2.3.9 and by hand in
-    the bare compute and ubuntu guests on 2.4.4 and 2.2.2): `zfs get` takes several
-    properties as ONE comma-separated word — space-separated, it reads the
-    first and treats the rest as dataset names (the holding-route property
-    pin gave up silently until fixed; the bash mock now enforces the real
-    grammar); `zfs rename` of a dataset with a dependent clone succeeds and
-    the clone's origin follows, while `zfs destroy -r` is refused until the
-    clone is gone; a clone must live on the origin snapshot's pool; a raw
-    copy's `keylocation` follows the stream form (`-Rw` keeps the source's,
-    a plain `-w` lands on `prompt`), so the engine sets it before
-    `load-key`; a raw receive keeps volblocksize.
-  - Traps worth keeping: `zfs unmount` hides a dataset's files — a payload
-    scenario that writes into a mounted filesystem removes them BEFORE it
-    unmounts; the ITF driver selects the baseline with the
-    `--template storage|compute|ubuntu|mint` FLAG (an exported
-    `ITF_JOURNEY_TEMPLATE` is silently ignored — two chain-2 "ubuntu"
-    reruns were storage guests); a stale guest apt index fails the lab
-    pool stage (`journeys/common.sh` now refreshes it first); the compute
-    and ubuntu templates carry no `pv`, so a hand-run of a paced transfer
-    there stops at `pv: command not found` (the engine reports it as a
-    resumable interruption and keeps the staging copy) — install `pv`
-    first; a fresh ubuntu guest holds the dpkg lock for
-    unattended-upgrade for a few minutes after boot.
 
 - **ITF: unbind the journeys from the OSs (2026-11-30, user-requested
   deferred work item — plan first, on the user's cue; not started).**
@@ -482,58 +290,6 @@ constructor load, the mint initrd/provision-boot laws).)
   silently cloning the storage template; the run record names the
   baseline; the journey table in `developer-guide/testing.md` becomes
   journey × baseline.
-
-- **Dependency graph for GitHub (2026-11-30, uncommitted).** `requirements-dev.txt`
-  is the complete pip manifest; `bin/check-prerequisites
-  --list-prerequisites` prints the installer prerequisites;
-  `share/dev/dependency-graph-snapshot.py` turns them into a dependency
-  snapshot; `.github/workflows/dependency-graph.yml` submits it on every push
-  to `main`; `.github/dependabot.yml` schedules version updates (pip and
-  actions) and ignores `mkdocs` `>=2`. The snapshot format is proven: it
-  was submitted once to a private throwaway repository on 2026-11-30 (HTTP
-  201; all 19 OS packages read back under `debian`), so a red submission
-  workflow on `main` means the workflow step, not the format. After
-  publication the
-  graph should list six pip packages, 15 single-node and 4 two-node OS
-  packages, and `actions/checkout`. The live graph's copy of
-  `requirements-dev.txt` predates 0.127.0 (no `matplotlib`); the manifest edit
-  triggers a reread, or the gear menu on Security → Dependabot forces one.
-  `developer-guide/index.md` says "GUI (optional)" while the checker fails
-  without those packages — filed in PREEXISTING.md (resolved 2026-11-30,
-  heading corrected).
-
-- **PREEXISTING resolution pass (2026-11-30, uncommitted).** Every entry
-  is resolved and the file is empty, including the last two of the 0.145.0
-  wrap-up: the bash harness now fails a suite whose defined `test_*`
-  function never ran, and each pytest-xdist worker makes its own lock
-  directory. Gotchas worth keeping:
-  - checkagainst print-once markers live under
-    `ZFSUTILITIES_RUN_DIR/checkagainst` (`ZFSUTILITIES_CHECKAGAINST_MARKER_DIR`
-    in `lib/paths.sh`); the sweeper and the marker-name list are in
-    `bin/bashinit` (`checkagainst_sweep_print_once_markers`).
-    checkagainst keys a marker on its own `$PPID`; `$$` and `$PPID` do not
-    change in a subshell, so the sweeper removes `$PPID` and `$$` to cover
-    a child process too. Never put an apostrophe in a comment inside a
-    `bash -c '...'` block.
-  - Every private Xvfb goes through `tests/python/private_xvfb.py`:
-    per-number `flock` plus ownership check against `/tmp/.X<n>-lock`;
-    every realized check stops it through
-    `alignment_realized_check._release_display()`. The harness draws on
-    89..80, the realized checks on 99..90, the starter probe on 69..60.
-  - An interrupted `zfs receive -s` leaves an INCOMPLETE dataset under the
-    destination's name, carrying a resume token. A mock that returns 8
-    without creating it hides real failures: `bin/zfs-migrate-dataset`'s
-    `rebuild` once refused that state ("not verified — discard it and
-    build again"), and a discard there would have destroyed the only
-    complete copy. The suite's mock now leaves the incomplete dataset
-    (measured facts in docs/docs/commands-and-modules/commands.md).
-  - Never source a test suite's preamble from outside `tests/`. With the
-    suite's variables unset, `md_reset` in `tests/test-zfs-migrate-dataset`
-    expands its `rm -rf` list to `/tmp` and `/dev` (it did, on 2026-11-30:
-    every dan-owned file directly under `/tmp` was deleted). Debug a single
-    test with a scratch copy INSIDE `tests/` (delete it after) or with
-    `bash -x tests/<suite>` into a log file.
-
 - **Guest-probe future work (validation COMPLETE 2026-10-23):** surface
   sample.pve_failure inside the Alignment view when VM layers are
   missing.
@@ -596,319 +352,3 @@ constructor load, the mint initrd/provision-boot laws).)
   WLR_BACKENDS=headless, cage) are the Xvfb analogs. The fence that
   carries over is private displays only — never the live session — not
   the X11 protocol.
-
-(pub2 lane history block, unioned at the 0.145.0 pub2-lane merge (2e18a13) — pruned at the next release prune. PREEXISTING retirements at this merge, each verified in the merged tree first: checkagainst print-once markers (moved to ZFSUTILITIES_CHECKAGAINST_MARKER_DIR in pub b7065f0), realized-check Xvfb race (tests/python/private_xvfb.py in pub b7065f0), snapshot-dialog tooltip flake (per-worker xdist lock dirs in pub b7065f0), stewie desktop menu entry (already retired in pub b7065f0), SC2129 in test-itf-survey-journey (already fixed in pub2's wrap-up — shellcheck -S style clean), and ITF pool staging apt refresh (apt-get update -qq present in tests/integrated/journeys/common.sh).)
-
-## 2026-11-30 (pub2) — Settings backup: pool copy fails on stewie; offline-pool line to DEBUG (uncommitted)
-
-- Symptom: the nightly `backup-settings` (0.144.0 on stewie since
-  2026-11-25) skipped every online pool at the pool copy and ended in
-  the FATAL; no backup has ever been written there. The copy step
-  discarded `cp`'s own error, so the log could not say why.
-- Proven: plain `cp -f` from `/tmp` onto the same datasets works on
-  stewie (`export-iscsi-state`), so `cp -a`'s preserve-everything is
-  what fails.
-- Proven in the lab: the unmodified script succeeds on a
-  same-generation guest (PVE template: kernel 7.0.14-pve, ZFS
-  2.4.4-pve1, coreutils 9.7, tmpfs `/tmp`, `acltype=off`) —
-  interactive, under the real cron daemon, two-node, kernels -22 and
-  -28, stewie-like modes/timestamps/sizes. That repro missed the one
-  variable that matters: it staged a `config.json` WITHOUT an ACL.
-- Trigger (verified read-only on stewie 2026-11-30; the pub3 lane's
-  notes pointed at it first): `/var/lib/zfsutilities/config.json`
-  carries an extended ACL (`user:dan:r--`, xattr `system.posix_acl_access`
-  — the `+` in `ls -l`); it is the only settings file that does. The old
-  installer's `cp -f -p` copied that ACL onto the staged file, and the
-  old pool write's `cp -a` then tried to set it on a dataset mounted
-  `noacl` (`acltype=off`, the Proxmox default). ZFS refuses; `cp -a`
-  treats the refusal as fatal; every pool is skipped. `export-iscsi-state`
-  works on the same datasets because its `cp -f` preserves nothing.
-- OVERLAP with the pub3 lane: per its notes it has coded its own fix for
-  this same failure (tar pipe / `cp --preserve=ownership,timestamps` +
-  `chmod --reference`, plus temporary mounts for unmounted datasets) and
-  its own `survey_recipe_backup_settings`. Both lanes now touch
-  `bin/backup-settings`, that recipe name, the universe row, and several
-  of the same doc pages — the owner: the lane merge sorts it out.
-- Fix, independent of which attribute fails: `install_settings_file` =
-  `cp -f` content → `chmod --reference` (required) → `touch -r`
-  (optional; a VERB line on refusal) → `mv`; `copy_settings_tree`
-  drives the pool write and the same-second refresh through it; every
-  WARN on the path carries the tool's error text. Ownership and xattrs
-  are no longer carried (every settings file is root:root on both nodes
-  — no visible change).
-- `log_debug` added to bashinit (sibling of `log_verb`; shown only
-  under a `DEBUG` gate). The offline-pool line uses it. The sibling
-  "no usable mountpoint" INFO in `lib/iscsi-lib.sh` is untouched — user:
-  postpone, the pub3 lane works on a related issue.
-- Tests: test-backup-settings (the new tests red-proven on the old
-  script; the umask test is the green guard for the explicit mode step),
-  test-logging (`log_debug` + the bare-DEBUG law), test-itf-survey-journey
-  (the new recipe's verdicts). The survey leg `cli-backup-settings` is
-  bespoke now: a real backup on the lab pools. It ran `--list` only,
-  with no assertion — why the write path reached production unexercised.
-- Verified in the lab, all on a stewie-generation guest (PVE template,
-  kernel 7.0.14-pve, ZFS 2.4.4-pve1, dataset mounted `noacl`), with the
-  production ACL shape written onto `config.json`:
-  - controlled 2×2 — the committed code fails only with the ACL (rc 1,
-    nothing written; `WARN: Could not copy settings into … — pool
-    skipped` and the FATAL, the production lines number-for-number) and
-    succeeds without it; the fixed code writes in both cases;
-  - the tool's own text, replayed by hand on the staged set:
-    `cp: preserving permissions for '…/config.json': Operation not
-    supported`;
-  - restore round trip with the fixed installer: content and modes back,
-    rollback copy kept, no leftovers;
-  - under the real cron daemon (two-node, one offline pool): `✓ Settings
-    backup written to 1 pool(s)`, the DEBUG line out of cron.log and in
-    the session log, exact modes on the pool.
-- Survey recipe, real function against a real storage-template guest
-  (three RAIDZ1 test pools): pass — an entry on each pool with
-  `config=600 profile=664 manifest=yes`, three `--list` rows, the created
-  datasets destroyed by the convergence. The j22 journey itself went red
-  at the lab's pool-staging stage before any item ran (PREEXISTING:
-  "ITF pool staging installs parted without refreshing apt"); that stage
-  was completed by hand in the kept guest. A single-item replay IS
-  accepted by the journey: `ITF_SURVEY_ARCHIVE=<archive>` with `format
-  1`, `world {"variant": "thin"}`, `items` = `cli-backup-settings` (a
-  universe-digest mismatch is informational). No guest remains.
-- Lab hazard learned: `itf-template-pve` bakes `vmbr0 … static
-  10.0.0.154/16` into `/etc/network/interfaces`, so concurrent clones of
-  it share one address. That (not DHCP) put my guest and the pub3 lab's
-  compute guest on the same address; one batch of mine ran on their
-  guest and failed on every step (no paths there). The safe shape is a
-  clone with no NIC, driven through `qm guest exec` (harness memory).
-- Post-deploy watch (owner's cue): the 00:17 run on stewie should log
-  `✓ Settings backup written to 3 pool(s)` (threeamigos, NVME1, temp; 4
-  if fivebays is mounted). If a pool is still skipped, its WARN now
-  names the tool's error.
-- Seen in the cron log, not defects: `root-backup-dailybackup2 rc=255`
-  on 2026-11-26 12:00 = three rsync pulls from the guest `rocky`, which
-  was unreachable (ssh's exit code); `fivebays ... no usable
-  mountpoint` since 2026-11-29 = the pool was rotated out 2026-11-28
-  20:29 and re-imported with its datasets unmounted. `node.conf` on
-  stewie still lists `z22tb`, which is not imported (the node's other
-  imported pool is `z40tb`).
-
-## 2026-11-30 (pub2) — Backup rate limit governs pull steps: the pacer inside rsync's transport (uncommitted)
-
-- User question: does the Backup page's rate limit apply to pull steps? It
-  did not, on either run path — `build_rsync_command` took no rate, and
-  the enclosure caps never reached pulls. Proven on stewie (read-only):
-  the 12:00 `root-backup-dailybackup2` session logged pull commands with
-  no limit beside a send/receive carrying `transfer_rate_limit="150M"`.
-- First cut used rsync's `--bwlimit`. User requirement (same day):
-  `--bwlimit` is an average, not a hard cap — "It needs to be a hard cap",
-  the pacer's. Measured at the stream (tap, 4 MiB/s cap, 32 MiB):
-  `--bwlimit` put 480 KiB on the wire in under 2 ms; neither limiter
-  caught up after a 3 s sender stall (bwlimit: 4.25 MiB in the first
-  resumed second), so the difference is burst size, not catch-up.
-- Three facts the design rests on (all measured before planning):
-  - The pacer was NOT a transparent relay: `src.read(chunk)` blocks for a
-    full chunk (64 KiB–16 MiB), so a 5-byte message arrived only at EOF —
-    harmless for a continuous `zfs send`, fatal for rsync's protocol.
-  - A remote-shell script that WAITS on the stdin-side limiter deadlocks
-    at teardown: rsync waits for its rsh child, the limiter waits for
-    rsync. The transport must be the process rsync sees.
-  - A pull needs nothing on the remote host: the data arrives on this
-    host's `ssh` stdout.
-- `lib/pace_stream.py` is a transparent relay now: `read1` (fallback
-  `read`), at most 64 KiB per read, each read charged its own bytes, and
-  a sleep only when the lead is ≥ 5 ms. `chunk_size_for` is unchanged
-  (burst bound and forfeit window). Read-request size is what cost
-  throughput: 16 MiB requests allocate a fresh 16 MiB buffer per ~64 KiB
-  pipe read. Spot-check on the final code, 1 GiB stream: 100M → both
-  loops 99.7 MiB/s; 1G → 548 (old) vs 669 MiB/s (new); unpaced ceiling
-  617 vs 853 MiB/s (a busier machine than the investigation's 575 → 1460);
-  less CPU in every case.
-- New `lib/rsync-paced-rsh`: rsync's remote shell. Two pacers as side
-  processes (process substitution), then `exec` replaces the helper with
-  the transport (`ssh`, or a shell in `--local` mode). `--local` must run
-  the server command through `bash -c "exec $*"`: rsync protects remote
-  arguments with backslashes (`dan\(NFS1\)`) that a remote login shell
-  strips and a bare exec does not. No `bashinit` (a directly executed
-  script would open a session log per step). Deployed by the `lib/` copy.
-- `build_rsync_command`: `--rsh='<helper> [--local] <rate>'` for pull,
-  push, local, and log-wrapped shapes; a local copy is presented
-  remote-style (`localhost:` destination + `--whole-file`). Remote→remote
-  (rsync runs on the source host; this host streams nothing) keeps
-  `--bwlimit` through `rsync_bwlimit`, with an INFO line; its 1K floor and
-  2T ceiling lines apply only there. `resolve_rsync_rate` skips a limited
-  step with a WARN when the helper is missing — never silently unlimited.
-- User decisions kept: a rate below 1 KiB/s is never a reason to skip
-  (the pacer honors it exactly); an invalid-grammar rate (including `0`)
-  skips that pull with a WARN and a profile run reports rc=11.
-- Validated read-only against stewie during the investigation (real sshd,
-  rsync 3.5.0): 607 KB at 300K in 2.04 s; ssh failure still 255. Both
-  cancel paths unwind (scheduled runner: group SIGTERM; GUI runner:
-  terminate rsync only) — rc 20, no survivors, no partial file.
-- Tests: `test_pace_stream` relay contract (incl. five bytes on an open
-  pipe), `test_command_builders`, `test_profile_runner`, new bash suite
-  `tests/test-rsync-paced-rsh` (red-proven: with the committed pacer
-  swapped in, the tiny-copy check stalls to its timeout), and
-  `test_rsync_paced_rsh_real.py` (replaces the morning's bwlimit suite).
-  Neither needs a manifest capability; both skip without rsync.
-- Gotchas this session: (1) an Edit `old_string` typed with too little
-  leading whitespace still matches as a substring and silently dedents
-  the replaced lines — anchor at a line start, review `git diff` + ruff
-  after each batch; (2) `getattr(src, "read1", src.read)` evaluates the
-  default eagerly — use `hasattr`; (3) `test_gui_infrastructure`'s import
-  guard is full-suite-only — no bare in-function GUI import in a test
-  body, hand the module back from a helper under `mock_gtk`; (4) running
-  shellcheck over the whole documented file list takes many minutes —
-  lint only the files touched.
-- Not touched: `bin/zfsdailybackup` / `bin/rsync-dailybackup` (site-owned
-  CLI template pulls). Pyright (not a project gate) still reports nine
-  optional-access findings in untouched code.
-- After deploy, stewie's pull commands should carry
-  `--rsh='…/lib/rsync-paced-rsh' 100M` for the `100M` profile (the
-  activity limit wins there — the threeamigos cap is 175M) and `… 150M`
-  for the `150M` one; the four `stewie:` rows take the `--local` transport.
-
-(pub3 lane history block, unioned at the 0.145.0 pub3-lane merge (1557651) — pruned at the next release prune. PREEXISTING retirements at this merge, each verified in the merged tree first: realized-check Xvfb race (tests/python/private_xvfb.py in pub b7065f0), snapshot-dialog tooltip flake (per-worker xdist lock dirs in pub b7065f0), and stewie desktop menu entry (already retired in pub b7065f0). Reconciliation: bin/backup-settings keeps pub2's content-copy install_settings_file / copy_settings_tree + log_debug offline-pool skip together with pub3's state_dataset_mount / state_dataset_finish temporary-mount and lock open/close; survey-lib.sh keeps pub3's 3-leg survey_recipe_backup_settings.)
-
-## 2026-11-30 (pub3) — Pool-resident writes: temporary mounts + the nightly backup failure
-
-User cue: "Does ZFSutilities now require all pools to be mounted?" — the
-settings backup had failed on stewie every night since the 11-26 deploy.
-User decisions: temporary mounts, and only for datasets unmounted at
-runtime; the restore side (`--list`/`--restore`) included; a dan-side copy
-reproduction inside /temp/extrabackups authorized.
-
-- Root cause of the nightly failure (reproduced as dan on stewie):
-  /var/lib/zfsutilities/config.json carries a POSIX ACL (`user:dan:r--`,
-  set outside the product — the product has no ACL code). cp's mode
-  preservation (-p, -a) carries the ACL along, and the pool datasets are
-  `acltype=off`: "preserving permissions … Operation not supported", on
-  that one file, in every preserve variant.
-- Copy fix: the tree copy is a tar pipe (tar stores an ACL only with
-  --acls); single-file copies are `cp --preserve=ownership,timestamps` +
-  `chmod --reference`. A pool copy carries content, mode, owner, and
-  timestamps — never an ACL; a restore does not recreate one (documented).
-- Second defect (the user's real question): state_dataset_mountpoint
-  tested only `-d` on the mountpoint path — an unmounted dataset with a
-  leftover directory would take the write and be reported as written.
-- lib/iscsi-lib.sh: state_dataset_mount <pool> [nocreate] /
-  state_dataset_finish replace it. Sequence: non-blocking `w` lock on the
-  dataset (WARN names the holder through the new
-  zfslock_conflict_holder), create on first use (never for readers),
-  temporary mount when unmounted at runtime (INFO line, EXIT-trap
-  backstop via append_exit_trap), findmnt path verification (leftover
-  directory / shadowed mount refused), unmount guard (zfs unmount
-  cascades — a mount beneath keeps the dataset mounted). zfs unmount does
-  NOT remove the mountpoint directory (measured on the lab guest, ZFS
-  2.3.9, and visible as stewie's residual zfsutilities-manifests dirs), so
-  the unmount rmdir's a directory the mount itself created and leaves one
-  that was already there. Fail closed when
-  the lock manager is not loaded. Direct calls only — both scripts stopped
-  calling through `$(...)`.
-- backup-settings: --list/--restore open datasets the same way and never
-  create one; `_settings_existing_mountpoint` gone; every cp/mv/zfs
-  failure logs the tool's error text (the old WARNs discarded it — which
-  is why the nightly cause was invisible).
-- Harness law (both bash suites): the script now captures tool stderr in
-  nested command substitutions, so mock state set there is lost — mount
-  state and created datasets live on the FILESYSTEM (`.ds/` registry +
-  `.mounts/` markers) and the fake ZFS hides a dataset's files while it is
-  unmounted. Red-proofs via a swap-and-restore driver (/tmp): reverting
-  each behavior alone fails exactly its own tests (copy, temp mount, path
-  check, lock, unmount guard).
-- Survey: the `cli-backup-settings` row was a vacuous pass (`--list`, any
-  rc, no assert). Now bespoke — survey_recipe_backup_settings: a real
-  backup on the pools the node writes to, the temporary-mount leg,
-  --list/--restore from the unmounted dataset (over a planted leftover
-  directory, left as found); destroys only what it created and puts
-  pre-existing datasets back as found. Live-proven on the two-node lab:
-  the journey is green with it (run-20261130-121056).
-- ITF harness fix (outside the plan, it blocked the journey): the pool
-  staging script installed parted without `apt-get update`; the template's
-  lists had gone stale and the mirror answered 404
-  (run-20261130-105346). The refresh is now part of the step.
-- Docs: commands.md, two-node.md, modules.md (iscsi-lib.sh + the
-  zfslockmanager row), messages/index.md (new refusal rows, plus three
-  WARNs that had no row), data-structures.md (also corrects "offline
-  pools are skipped with a warning" to the informational note),
-  lock-manager.md + concurrency-collisions.md (both scripts listed),
-  testing.md, integrated-testing.md, gtk-gui.md, GLOSSARY (`state
-  dataset`, `temporary mount`), journeys/README.md.
-- Open for the owner: deploy, then check the next nightly log on stewie —
-  fivebays should show "Mounted fivebays/zfsutilities temporarily" and be
-  `mounted=no` again afterwards.
-
-## 2026-12-01 (pub) — Paced pull dies on a would-block: production rc 10/12 (uncommitted)
-
-- Incident: both runs of stewie's `root-backup-dailybackup2` today (12:00
-  under 0.145.0, 15:30 under 0.145.1) failed the rocky `/home` pull
-  mid-stream — the first production runs through `lib/rsync-paced-rsh`.
-  `/etc` and `/root` passed; everything after the pull succeeded.
-- Cause (owner-supplied evidence: `rocky:/var/log/zfsutilities/rsync-pull.log`):
-  `pace_stream: [Errno 11] write could not complete without blocking`.
-  rsync starts its remote shell with a NON-BLOCKING stdout (upstream
-  `pipe.c` comment: "ssh relies on stdout being non-blocking"; stdin is
-  forced blocking). The stdout-side pacer inherited it and treated the
-  would-block as an error. A receiver busy with the filesystem (hundreds of
-  thousands of tiny Brave cache files) stops reading; the socket fills; the
-  next write would block.
-- Fix: `lib/pace_stream.py` writes a real output through its descriptor
-  (`os.write` loop, waits for writability on would-block, resumes at the
-  partial-write offset) and waits out a would-block on the read side too.
-  In-memory sinks (the unit fakes) keep `write()` + `flush()`.
-- Diagnosability: the wrapper's failure snippet now also echoes every
-  `pace_stream:` / `rsync-paced-rsh:` line from the full capture with its
-  line number (the 15-line tail had buried the cause ~70 lines up);
-  `_diagnose_rsync_failure` names the paced transport ahead of rsync's
-  fallout (`The paced transport failed: ...`).
-- Tests: `test_pace_stream` (non-blocking stdout + stalled consumer, both
-  pipes full; non-blocking stdin), `test_rsync_paced_rsh_real` (pull shape,
-  receiving rsync SIGSTOPped mid-file, rc 0 + identical), `test_command_builders`
-  (transport-line echo for the pull and local wrappers, the diagnosis).
-  All red-proven on the unfixed tree first.
-- ITF: new journey `j26-paced-pull-live-source` (storage + ubuntu guests,
-  real ssh, live-changing Brave-shaped `/home`, paused receiver + cap).
-  Green at the full defaults on run-20261201-164500; the green verdict
-  tears its own guests down.
-- A genuinely live source can end the pull with rsync's rc=24 (source
-  files vanished) — non-fatal by design ("Source files vanished during
-  transfer"); the journey accepts 0 or 24 and forbids transport fallout.
-- Gotchas learned (none documented elsewhere):
-  - A `BufferedWriter.write()` that raises `BlockingIOError` is ambiguous:
-    retrying the write duplicated bytes, retrying only the flush lost
-    bytes (both measured). Never retry at the buffered level.
-  - A real-rsync repro of the pull-side pacer must use the PULL shape
-    (`localhost:<src> <local dst>`); the suite's existing push shape paces
-    the other direction, whose pacer writes a blocking pipe.
-  - rsync writes the destination under a temp name: watch bytes under the
-    destination directory, never the final file, to detect "started".
-  - Freezing the receiver halts the chain only in the pull shape; the
-    pacer dies within milliseconds even before SIGSTOP on a fast host.
-  - The ITF ubuntu template does not carry rsync; the journey installs it.
-  - A green journey can hide a dead helper: the first full-size j26 run
-    passed leg 1 while its mutator had crashed on iteration 2 (KeyError in
-    its name sampling). The journey now reads the mutator's own
-    `mutations: N` line and fails below `ITF_J26_MIN_MUTATIONS` or on a
-    traceback. Any journey that depends on a background actor must assert
-    that actor's own count, never only the outcome.
-  - Pull-step sources are `host:/path`; `root@host:/path` is accepted as
-    the same endpoint since the 0.145.2 wrap-up, and any other user is
-    refused with a WARN that names the field (`rsync_endpoint_problem`
-    in `python/command_builders.py`; both run paths call it first).
-  - The step's failure tail is `tail -n 15` of a `--progress` stream; any
-    single-line cause gets buried under fallout lines. Hence the echo.
-- Wrap-up 0.145.2 (same day): the reviewers' finds are fixed and in the
-  changelog. Laws worth keeping:
-  - `local x` starts UNSET in bash — it does not copy the global's value;
-    a function that must read a caller's global under the same name reads
-    it into another local first (the engine's volume rate limit was lost
-    this way).
-  - A step that fails inside `$(...)` moves no counter and prints no
-    console line (`itf_step fail` in a resolver): set a variable, read it
-    in the caller.
-  - The pacer's wait is bounded (`MAX_IDLE`, env
-    `PACE_STREAM_MAX_IDLE_SECONDS`, default an hour).
-  - Export-scan tests that need the VM check must patch
-    `gui_helpers.shutil.which` (the cache asks for `qm` first).
-  - The mock `log_msg` timestamp format is pinned by
-    `test_mock_log_line_starts_with_a_four_digit_year`.
-- The fix is committed with 0.145.2 (result in the turn report). Open for
-  the owner: deploy; the noon `root-backup-dailybackup2` still uses the
-  unfixed transport until then. Production confirmation = the next
-  scheduled run after deploy.
