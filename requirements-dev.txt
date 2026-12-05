@@ -9,12 +9,12 @@
 # zfsutils-linux, rsync, smartmontools) are installed via the OS package
 # manager. bin/check-prerequisites --list-prerequisites names them; see
 # docs/docs/developer-guide/dependency-graph.md.
-pytest>=7.4
-pytest-xdist>=3.0
+pytest>=9.2.0
+pytest-xdist>=3.8.0
 # The realized Performance-page check must exercise the production
 # matplotlib renderer on CI, not just the Cairo fallback; the wheel ships
 # the GTK3-Agg backend against the system python3-gi.
-matplotlib>=3.6
+matplotlib>=3.11.2
 
 # Documentation tooling: the docs-integrity suite parses mkdocs.yml with
 # pyyaml, and the GUI docs-viewer suites need the built site. MkDocs is
