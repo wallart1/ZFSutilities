@@ -155,13 +155,12 @@ or lateral jump after that first deliberate rewind, so a walk can only
 age forward. Related: world variant.
 ## compositing
 
-A desktop feature that lets the window manager draw windows with
-transparency. The GUI's modal-dialog dimming fades every other window
-while a dialog is open, and that fade is an opacity effect, so it needs
-a compositing manager — enabled by default on Cinnamon and most Linux
-desktops. Without compositing the dimming silently does nothing: the
-other windows stay at full appearance and the dialog still blocks input
-normally.
+A desktop feature that lets windows be drawn with transparency. The
+GUI's modal-dialog dimming paints a translucent black sheet over every
+other window's contents while a dialog is open; on a composited desktop
+the sheet blends with what is under it, and without compositing it
+renders as a flat dark tint. Either way the sheet is only a visual cue:
+the dialog blocks input on its own. See modal sheet, window manager.
 
 ## config version
 
@@ -755,6 +754,18 @@ the bash suites. The standing rule is mock fidelity: a mock must model
 the real tool's actual behavior, because an unfaithful mock lets tests
 pass vacuously — green while proving nothing.
 
+## modal sheet
+
+The translucent black layer the GUI lays over the contents of each of
+its other windows while a modal dialog is open — the "darkened, as if
+under a black sheet" look that replaced the older see-through fade. The
+sheet is a layer INSIDE the window (the window's own contents are wrapped
+in an overlay), not a window of its own: the desktop never places it, so
+it cannot cover the dialog, follow the user to another workspace, or
+outlive the GUI, and it takes no input — the dialog blocks input on its
+own. The window's title bar is drawn by the desktop and stays normal.
+Related: compositing, window manager.
+
 ## mount namespace
 
 Each process on Linux sees mounts through a namespace: containers
@@ -1339,6 +1350,17 @@ the plumbing around the GUI: finding the logged-in desktop user for
 run-completion notifications works by asking who owns the X11 display
 socket, and there is no Wayland equivalent of X11's ask-every-window
 query. Wayland-session support is a parked thread in SESSION_NOTES.md.
+
+## window manager
+
+The desktop program that places windows on screen, draws their title bars
+and decides which one is on top and which workspace it belongs to
+(Cinnamon's is called Muffin). A window the GUI creates for itself is at
+the window manager's mercy — which is why the modal sheet is a layer
+inside the window instead. Test displays made with Xvfb have no window
+manager at all, so they cannot show stacking, workspace or focus
+problems; that needs a real desktop session (the j28-gui-modal-sheet
+ITF journey). See modal sheet.
 
 ## worktree
 

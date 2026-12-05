@@ -833,3 +833,55 @@ reproduction inside /temp/extrabackups authorized.
 - Open for the owner: deploy, then check the next nightly log on stewie —
   fivebays should show "Mounted fivebays/zfsutilities temporarily" and be
   `mounted=no` again afterwards.
+
+## 2026-12-05 (pub2) — Modal dark sheet (in-window overlay) + zfsdelsnap age line at VERB (uncommitted)
+
+- FIRST SHEET DESIGN FAILED on the dev desktop (user rebooted to recover): a
+  separate override-redirect top-level window was stacked OVER the modal by
+  Muffin, swallowed the mouse, was sticky across workspaces. Xvfb checks
+  were green because Xvfb has NO window manager. Removed entirely
+  (incl. the ctypes/X11 stacking code).
+- Now: `gui_helpers._ModalSheet` wraps the window's content widget in a
+  `Gtk.Overlay` and lays a black EventBox layer (alpha `MODAL_DIM_DARKNESS`)
+  inside the window; insensitive + `set_overlay_pass_through`; content
+  widget put back on close. Everything raise-prone is built BEFORE the
+  target is touched. Title bar stays normal (user-accepted). No X11
+  dependency left. State machine / AST audit unchanged.
+- New ITF journey `j28-gui-modal-sheet` (+ `survey/j28_modal_sheet_driver.sh`):
+  mint template clone, product installed, private Xorg (dummy driver) +
+  genuine `cinnamon-session`, GUI as root, modal judged from outside by
+  `_NET_WM_PID`. Dev-tarball only.
+- Gotchas (not in docs): Xvfb publishes no monitor modes → Muffin logs
+  "Invalid mode" and never manages — use `Xorg -config` with the `dummy`
+  driver; `wmctrl -m` prints `Name:`; Cinnamon 6 does NOT publish
+  `_NET_WM_CM_S0` (a real 6.6 desktop leaves it unset) — do not gate on it;
+  a cold Cinnamon start on the software-rendered VM takes >60 s; client
+  area starts BELOW the title bar (xwininfo absolute Y); `xdotool key
+  --window` is XSendEvent and GTK ignores it (use windowactivate + key);
+  `timeout` cannot wrap a shell function; GtkOverlay: `set_overlay_pass_through`
+  (not `overlay_pass_through`), the sheet needs its own window (EventBox)
+  or it hides under content windows, and hexpand/vexpand to fill; a
+  synthesized click aimed at the toplevel window reaches NO GTK widget —
+  target the widget's event window and keep a positive control; GTK keeps a
+  dialog shown+grabbing after `run()` until the caller destroys it.
+- ITF: the run lock is machine-global across lanes (waited 3–7 min twice);
+  journey numbers j26/j27 are taken by the sibling lane.
+- `bin/zfsdelsnap`: the minimum-age refusal is `log_verb` (was WARN);
+  `tests/test-zfsdelsnap` gained `test_minage_gate_line_hidden_by_default`.
+- Docs: user guide, coding-policies law, testing.md rows,
+  integrated-testing.md (j28 section), journeys README, GLOSSARY (`modal
+  sheet`, `compositing`, `window manager`), messages index row.
+  VERSION/changelog untouched.
+
+## 2026-12-05 (pub2) — 0.145.3 development-cycle wrap-up
+
+- Step 2: line-length repairs only (j28 journey + driver, test-zfsdelsnap,
+  modal_sheet_realized_check, two committed gui_helpers busy-reason
+  strings); journey header step list gains `modal-reopened`; the test's
+  "UNSET" gate label became "default" (an empty gate is no gate).
+- Step 5: two doc claims narrowed — the user guide no longer says the
+  sheet "looks the same on X11 and Wayland" (Wayland is untested here);
+  integrated-testing no longer says the first sheet "shipped" broken (it
+  never reached a release).
+- Step 7: full suite without soaks green; skips = soak suite + root-gated
+  e2e. PREEXISTING.md (pub2) stays empty.

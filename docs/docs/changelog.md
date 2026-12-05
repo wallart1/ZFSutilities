@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.145.3
+
+*Released 2026-12-05*
+
+### Changed
+
+- **Other windows darken differently while a dialog is open.** The GUI
+  used to fade every other window to a see-through look; it now lays a
+  dark, translucent sheet over each window's contents. The window's
+  title bar keeps its normal appearance. The sheet is part of the window
+  itself, so it cannot cover the dialog, take the mouse away from it,
+  follow you to another workspace, or stay behind after the dialog
+  closes or the GUI exits. The windows are still blocked until the
+  dialog closes. Without desktop compositing the sheet shows as a flat
+  dark tint instead of a see-through one.
+
+### Fixed
+
+- **A snapshot kept by its minimum age no longer raises a warning.**
+  `zfsdelsnap` reported a snapshot that is younger than the minimum age
+  as `WARN`, although keeping it is the expected outcome of the policy.
+  The line is now `VERB`: it is kept in the session log and is shown in
+  the GUI log viewers, but it stays off the terminal unless the message
+  gate is `VERB` or `DEBUG`. The snapshot is still kept.
+
+### Developer
+
+- New developer test `j28-gui-modal-sheet`: runs the installed GUI in a
+  real Cinnamon session and checks the modal dialog from outside the
+  process (windows owned, keyboard and mouse, workspace switch, nothing
+  left behind, clean exit). Anything the window manager can see should
+  pass this journey; the Xvfb checks cannot see window stacking.
+- New realized-window check for the modal sheet (private Xvfb): the
+  sheet is a layer inside the window, fills it without resizing it,
+  blocks no input on its own, and the original content widget is
+  restored on close.
+
 ## 0.145.1
 
 *Released 2026-12-01*

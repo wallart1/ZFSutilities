@@ -395,12 +395,19 @@ cells whose text does not fit the column are clipped with an ellipsis
 ## Modal Dialog Dimming
 
 While a modal dialog is open, the GUI dims every other window it is
-showing. The dimmed windows are disabled: they cannot take input until the
-dialog closes. Each window returns to its normal appearance when the
-dialog finishes, including when a dialog opens on top of another dialog.
-The dimming relies on desktop compositing, which most Linux desktops
-enable by default; without it, the other windows simply stay at full
-appearance.
+showing: a translucent black sheet is laid over each window's contents,
+so the window looks darkened rather than faded. The window's title bar is
+drawn by the desktop and keeps its normal appearance. The dimmed windows
+are disabled: they cannot take input until the dialog closes. Each window
+returns to its normal appearance when the dialog finishes, including when
+a dialog opens on top of another dialog.
+
+The sheet is a layer inside the window itself, so the desktop never has
+to place it: it cannot cover the dialog, follow you to another workspace,
+or remain after the GUI closes. The sheet is drawn by the GUI's own
+toolkit inside the window and uses no desktop-specific mechanism. Without
+desktop compositing the sheet shows as a flat dark tint instead of a
+see-through one; the dialog still blocks input normally.
 
 ## Dashboard Tab
 

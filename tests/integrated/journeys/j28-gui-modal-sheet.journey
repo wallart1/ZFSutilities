@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# j28-gui-modal-sheet.journey — the GUI's modal darkening under a real
+# Cinnamon desktop.
+#
+# The modal-dialog dimming lays a translucent black sheet over every other
+# GUI window while a modal is open. Its first design (2026-12-05) was a
+# separate top-level window, which a window manager stacked ABOVE the
+# modal, made unresponsive to the mouse, and showed on every workspace —
+# and the unit/realized checks could not see any of it, because they run on
+# a bare Xvfb with no window manager. This journey is the missing judge:
+# it runs the installed GUI in a genuine cinnamon-session (Muffin window
+# manager + compositor) and checks the modal from outside the process,
+# the way a user meets it.
+#
+# Guest state required: the mint desktop baseline template (bare Cinnamon,
+# no product). The product joins through the first-time-user installer,
+# as j22's mint leg does. ITF_SW_SOURCE must be dev-tarball.
+#
+# Steps (survey/j28_modal_sheet_driver.sh, in the guest):
+#   deps, session, desktop      a Cinnamon session with Muffin really is
+#                               running — the journey refuses to judge
+#                               without it
+#   gui-start                   the main window appears and names its owner
+#   modal-opened                Help > About opens the dialog
+#   no-extra-window             the GUI owns exactly main + dialog
+#   dialog-keyboard             Escape closes the dialog
+#   modal-reopened              Help > About opens the dialog again
+#   workspace                   nothing follows the user to workspace 2
+#   dialog-mouse                a click on Close closes the dialog
+#   main-mouse                  a click on the menubar opens a menu
+#   clean-state                 only the main window remains
+#   terminate                   the window close request ends the GUI
+# Screenshots (before / modal / other workspace / after) are pulled into
+# the run directory for the operator to look at.
+
+# shellcheck source=common.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
+# shellcheck source=survey-lib.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/survey-lib.sh"
+
+journey_main() {
+    local gname="j28-gui-modal-sheet"
+    if [[ "${ITF_SW_SOURCE:-}" != "dev-tarball" ]]; then
+        itf_step fail "site config: dev tarball source" \
+            "ITF_SW_SOURCE=${ITF_SW_SOURCE:-?} — set dev-tarball (the tree" \
+            "under test is pushed from dev)"
+        return 1
+    fi
+    local placement template base
+    placement="$(itf_journey_profile_placement mint)" || return 1
+    read -r template base _ <<< "$placement"
+    itf_step info "journey start" \
+        "j28 GUI modal sheet; template=$template base=$base"
+
+    # ------------------------------------------------------------------
+    # Lab: the desktop baseline, the tree under test, the first-time install
+    # ------------------------------------------------------------------
+    local -a lab_args=(--template "$template" --base "$base" --bare-baseline)
+    itf_single_node_lab_main "$gname" "${lab_args[@]}" || return 1
+    local guest_ip="$J_GUEST_IP"
+    if [[ -z "$guest_ip" || "$guest_ip" == "-" ]]; then
+        itf_step fail "guest address" "no usable IP in the guest record"
+        return 1
+    fi
+
+    itf_journey_stage_download "$guest_ip" || return 1
+    itf_survey_install_baseline "$guest_ip" || return 1
+
+    # ------------------------------------------------------------------
+    # The driver: dev-side test code, pushed independently of the tree
+    # under test (the survey probe's rule).
+    # ------------------------------------------------------------------
+    local driver="$ITF_ROOT/survey/j28_modal_sheet_driver.sh"
+    if [[ ! -f "$driver" ]]; then
+        itf_step fail "driver staged" "missing $driver"
+        return 1
+    fi
+    itf_guest_exec "$guest_ip" 'mkdir -p /root/j28-harness' > /dev/null 2>&1
+    if ! itf_guest_put "$guest_ip" "$driver" /root/j28-harness/driver.sh \
+            > "$ITF_RUN_DIR/j28-put.log" 2>&1; then
+        itf_step fail "driver staged" "see j28-put.log"
+        return 1
+    fi
+    itf_step pass "driver staged" "j28_modal_sheet_driver.sh in the guest"
+
+    local out="$ITF_RUN_DIR/j28-driver.out" rc=0
+    # The bound lives guest-side: timeout runs programs, not shell functions.
+    if ! itf_guest_exec "$guest_ip" \
+            'timeout 1200 bash /root/j28-harness/driver.sh' > "$out" 2>&1; then
+        rc=$?
+    fi
+    # itf_guest_exec's capture leads with the ssh known-hosts banner; the
+    # verdict lines are marker-anchored.
+    if ! grep -q '^RESULT	' "$out"; then
+        itf_step fail "desktop session drive" \
+            "driver produced no verdict (rc=$rc) — see j28-driver.out"
+        itf_artifact "j28-driver" "$out"
+        return 1
+    fi
+    itf_step pass "desktop session drive" \
+        "driver ran to the end (rc=$rc); one step per verdict below"
+    itf_artifact "j28-driver" "$out"
+    itf_guest_exec "$guest_ip" \
+        'pkill -f j28-harness/driver.sh; pkill -f cinnamon-session; pkill -x Xorg' \
+        > /dev/null 2>&1
+
+    # The guest-side logs (apt, X server, session, GUI) travel with every run:
+    # a failed early gate is otherwise invisible from the report.
+    itf_guest_exec "$guest_ip" \
+        'cd /root && tar czf /root/j28-logs.tgz j28-*.log 2>/dev/null; true' \
+        > /dev/null 2>&1
+    if itf_guest_get "$guest_ip" /root/j28-logs.tgz "$ITF_RUN_DIR/j28-logs.tgz" \
+            > /dev/null 2>&1; then
+        tar xzf "$ITF_RUN_DIR/j28-logs.tgz" -C "$ITF_RUN_DIR" 2>/dev/null \
+            && itf_artifact "j28-guest-logs" "$ITF_RUN_DIR/j28-logs.tgz"
+    fi
+
+    # Screenshots for the operator: the look is theirs to judge.
+    local shot name
+    for name in 1-before 2-modal 3-other-workspace 4-after; do
+        shot="$ITF_RUN_DIR/j28-shot-$name.png"
+        itf_guest_get "$guest_ip" "/root/j28-shot-$name.png" "$shot" \
+            > /dev/null 2>&1 && itf_artifact "j28-shot-$name" "$shot"
+    done
+
+    # ------------------------------------------------------------------
+    # Verdicts: one step per driver RESULT line
+    # ------------------------------------------------------------------
+    local verdict detail failures=0
+    while IFS=$'\t' read -r marker name verdict detail; do
+        [[ "$marker" == RESULT && -n "$name" ]] || continue
+        itf_step "$verdict" "$name" "$detail"
+        [[ "$verdict" == pass ]] || failures=$(( failures + 1 ))
+    done < <(sed -n '/^RESULT\t/p' "$out")
+    if (( failures > 0 )); then
+        itf_step fail "j28 verdict" "$failures modal-sheet step(s) failed"
+        return 1
+    fi
+    itf_step info "journey stage reached" \
+        "modal darkening clean under Cinnamon (Muffin)"
+    return 0
+}

@@ -696,6 +696,37 @@ one patch newer.
 
 Like j23, j25 is dev-tarball only.
 
+## The GUI under a real desktop (j28)
+
+**j28-gui-modal-sheet** is the one journey that runs the GUI inside a
+real Cinnamon session instead of a bare Xvfb. The difference matters
+because Xvfb has no window manager: nothing there stacks windows, owns
+workspaces, or routes the pointer, so a design that behaves badly under a
+window manager passes every Xvfb check. That is how the first
+modal-darkening sheet reached the desktop broken (caught before a
+release) — as a separate top-level window it was stacked over the modal,
+swallowed its mouse, and followed the user to every workspace.
+
+- The lab is the mint desktop baseline plus the tree under test,
+  installed the first-time-user way.
+- In the guest, the driver starts a private Xorg server with the dummy
+  video driver (Xvfb publishes no monitor modes, and Muffin then finds no
+  output to manage and never starts) and runs a genuine
+  `cinnamon-session` on it as the desktop user. It refuses to judge
+  unless Muffin is the window manager and Cinnamon has reported its
+  rendering mode — Cinnamon 6 composites as part of its rendering and
+  does not publish the `_NET_WM_CM_S0` selection, so that atom is no
+  evidence either way.
+- The installed GUI is launched there as root, and the modal is judged
+  from outside the process: which windows the GUI owns, whether the
+  dialog takes keyboard and mouse, whether anything follows a workspace
+  switch, whether anything is left behind, and whether the GUI can be
+  closed at all.
+- Four screenshots and the guest-side logs come back into the run
+  directory: the look is the operator's to judge.
+
+j28 is dev-tarball only.
+
 ## Fast fix verification: `journey run --rerun`
 
 Fix-verify loops are the daily routine of the repair workflow, and the

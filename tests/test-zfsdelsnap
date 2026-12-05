@@ -539,9 +539,10 @@ test_snapshot_age_days_helper() {
     fi
 }
 
-test_minage_gate_blocks_young_snapshot() {
-    test_start "Minimum-age gate refuses a young snapshot"
-    local tmpdir output rc=0
+# Setup for the minimum-age refusal tests: a mock tree whose snapshot is 41
+# days old against a 45-day minimum. Sets MINAGE_TMPDIR.
+_minage_gate_setup() {
+    local tmpdir
     tmpdir=$(mktemp -d)
 
     cat > "$tmpdir/zfscheckagainst" << 'EOF'
@@ -568,9 +569,14 @@ EOF
 #!/usr/bin/bash
 exit ${1:-8}
 EOF
+    MINAGE_TMPDIR="$tmpdir"
+}
 
+# Run the refusal under message gate $1; sets MINAGE_OUTPUT and MINAGE_RC.
+_minage_gate_run() {
+    local output rc=0
     output=$(
-        env mydir="$tmpdir" msg_level="INFO" \
+        env mydir="$MINAGE_TMPDIR" msg_level="INFO" ZFSUTILITIES_MSG_LEVEL="$1" \
             _MOCK_CREATION=$(( $(date +%s) - 41*86400 )) bash -c '
             zfs() {
                 case "$1" in
@@ -579,8 +585,7 @@ EOF
                         if [[ "$*" == *"creation"* ]]; then
                             echo "$_MOCK_CREATION"
                             return 0
-                        fi
-                        ;;
+                        fi ;;
                     destroy) echo "DESTROYED $*"; return 0 ;;
                 esac
                 command zfs "$@"
@@ -590,15 +595,48 @@ EOF
             delsnap "pool@snap" "45" "N" "nocheckagainst"
         ' 2>&1
     ) || rc=$?
+    MINAGE_OUTPUT="$output"
+    MINAGE_RC="$rc"
+}
 
-    if [[ $rc -eq 1 && "$output" == *"only 41 days old. Minimum age is 45 days."* \
-        && "$output" != *"DESTROYED"* ]]; then
+test_minage_gate_blocks_young_snapshot() {
+    test_start "Minimum-age gate refuses a young snapshot, logged VERB"
+    _minage_gate_setup
+    local age_line="only 41 days old. Minimum age is 45 days."
+    _minage_gate_run VERB
+
+    # A VERB gate reveals the line; it is logged at VERB, never WARN.
+    if [[ $MINAGE_RC -eq 1 && "$MINAGE_OUTPUT" == *"VERB: Snapshot pool@snap is $age_line"* \
+        && "$MINAGE_OUTPUT" != *"WARN:"* && "$MINAGE_OUTPUT" != *"DESTROYED"* ]]; then
         test_pass
     else
-        test_fail "Expected rc=1 age refusal without destroy, got rc=$rc output: $output"
+        test_fail "Expected rc=1 VERB age refusal without destroy, rc=$MINAGE_RC" \
+            "output: $MINAGE_OUTPUT"
     fi
+    rm -rf "$MINAGE_TMPDIR"
+}
 
-    rm -rf "$tmpdir"
+test_minage_gate_line_hidden_by_default() {
+    test_start "Minimum-age VERB line stays off the terminal unless the gate shows it"
+    local gate
+    # The default (an empty gate is no gate) and an INFO gate both keep the
+    # line off the terminal; the refusal itself is unchanged.
+    for gate in default INFO; do
+        _minage_gate_setup
+        if [[ $gate == default ]]; then
+            _minage_gate_run ""
+        else
+            _minage_gate_run "$gate"
+        fi
+        if [[ $MINAGE_RC -eq 1 && "$MINAGE_OUTPUT" != *"days old"* \
+            && "$MINAGE_OUTPUT" != *"DESTROYED"* ]]; then
+            test_pass
+        else
+            test_fail "Expected rc=1 age refusal hidden at gate '$gate', rc=$MINAGE_RC" \
+                "output: $MINAGE_OUTPUT"
+        fi
+        rm -rf "$MINAGE_TMPDIR"
+    done
 }
 
 test_minage_gate_passes_old_snapshot() {
@@ -727,6 +765,7 @@ EOF
 
 test_snapshot_age_days_helper
 test_minage_gate_blocks_young_snapshot
+test_minage_gate_line_hidden_by_default
 test_minage_gate_passes_old_snapshot
 test_minage_gate_passes_unknown_age_snapshot
 test_user_hold_blocks_deletion

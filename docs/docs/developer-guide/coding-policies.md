@@ -473,15 +473,28 @@ log_msg("DEBUG: variable =", value)
   sentinel for GTK itself changing this behavior.
 - **Modal dialogs are displayed through `gui_helpers.run_dialog`**: a modal
   dialog must never be shown by calling `.run()` at the call site.
-  `run_dialog` wraps the call and dims every other toplevel window (to
-  `gui_helpers.MODAL_DIM_OPACITY`) for as long as the dialog blocks input,
-  restoring each window's previous opacity on close; nested dialogs dim
-  their parent dialog the same way. `gui_helpers.dimmed_modal` covers the
+  `run_dialog` wraps the call and dims every other toplevel window for as
+  long as the dialog blocks input: `gui_helpers._ModalSheet` wraps the
+  window's content widget in a `Gtk.Overlay` and lays a translucent black
+  layer (alpha `gui_helpers.MODAL_DIM_DARKNESS`) over it, inside the
+  window; on close the same content widget is put back as the window's
+  direct child; nested dialogs dim their parent dialog the same way. The
+  sheet is a visual cue only — insensitive and passed through by the
+  overlay — so the modal grab stays the one thing that blocks input. `gui_helpers.dimmed_modal` covers the
   rare modal that is shown with `show()` instead of `run()` (the
   datasets-page expand-rows progress dialog). `test_modal_dim_wiring.py`
   audits `python/` so a new dialog cannot bypass the dimming: apart from
   `subprocess.run` and the application's own `app.run(None)`, the only
   `.run()` left is the single passthrough inside `run_dialog`.
+  The sheet must never be a window of its own: a separate top-level
+  sheet is at the window manager's mercy (the first design was stacked
+  over the modal, took its mouse, and followed the user to every
+  workspace — the j28-gui-modal-sheet ITF journey is the judge for that
+  class of failure, because a bare Xvfb has no window manager to show
+  it). Everything that can fail is built before the target window is
+  touched, so a failure leaves the window exactly as it was; a window
+  with no single content widget is simply not covered; never let a sheet
+  failure reach the dialog.
 
 ### Linting
 
