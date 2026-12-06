@@ -3431,12 +3431,19 @@ def create_info_panel(app):
     app.input_strip_frame.set_no_show_all(True)
     app.input_strip_scroll = Gtk.ScrolledWindow()
     app.input_strip_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-    # Cap the strip near four rows; further held prompts scroll inside it.
+    # The strip hugs its rows up to this cap; further held prompts scroll
+    # inside it.  A scrolled window passes its content's height on only
+    # when asked, so without the second call the cap has nothing to cap.
     app.input_strip_scroll.set_max_content_height(96)
+    app.input_strip_scroll.set_propagate_natural_height(True)
     app.input_strip = Gtk.ListBox()
     app.input_strip.set_selection_mode(Gtk.SelectionMode.NONE)
     app.input_strip_scroll.add(app.input_strip)
     app.input_strip_frame.add(app.input_strip_scroll)
+    # show_all() stops at the no-show-all frame and never reaches what it
+    # holds, so the strip is shown here.  The frame stays hidden: only its
+    # own visibility decides whether a held question is drawn.
+    app.input_strip_scroll.show_all()
     panel_box.pack_start(app.input_strip_frame, False, False, 0)
 
     app._log_auto_scroll = True

@@ -1131,6 +1131,29 @@ test_handle_commsnap_rc16_noninteractive_skips() {
 }
 
 # ---------------------------------------------------------------------------
+# Test the operator gates ask stdin_is_interactive
+# ---------------------------------------------------------------------------
+
+# The rollback and resume-token decisions skip the dataset when nobody can
+# answer. They ask stdin_is_interactive (a terminal AND an operator still
+# answering this run), so a run marked unattended takes the non-interactive
+# branch on a terminal too. A suite cannot give its own stdin a terminal, so
+# the wiring is pinned here; tests/test-bashinit covers the test's own answer
+# on a terminal, with and without the unattended marker.
+test_operator_gates_ask_stdin_is_interactive() {
+    test_start "rollback and resume-token gates use stdin_is_interactive"
+
+    local wired bare
+    wired=$(grep -c '! stdin_is_interactive' "$repo_root/bin/zfs-send-receive")
+    bare=$(grep -c '! \[\[ -t 0' "$repo_root/bin/zfs-send-receive")
+    if [[ "$wired" -eq 2 && "$bare" -eq 0 ]]; then
+        test_pass
+    else
+        test_fail "gates wired=$wired (want 2), bare terminal tests=$bare (want 0)"
+    fi
+}
+
+# ---------------------------------------------------------------------------
 # Test clone dataset message is logged at VERB level
 # ---------------------------------------------------------------------------
 
@@ -1807,6 +1830,7 @@ test_handle_commsnap_rc16
 test_handle_commsnap_rc16_autoproceed_warns
 test_handle_commsnap_rc16_scope_mismatch
 test_handle_commsnap_rc16_noninteractive_skips
+test_operator_gates_ask_stdin_is_interactive
 test_trailer_written_without_inherit
 test_trailer_suppressed_with_inherit
 test_dailybackup_trailer_written_without_inherit

@@ -409,7 +409,7 @@ function send-receive {
                 log_msg "WARN: autoproceed=Y — rolling back $destfs_restorefs to $commsnap and" \
                     "proceeding with transfer"
                 do_rollback='Y'
-            elif ! [[ -t 0 ]]; then
+            elif ! stdin_is_interactive; then
                 log_msg "WARN: Non-interactive mode — skipping $fs (rollback required for" \
                     "$destfs_restorefs)"
                 return 1
@@ -657,7 +657,7 @@ function send-receive {
                             log_msg "WARN: autoproceed=Y — aborting resume token and retrying..."
                             abort_resume_token "$destfs$restorefs"
                             continue
-                        elif ! [[ -t 0 ]]; then
+                        elif ! stdin_is_interactive; then
                             log_msg "WARN: Non-interactive mode — skipping $fs" \
                                 "(resume token error for $destfs$restorefs)"
                             zfslock_release "$lock_source"

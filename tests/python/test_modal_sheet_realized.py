@@ -77,6 +77,12 @@ class TestModalSheetRealized(unittest.TestCase):
         # The check must name the display it drove, and that display must
         # be a private one: when an ambient DISPLAY is inherited, the
         # realized window may never land on it.
+        #
+        # Regex: ^REALIZED-DISPLAY: (\S+)
+        # Purpose: Read the display name the check reports on a line of its own.
+        # Group 1: The display name, e.g. ":99"
+        # Example: "REALIZED-DISPLAY: :99" -> match; "REALIZED-DISPLAY:" -> no
+        #          match (MULTILINE: ^ is a line start)
         match = re.search(r"^REALIZED-DISPLAY: (\S+)", proc.stdout, re.MULTILINE)
         self.assertIsNotNone(match, f"check did not name its display:\n{output}")
         used = match.group(1)

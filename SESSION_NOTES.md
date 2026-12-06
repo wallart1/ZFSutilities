@@ -217,6 +217,16 @@ F-054) / results (6 run dirs) / REQUIREMENTS (nothing published), the
 memory purge, the ITF base-VM apt refresh (zfstestvm1, zfstestvm2), and
 the Unresolved register rewrite in the user's plan dir rode the same
 pass.)
+
+(2026-12-06 lane wrap-up prune: the 2026-11-30 lane-history blocks (the
+settings-backup copy fix, paced pull steps, temporary mounts — published
+with 0.145.2) and the 2026-12-05 modal-dark-sheet and first 0.145.3
+wrap-up entries (committed fdba97b) were removed, recoverable via
+`git log`. Still-undocumented gotchas moved to "Persistent gotchas"; the
+open items are under "Active / parked threads". The interactive Run Now
+entry at the end is committed with this notes change and goes at the
+next release prune.)
+
 ## Persistent gotchas (not documented in docs/)
 
 - Guest-agent probe: invalid ping argv was the root cause (2026-11-02):
@@ -398,6 +408,27 @@ pass.)
   `assert_twenty_rows` short/empty branch now bounds `height <= header +
   rows*row_h + 60`; derive geometry tolerances from the implementation's
   pixel constants, never one host's row height.
+- Any edit under `bin/` or `lib/*.sh` puts `tests/run-tests
+  test-strict-mode` in the affected set. Its "optional environment knobs
+  are never read without a default" test is a TEXT scan (`${VAR:-}` forms
+  for names no bash file assigns): a bare read hidden behind a
+  short-circuited test passes every behaviour suite and fails only there.
+  The documented whole-set ShellCheck command takes minutes on the NFS
+  mount — lint the touched files while iterating, the whole set once.
+- GTK `show_all()` stops at a `set_no_show_all(True)` container and never
+  reaches what it holds, so the builder of such a container shows the
+  children itself. A mapped frame proves nothing (an empty frame is
+  mapped too): real-window checks assert allocations.
+- Driving the desktop in the j28/j29 guests: `xdotool key --window` is
+  XSendEvent and GTK ignores it (activate the window, then key); `timeout`
+  cannot wrap a shell function (it runs programs); `wmctrl -m` prints
+  `Name:`; a cold Cinnamon start on the software-rendered VM takes more
+  than 60 s; the client area starts below the title bar (xwininfo
+  absolute Y).
+- `itf-template-pve` bakes a static `vmbr0` address into
+  `/etc/network/interfaces`, so concurrent clones of it share one
+  address. The safe scratch-guest shape is a clone with no NIC, driven
+  through `qm guest exec`.
 
 ## Active / parked threads
 
@@ -409,7 +440,19 @@ itf-coverage, data-structures) and the gotchas in agent memory
 ($$-in-subshell, process-substitution array appends, ScrubQueue's locked
 constructor load, the mint initrd/provision-boot laws).)
 
-- **Migrate… dataset scope (2026-11-30, done, uncommitted).** The Migrate
+- **Quit path vs Run Now children — open for the lane merge (pub2).**
+  pub2's quit path does not stop Run Now children (the quit dialog only
+  warns); pub's uncommitted lane does. `gtk-gui.md` describes a killed or
+  crashed GUI only, so it stays true under either lane; the merge decides.
+- **Site observations on stewie (2026-11-30, read-only; not product
+  defects).** `node.conf` still lists `z22tb`, which is not imported (the
+  node's other imported pool is `z40tb`); `root-backup-dailybackup2
+  rc=255` on 2026-11-26 was three rsync pulls from the unreachable guest
+  `rocky` (ssh's exit code).
+- **Pyright (not a project gate) reports optional-access findings in
+  untouched code.** ruff is the gate; revisit only if Pyright becomes one.
+
+- **Migrate… dataset scope (2026-11-30, published in 0.145.0).** The Migrate
   action grew a Datasets scope that rewrites one dataset with a profile
   applied to the data itself (a new volblocksize/recordsize, recompression)
   — in place, or through a holding pool that lends its space; the
@@ -483,7 +526,7 @@ constructor load, the mint initrd/provision-boot laws).)
   baseline; the journey table in `developer-guide/testing.md` becomes
   journey × baseline.
 
-- **Dependency graph for GitHub (2026-11-30, uncommitted).** `requirements-dev.txt`
+- **Dependency graph for GitHub (2026-11-30, published in 0.145.0).** `requirements-dev.txt`
   is the complete pip manifest; `bin/check-prerequisites
   --list-prerequisites` prints the installer prerequisites;
   `share/dev/dependency-graph-snapshot.py` turns them into a dependency
@@ -502,7 +545,7 @@ constructor load, the mint initrd/provision-boot laws).)
   without those packages — filed in PREEXISTING.md (resolved 2026-11-30,
   heading corrected).
 
-- **PREEXISTING resolution pass (2026-11-30, uncommitted).** Every entry
+- **PREEXISTING resolution pass (2026-11-30, committed in 0.145.0).** Every entry
   is resolved and the file is empty, including the last two of the 0.145.0
   wrap-up: the bash harness now fails a suite whose defined `test_*`
   function never ran, and each pytest-xdist worker makes its own lock
@@ -597,291 +640,92 @@ constructor load, the mint initrd/provision-boot laws).)
   carries over is private displays only — never the live session — not
   the X11 protocol.
 
-(pub2 lane history block, unioned at the 0.145.0 pub2-lane merge (2e18a13) — pruned at the next release prune. PREEXISTING retirements at this merge, each verified in the merged tree first: checkagainst print-once markers (moved to ZFSUTILITIES_CHECKAGAINST_MARKER_DIR in pub b7065f0), realized-check Xvfb race (tests/python/private_xvfb.py in pub b7065f0), snapshot-dialog tooltip flake (per-worker xdist lock dirs in pub b7065f0), stewie desktop menu entry (already retired in pub b7065f0), SC2129 in test-itf-survey-journey (already fixed in pub2's wrap-up — shellcheck -S style clean), and ITF pool staging apt refresh (apt-get update -qq present in tests/integrated/journeys/common.sh).)
+## 2026-12-05 (pub2) — Interactive Run Now (wrapped up 2026-12-06; prune at the next release prune)
 
-## 2026-11-30 (pub2) — Settings backup: pool copy fails on stewie; offline-pool line to DEBUG (uncommitted)
-
-- Symptom: the nightly `backup-settings` (0.144.0 on stewie since
-  2026-11-25) skipped every online pool at the pool copy and ended in
-  the FATAL; no backup has ever been written there. The copy step
-  discarded `cp`'s own error, so the log could not say why.
-- Proven: plain `cp -f` from `/tmp` onto the same datasets works on
-  stewie (`export-iscsi-state`), so `cp -a`'s preserve-everything is
-  what fails.
-- Proven in the lab: the unmodified script succeeds on a
-  same-generation guest (PVE template: kernel 7.0.14-pve, ZFS
-  2.4.4-pve1, coreutils 9.7, tmpfs `/tmp`, `acltype=off`) —
-  interactive, under the real cron daemon, two-node, kernels -22 and
-  -28, stewie-like modes/timestamps/sizes. That repro missed the one
-  variable that matters: it staged a `config.json` WITHOUT an ACL.
-- Trigger (verified read-only on stewie 2026-11-30; the pub3 lane's
-  notes pointed at it first): `/var/lib/zfsutilities/config.json`
-  carries an extended ACL (`user:dan:r--`, xattr `system.posix_acl_access`
-  — the `+` in `ls -l`); it is the only settings file that does. The old
-  installer's `cp -f -p` copied that ACL onto the staged file, and the
-  old pool write's `cp -a` then tried to set it on a dataset mounted
-  `noacl` (`acltype=off`, the Proxmox default). ZFS refuses; `cp -a`
-  treats the refusal as fatal; every pool is skipped. `export-iscsi-state`
-  works on the same datasets because its `cp -f` preserves nothing.
-- OVERLAP with the pub3 lane: per its notes it has coded its own fix for
-  this same failure (tar pipe / `cp --preserve=ownership,timestamps` +
-  `chmod --reference`, plus temporary mounts for unmounted datasets) and
-  its own `survey_recipe_backup_settings`. Both lanes now touch
-  `bin/backup-settings`, that recipe name, the universe row, and several
-  of the same doc pages — the owner: the lane merge sorts it out.
-- Fix, independent of which attribute fails: `install_settings_file` =
-  `cp -f` content → `chmod --reference` (required) → `touch -r`
-  (optional; a VERB line on refusal) → `mv`; `copy_settings_tree`
-  drives the pool write and the same-second refresh through it; every
-  WARN on the path carries the tool's error text. Ownership and xattrs
-  are no longer carried (every settings file is root:root on both nodes
-  — no visible change).
-- `log_debug` added to bashinit (sibling of `log_verb`; shown only
-  under a `DEBUG` gate). The offline-pool line uses it. The sibling
-  "no usable mountpoint" INFO in `lib/iscsi-lib.sh` is untouched — user:
-  postpone, the pub3 lane works on a related issue.
-- Tests: test-backup-settings (the new tests red-proven on the old
-  script; the umask test is the green guard for the explicit mode step),
-  test-logging (`log_debug` + the bare-DEBUG law), test-itf-survey-journey
-  (the new recipe's verdicts). The survey leg `cli-backup-settings` is
-  bespoke now: a real backup on the lab pools. It ran `--list` only,
-  with no assertion — why the write path reached production unexercised.
-- Verified in the lab, all on a stewie-generation guest (PVE template,
-  kernel 7.0.14-pve, ZFS 2.4.4-pve1, dataset mounted `noacl`), with the
-  production ACL shape written onto `config.json`:
-  - controlled 2×2 — the committed code fails only with the ACL (rc 1,
-    nothing written; `WARN: Could not copy settings into … — pool
-    skipped` and the FATAL, the production lines number-for-number) and
-    succeeds without it; the fixed code writes in both cases;
-  - the tool's own text, replayed by hand on the staged set:
-    `cp: preserving permissions for '…/config.json': Operation not
-    supported`;
-  - restore round trip with the fixed installer: content and modes back,
-    rollback copy kept, no leftovers;
-  - under the real cron daemon (two-node, one offline pool): `✓ Settings
-    backup written to 1 pool(s)`, the DEBUG line out of cron.log and in
-    the session log, exact modes on the pool.
-- Survey recipe, real function against a real storage-template guest
-  (three RAIDZ1 test pools): pass — an entry on each pool with
-  `config=600 profile=664 manifest=yes`, three `--list` rows, the created
-  datasets destroyed by the convergence. The j22 journey itself went red
-  at the lab's pool-staging stage before any item ran (PREEXISTING:
-  "ITF pool staging installs parted without refreshing apt"); that stage
-  was completed by hand in the kept guest. A single-item replay IS
-  accepted by the journey: `ITF_SURVEY_ARCHIVE=<archive>` with `format
-  1`, `world {"variant": "thin"}`, `items` = `cli-backup-settings` (a
-  universe-digest mismatch is informational). No guest remains.
-- Lab hazard learned: `itf-template-pve` bakes `vmbr0 … static
-  10.0.0.154/16` into `/etc/network/interfaces`, so concurrent clones of
-  it share one address. That (not DHCP) put my guest and the pub3 lab's
-  compute guest on the same address; one batch of mine ran on their
-  guest and failed on every step (no paths there). The safe shape is a
-  clone with no NIC, driven through `qm guest exec` (harness memory).
-- Post-deploy watch (owner's cue): the 00:17 run on stewie should log
-  `✓ Settings backup written to 3 pool(s)` (threeamigos, NVME1, temp; 4
-  if fivebays is mounted). If a pool is still skipped, its WARN now
-  names the tool's error.
-- Seen in the cron log, not defects: `root-backup-dailybackup2 rc=255`
-  on 2026-11-26 12:00 = three rsync pulls from the guest `rocky`, which
-  was unreachable (ssh's exit code); `fivebays ... no usable
-  mountpoint` since 2026-11-29 = the pool was rotated out 2026-11-28
-  20:29 and re-imported with its datasets unmounted. `node.conf` on
-  stewie still lists `z22tb`, which is not imported (the node's other
-  imported pool is `z40tb`).
-
-## 2026-11-30 (pub2) — Backup rate limit governs pull steps: the pacer inside rsync's transport (uncommitted)
-
-- User question: does the Backup page's rate limit apply to pull steps? It
-  did not, on either run path — `build_rsync_command` took no rate, and
-  the enclosure caps never reached pulls. Proven on stewie (read-only):
-  the 12:00 `root-backup-dailybackup2` session logged pull commands with
-  no limit beside a send/receive carrying `transfer_rate_limit="150M"`.
-- First cut used rsync's `--bwlimit`. User requirement (same day):
-  `--bwlimit` is an average, not a hard cap — "It needs to be a hard cap",
-  the pacer's. Measured at the stream (tap, 4 MiB/s cap, 32 MiB):
-  `--bwlimit` put 480 KiB on the wire in under 2 ms; neither limiter
-  caught up after a 3 s sender stall (bwlimit: 4.25 MiB in the first
-  resumed second), so the difference is burst size, not catch-up.
-- Three facts the design rests on (all measured before planning):
-  - The pacer was NOT a transparent relay: `src.read(chunk)` blocks for a
-    full chunk (64 KiB–16 MiB), so a 5-byte message arrived only at EOF —
-    harmless for a continuous `zfs send`, fatal for rsync's protocol.
-  - A remote-shell script that WAITS on the stdin-side limiter deadlocks
-    at teardown: rsync waits for its rsh child, the limiter waits for
-    rsync. The transport must be the process rsync sees.
-  - A pull needs nothing on the remote host: the data arrives on this
-    host's `ssh` stdout.
-- `lib/pace_stream.py` is a transparent relay now: `read1` (fallback
-  `read`), at most 64 KiB per read, each read charged its own bytes, and
-  a sleep only when the lead is ≥ 5 ms. `chunk_size_for` is unchanged
-  (burst bound and forfeit window). Read-request size is what cost
-  throughput: 16 MiB requests allocate a fresh 16 MiB buffer per ~64 KiB
-  pipe read. Spot-check on the final code, 1 GiB stream: 100M → both
-  loops 99.7 MiB/s; 1G → 548 (old) vs 669 MiB/s (new); unpaced ceiling
-  617 vs 853 MiB/s (a busier machine than the investigation's 575 → 1460);
-  less CPU in every case.
-- New `lib/rsync-paced-rsh`: rsync's remote shell. Two pacers as side
-  processes (process substitution), then `exec` replaces the helper with
-  the transport (`ssh`, or a shell in `--local` mode). `--local` must run
-  the server command through `bash -c "exec $*"`: rsync protects remote
-  arguments with backslashes (`dan\(NFS1\)`) that a remote login shell
-  strips and a bare exec does not. No `bashinit` (a directly executed
-  script would open a session log per step). Deployed by the `lib/` copy.
-- `build_rsync_command`: `--rsh='<helper> [--local] <rate>'` for pull,
-  push, local, and log-wrapped shapes; a local copy is presented
-  remote-style (`localhost:` destination + `--whole-file`). Remote→remote
-  (rsync runs on the source host; this host streams nothing) keeps
-  `--bwlimit` through `rsync_bwlimit`, with an INFO line; its 1K floor and
-  2T ceiling lines apply only there. `resolve_rsync_rate` skips a limited
-  step with a WARN when the helper is missing — never silently unlimited.
-- User decisions kept: a rate below 1 KiB/s is never a reason to skip
-  (the pacer honors it exactly); an invalid-grammar rate (including `0`)
-  skips that pull with a WARN and a profile run reports rc=11.
-- Validated read-only against stewie during the investigation (real sshd,
-  rsync 3.5.0): 607 KB at 300K in 2.04 s; ssh failure still 255. Both
-  cancel paths unwind (scheduled runner: group SIGTERM; GUI runner:
-  terminate rsync only) — rc 20, no survivors, no partial file.
-- Tests: `test_pace_stream` relay contract (incl. five bytes on an open
-  pipe), `test_command_builders`, `test_profile_runner`, new bash suite
-  `tests/test-rsync-paced-rsh` (red-proven: with the committed pacer
-  swapped in, the tiny-copy check stalls to its timeout), and
-  `test_rsync_paced_rsh_real.py` (replaces the morning's bwlimit suite).
-  Neither needs a manifest capability; both skip without rsync.
-- Gotchas this session: (1) an Edit `old_string` typed with too little
-  leading whitespace still matches as a substring and silently dedents
-  the replaced lines — anchor at a line start, review `git diff` + ruff
-  after each batch; (2) `getattr(src, "read1", src.read)` evaluates the
-  default eagerly — use `hasattr`; (3) `test_gui_infrastructure`'s import
-  guard is full-suite-only — no bare in-function GUI import in a test
-  body, hand the module back from a helper under `mock_gtk`; (4) running
-  shellcheck over the whole documented file list takes many minutes —
-  lint only the files touched.
-- Not touched: `bin/zfsdailybackup` / `bin/rsync-dailybackup` (site-owned
-  CLI template pulls). Pyright (not a project gate) still reports nine
-  optional-access findings in untouched code.
-- After deploy, stewie's pull commands should carry
-  `--rsh='…/lib/rsync-paced-rsh' 100M` for the `100M` profile (the
-  activity limit wins there — the threeamigos cap is 175M) and `… 150M`
-  for the `150M` one; the four `stewie:` rows take the `--local` transport.
-
-(pub3 lane history block, unioned at the 0.145.0 pub3-lane merge (1557651) — pruned at the next release prune. PREEXISTING retirements at this merge, each verified in the merged tree first: realized-check Xvfb race (tests/python/private_xvfb.py in pub b7065f0), snapshot-dialog tooltip flake (per-worker xdist lock dirs in pub b7065f0), and stewie desktop menu entry (already retired in pub b7065f0). Reconciliation: bin/backup-settings keeps pub2's content-copy install_settings_file / copy_settings_tree + log_debug offline-pool skip together with pub3's state_dataset_mount / state_dataset_finish temporary-mount and lock open/close; survey-lib.sh keeps pub3's 3-leg survey_recipe_backup_settings.)
-
-## 2026-11-30 (pub3) — Pool-resident writes: temporary mounts + the nightly backup failure
-
-User cue: "Does ZFSutilities now require all pools to be mounted?" — the
-settings backup had failed on stewie every night since the 11-26 deploy.
-User decisions: temporary mounts, and only for datasets unmounted at
-runtime; the restore side (`--list`/`--restore`) included; a dan-side copy
-reproduction inside /temp/extrabackups authorized.
-
-- Root cause of the nightly failure (reproduced as dan on stewie):
-  /var/lib/zfsutilities/config.json carries a POSIX ACL (`user:dan:r--`,
-  set outside the product — the product has no ACL code). cp's mode
-  preservation (-p, -a) carries the ACL along, and the pool datasets are
-  `acltype=off`: "preserving permissions … Operation not supported", on
-  that one file, in every preserve variant.
-- Copy fix: the tree copy is a tar pipe (tar stores an ACL only with
-  --acls); single-file copies are `cp --preserve=ownership,timestamps` +
-  `chmod --reference`. A pool copy carries content, mode, owner, and
-  timestamps — never an ACL; a restore does not recreate one (documented).
-- Second defect (the user's real question): state_dataset_mountpoint
-  tested only `-d` on the mountpoint path — an unmounted dataset with a
-  leftover directory would take the write and be reported as written.
-- lib/iscsi-lib.sh: state_dataset_mount <pool> [nocreate] /
-  state_dataset_finish replace it. Sequence: non-blocking `w` lock on the
-  dataset (WARN names the holder through the new
-  zfslock_conflict_holder), create on first use (never for readers),
-  temporary mount when unmounted at runtime (INFO line, EXIT-trap
-  backstop via append_exit_trap), findmnt path verification (leftover
-  directory / shadowed mount refused), unmount guard (zfs unmount
-  cascades — a mount beneath keeps the dataset mounted). zfs unmount does
-  NOT remove the mountpoint directory (measured on the lab guest, ZFS
-  2.3.9, and visible as stewie's residual zfsutilities-manifests dirs), so
-  the unmount rmdir's a directory the mount itself created and leaves one
-  that was already there. Fail closed when
-  the lock manager is not loaded. Direct calls only — both scripts stopped
-  calling through `$(...)`.
-- backup-settings: --list/--restore open datasets the same way and never
-  create one; `_settings_existing_mountpoint` gone; every cp/mv/zfs
-  failure logs the tool's error text (the old WARNs discarded it — which
-  is why the nightly cause was invisible).
-- Harness law (both bash suites): the script now captures tool stderr in
-  nested command substitutions, so mock state set there is lost — mount
-  state and created datasets live on the FILESYSTEM (`.ds/` registry +
-  `.mounts/` markers) and the fake ZFS hides a dataset's files while it is
-  unmounted. Red-proofs via a swap-and-restore driver (/tmp): reverting
-  each behavior alone fails exactly its own tests (copy, temp mount, path
-  check, lock, unmount guard).
-- Survey: the `cli-backup-settings` row was a vacuous pass (`--list`, any
-  rc, no assert). Now bespoke — survey_recipe_backup_settings: a real
-  backup on the pools the node writes to, the temporary-mount leg,
-  --list/--restore from the unmounted dataset (over a planted leftover
-  directory, left as found); destroys only what it created and puts
-  pre-existing datasets back as found. Live-proven on the two-node lab:
-  the journey is green with it (run-20261130-121056).
-- ITF harness fix (outside the plan, it blocked the journey): the pool
-  staging script installed parted without `apt-get update`; the template's
-  lists had gone stale and the mirror answered 404
-  (run-20261130-105346). The refresh is now part of the step.
-- Docs: commands.md, two-node.md, modules.md (iscsi-lib.sh + the
-  zfslockmanager row), messages/index.md (new refusal rows, plus three
-  WARNs that had no row), data-structures.md (also corrects "offline
-  pools are skipped with a warning" to the informational note),
-  lock-manager.md + concurrency-collisions.md (both scripts listed),
-  testing.md, integrated-testing.md, gtk-gui.md, GLOSSARY (`state
-  dataset`, `temporary mount`), journeys/README.md.
-- Open for the owner: deploy, then check the next nightly log on stewie —
-  fivebays should show "Mounted fivebays/zfsutilities temporarily" and be
-  `mounted=no` again afterwards.
-
-## 2026-12-05 (pub2) — Modal dark sheet (in-window overlay) + zfsdelsnap age line at VERB (uncommitted)
-
-- FIRST SHEET DESIGN FAILED on the dev desktop (user rebooted to recover): a
-  separate override-redirect top-level window was stacked OVER the modal by
-  Muffin, swallowed the mouse, was sticky across workspaces. Xvfb checks
-  were green because Xvfb has NO window manager. Removed entirely
-  (incl. the ctypes/X11 stacking code).
-- Now: `gui_helpers._ModalSheet` wraps the window's content widget in a
-  `Gtk.Overlay` and lays a black EventBox layer (alpha `MODAL_DIM_DARKNESS`)
-  inside the window; insensitive + `set_overlay_pass_through`; content
-  widget put back on close. Everything raise-prone is built BEFORE the
-  target is touched. Title bar stays normal (user-accepted). No X11
-  dependency left. State machine / AST audit unchanged.
-- New ITF journey `j28-gui-modal-sheet` (+ `survey/j28_modal_sheet_driver.sh`):
-  mint template clone, product installed, private Xorg (dummy driver) +
-  genuine `cinnamon-session`, GUI as root, modal judged from outside by
-  `_NET_WM_PID`. Dev-tarball only.
-- Gotchas (not in docs): Xvfb publishes no monitor modes → Muffin logs
-  "Invalid mode" and never manages — use `Xorg -config` with the `dummy`
-  driver; `wmctrl -m` prints `Name:`; Cinnamon 6 does NOT publish
-  `_NET_WM_CM_S0` (a real 6.6 desktop leaves it unset) — do not gate on it;
-  a cold Cinnamon start on the software-rendered VM takes >60 s; client
-  area starts BELOW the title bar (xwininfo absolute Y); `xdotool key
-  --window` is XSendEvent and GTK ignores it (use windowactivate + key);
-  `timeout` cannot wrap a shell function; GtkOverlay: `set_overlay_pass_through`
-  (not `overlay_pass_through`), the sheet needs its own window (EventBox)
-  or it hides under content windows, and hexpand/vexpand to fill; a
-  synthesized click aimed at the toplevel window reaches NO GTK widget —
-  target the widget's event window and keep a positive control; GTK keeps a
-  dialog shown+grabbing after `run()` until the caller destroys it.
-- ITF: the run lock is machine-global across lanes (waited 3–7 min twice);
-  journey numbers j26/j27 are taken by the sibling lane.
-- `bin/zfsdelsnap`: the minimum-age refusal is `log_verb` (was WARN);
-  `tests/test-zfsdelsnap` gained `test_minage_gate_line_hidden_by_default`.
-- Docs: user guide, coding-policies law, testing.md rows,
-  integrated-testing.md (j28 section), journeys README, GLOSSARY (`modal
-  sheet`, `compositing`, `window manager`), messages index row.
-  VERSION/changelog untouched.
-
-## 2026-12-05 (pub2) — 0.145.3 development-cycle wrap-up
-
-- Step 2: line-length repairs only (j28 journey + driver, test-zfsdelsnap,
-  modal_sheet_realized_check, two committed gui_helpers busy-reason
-  strings); journey header step list gains `modal-reopened`; the test's
-  "UNSET" gate label became "default" (an empty gate is no gate).
-- Step 5: two doc claims narrowed — the user guide no longer says the
-  sheet "looks the same on X11 and Wayland" (Wayland is untested here);
-  integrated-testing no longer says the first sheet "shipped" broken (it
-  never reached a release).
-- Step 7: full suite without soaks green; skips = soak suite + root-gated
-  e2e. PREEXISTING.md (pub2) stays empty.
+- Question first (same day): a profile can already tell cron from Run Now
+  (`ZFSUTILITIES_FROM_CRON=Y` vs `--ignore-schedule`); Run Now was forced
+  headless. One rule now: a run is interactive when it has an answer channel
+  (the GUI's PTY with the input-hold protocol, or a real terminal on stdin);
+  otherwise headless, and headless steps get `/dev/null` as stdin.
+- User decisions: a held question unanswered for the bound (600 s,
+  `ZFSUTILITIES_INPUT_HOLD_TIMEOUT`) → the run continues unattended like a
+  scheduled run (sticky: `<profile>.unattended` marker beside the profile
+  lock); the bound covers Run Now only; manual terminal runs are interactive;
+  ITF leg included (`j29-gui-run-now-interactive`); lane overlap left to the
+  merge ("no need, now, to coordinate lanes").
+- New pieces: `python/input_channel.py` (dependency-free marker regex, line
+  assembler, PTY open — `profile_runner` cannot import `backup_runner`, which
+  loads GTK), `python/profile_run.py` (the runner face for Run Now
+  processes), `bashinit` `stdin_is_interactive` (one predicate for every
+  "can anyone answer" decision), ACK markers may carry a reason.
+- Closed-channel rule (shared helpers, so it also covers tab-run jobs on an
+  abnormal GUI death): a failed held read ends the job, FATAL + exit 9.
+- Steps 1–3 landed 2026-12-05: runner rule, prompt helpers (bound, unattended
+  switch, closed channel), GUI attach. Run Now (`schedule_page._run_profile_now`)
+  opens the PTY, sets the hold marker and the package path, registers a
+  `profile_run.ProfileRun` in `app._profile_runs`; `_all_runners()` counts
+  them, so the Input entry, bare-text routing, and quit guard cover Run Now.
+  No PTY → the old unattached launch plus a WARN.
+- `ProfileRun` strips a marker line before parsing (as `BackupRunner` does),
+  so a held prompt shows trimmed: `Choice [W/S/A/F]:`, trailing space gone.
+  Unit tests pin that.
+- PREEXISTING.md (pub2) held one entry from the question (restore profile
+  could stall at a hidden "Press enter" when the GUI was started from a
+  terminal); retired with Step 3 — the file is empty (0 entries).
+- Open for the merge (pub lane): pub's quit path stops Run Now tasks; pub2's
+  does not (the quit dialog only warns). `gtk-gui.md` Run Now text describes
+  a killed/crashed GUI only, so it stays true under either lane.
+- Step 4 landed 2026-12-06: payload e2e scenarios `lock-conflict-held-prompt`
+  and `lock-conflict-unattended` with pool-free twins (`lock-menu-*`); the
+  real-window check `tests/python/run_now_input_realized_check.py` with its
+  wrapper and manifest row. Found on the way: payload steps source
+  `~/bashinit`, which can name another checkout's helpers, so the pool-free
+  step sources this tree's copy by name and PREEXISTING.md holds that entry
+  (1). Fixed in-thread: the bash ACK reason word said `unattended` where
+  Python and the GUI say `unanswered` (cross-language pin added).
+- Step 6 ran before Step 5's full gate, so the one full gate follows the
+  last edit; every step of the plan is still done. j29 runs 1 and 2 were
+  red (driver row offset; leg 3 left no record), run 3 GREEN on Cinnamon
+  with the run's own record; the lab is destroyed at a green verdict.
+- Lost-GUI fix (from j29 leg 3): a Run Now step is a session leader, so the
+  terminal on its stdin is its controlling terminal. The GUI dying hangs
+  the step up (SIGHUP) before any read can fail. The runner now records
+  `WARN: The GUI that launched this run is gone` (once) and `FATAL: Step
+  ended on hangup; its terminal is gone`, rc 9. It points fds 1 and 2 at
+  `/dev/null` when the launcher's pipe breaks (relay failure, step hangup,
+  or stderr error at step end), and `log_msg`'s stderr echo is best-effort
+  so the session log still gets the line.
+- Held-message strip fix (from the run-3 screenshots): the strip's row was
+  never drawn. `create_info_panel`'s strip frame is no-show-all (hidden
+  while nothing is held), so `window.show_all()` stopped at the frame and
+  the scroll inside was never shown; the row existed in the widget tree
+  only. Deployed 0.143.0 and 0.145.2 carry the same code. The panel builder
+  now shows the strip's scroll and sets `propagate_natural_height` (without
+  it the strip is a constant 48 px whatever it holds). The real-window
+  check builds the product's own panel and asserts drawn rows, growth to
+  the cap, and the Input row inside the panel.
+- GTK law learned: an ancestor's `show_all()` never reaches the children of
+  a no-show-all container, and a mapped frame proves nothing (an empty
+  frame is mapped too). Real-window checks assert allocations.
+- The j29 journey carried the payload-e2e stage twice (before and after
+  the driver's verdicts, and the first copy could return early); repaired
+  to verdicts first, then the payload stage once, failures counted.
+- j29 after the strip fix: GREEN on Cinnamon (2026-12-06 10:50 EST); the
+  screenshots show the numbered row drawn in the strip, and the lab is
+  destroyed at the verdict. `--rerun` needs a kept guest: after a green
+  verdict run fresh, or the harness stops with "run fresh (no --rerun)"
+  (one such record is in `tests/integrated/results/`).
+- Step 5 on 2026-12-06: ruff, the 100-column pass, the documented
+  ShellCheck set, the docs build, and the docs integrity suite are green.
+- Full gate run 1 was red on one suite only: `test-strict-mode` found two
+  bare reads of `ZFSUTILITIES_UNATTENDED_MARKER` in `bashinit` (Step 2
+  code; the knob is now read once per function, defaulted). Lesson: any
+  edit under `bin/` or `lib/*.sh` puts `test-strict-mode` in the affected
+  set; its knob fence is text-level and no behavior test trips it.
+- Lane wrap-up 2026-12-06 — review repairs: the bash closed-channel exit
+  goes through `bashfatal` (the coding-policies form for a function);
+  `BackupRunner` uses `input_channel.open_silent_pty()` instead of its
+  own copy; the e2e context manager is `e2e_support.AttachedRun`; the
+  quiet-step test drives `cat` (no real sleep); both send/receive gates'
+  wiring to `stdin_is_interactive` is pinned. The full gate's result
+  belongs to that turn's report, not here.

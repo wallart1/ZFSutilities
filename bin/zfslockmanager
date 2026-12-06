@@ -1242,12 +1242,14 @@ zfslock_release_all() {
 }
 
 # Determine whether interactive conflict resolution is safe.
-# Returns 0 (true) when stdin is a TTY and headless mode is not forced.
-# ZFSUTILITIES_HEADLESS is caller-optional (only the profile runner sets
-# it), so the read carries a default: the GUI runner hands every step a
-# PTY on stdin, which makes -t 0 true and reaches the read under set -u.
+# Returns 0 (true) when a question can be answered from stdin (stdin is a
+# terminal and the operator has not stopped answering this run) and headless
+# mode is not forced. ZFSUTILITIES_HEADLESS is caller-optional (only the
+# profile runner sets it), so the read carries a default: the GUI runner
+# hands every step a PTY on stdin, which makes stdin_is_interactive true and
+# reaches the read under set -u.
 _zfslock_is_interactive() {
-    [[ -t 0 && "${ZFSUTILITIES_HEADLESS:-}" != "Y" ]]
+    stdin_is_interactive && [[ "${ZFSUTILITIES_HEADLESS:-}" != "Y" ]]
 }
 
 # Log one line describing a single conflicting lock holder.
@@ -1322,10 +1324,9 @@ zfslock_wait_or_resolve() {
     # A value of 0 (the default) keeps the legacy immediate-abort behavior.
     local _headless_wait_seconds="${ZFSLOCK_HEADLESS_WAIT_SECONDS:-0}"
     [[ "$_headless_wait_seconds" =~ ^[0-9]+$ ]] || _headless_wait_seconds=0
+    # The wait starts when the headless branch is first entered, not here: a
+    # run whose operator stops answering at the menu gets its whole wait.
     local _headless_deadline=""
-    if [[ $_headless_wait_seconds -gt 0 ]]; then
-        _headless_deadline=$(($(date +%s) + _headless_wait_seconds))
-    fi
 
     # Holder details are logged once when the headless wait starts (the run
     # may still succeed after waiting) and again at abort time, when the
@@ -1350,6 +1351,9 @@ zfslock_wait_or_resolve() {
 
         # In non-interactive/headless mode, either wait for the lock or abort.
         if ! _zfslock_is_interactive; then
+            if [[ -z "$_headless_deadline" && $_headless_wait_seconds -gt 0 ]]; then
+                _headless_deadline=$(($(date +%s) + _headless_wait_seconds))
+            fi
             if [[ -n "$_headless_deadline" ]]; then
                 if [[ $_logged_initial_details -eq 0 ]]; then
                     _zfslock_log_conflict_details "$dataset" "$type" "INFO"
@@ -1359,7 +1363,7 @@ zfslock_wait_or_resolve() {
                 _now=$(date +%s)
                 if [[ $_now -ge $_headless_deadline ]]; then
                     _zfslock_log_conflict_details "$dataset" "$type" "WARN"
-                    log_msg "FATAL: Lock conflict on '$dataset' in non-interactive mode; " \
+                    log_msg "FATAL: Lock conflict on '$dataset' in non-interactive mode;" \
                         "waited ${_headless_wait_seconds}s. Aborting."
                     return 1
                 fi
@@ -1420,6 +1424,10 @@ zfslock_wait_or_resolve() {
         # caller.
         local choice=""
         ask_line "Choice [W/R/S/A/F]: " choice || true
+        # An unanswered question has switched the run to unattended. Go
+        # around: the next pass takes the bounded headless wait instead of
+        # the menu's default, which waits with no bound.
+        _input_unattended && continue
 
         case "${choice^^}" in
             W|"")

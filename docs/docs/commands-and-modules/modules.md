@@ -80,6 +80,7 @@ rootcheck
 | `snapname_timestamp`     | Renders the canonical snapshot-name timestamp — UTC with a literal `Z` suffix (`2026-10-07T01:46Z`); optional epoch argument selects a specific instant (deterministic across zones)       |
 | `ask_yn`                 | Prompts for yes/no with an optional default answer (`Y`/`N`)                                                                                                                               |
 | `ask_line`               | Prompts for a single-line answer, stores it in the named variable (default `REPLY`), and returns `read`'s exit status                                                                      |
+| `stdin_is_interactive`   | The one test for "can anyone answer?": true when stdin is a terminal and the run is not marked unattended — used by the prompt helpers, the lock manager's conflict menu, and the send/receive decision gates |
 | `input_hold_env_prefix`  | Expands to `ZFSUTILITIES_INPUT_HOLD=Y ` under the input-hold protocol and to nothing otherwise — prepended to `ssh -t` delegated commands ([conventions](../developer-guide/conventions.md#interactive-prompts)) |
 | `with_msg_level`         | Runs a command with the terminal message-level gate set to one level and restores the caller's gate afterward; runs in the current shell, so state and exit traps stay with the caller      |
 | `die`                    | Logs a `FATAL` message and terminates the process                                                                                                                                          |
@@ -98,6 +99,9 @@ rootcheck
 | `$ZFSUTILITIES_MSG_LEVEL`       | Terminal message-level gate for driven flows: messages below the level stay off the terminal; the session log keeps everything | [Terminal message-level gate](../developer-guide/architecture.md#terminal-message-level-gate)                 |
 | `$ZFSUTILITIES_FROM_CRON`       | `'Y'` on cron job lines; `profile_runner.py` silences its own output once its session log exists                         | [Single-writer session log](../developer-guide/architecture.md#single-writer-session-log)                             |
 | `$ZFSUTILITIES_HEADLESS`        | When `'Y'`, suppresses interactive prompts in lock-manager code                                                         | [Execution Control](../developer-guide/global-variables.md#execution-control)                                        |
+| `$ZFSUTILITIES_INPUT_HOLD`      | `'Y'` arms the numbered-prompt (input-hold) protocol; set by the GUI runner and passed through by Run Now                             | [Interactive Prompts](../developer-guide/conventions.md#interactive-prompts)                                       |
+| `$ZFSUTILITIES_INPUT_HOLD_TIMEOUT` | Whole seconds a held question may wait; set by the profile runner for Run Now, so an unanswered run continues like a scheduled one  | [Unanswered questions](../developer-guide/conventions.md#unanswered-questions-and-closed-channels)              |
+| `$ZFSUTILITIES_UNATTENDED_MARKER` | File whose presence marks the run unattended (a held question ran out of time); questions then take their default at once       | [Unanswered questions](../developer-guide/conventions.md#unanswered-questions-and-closed-channels)              |
 | `$ZFSUTILITIES_BIN_DIR`         | Override active PATH bin directory for `find_zfsutility_script` (default `/usr/local/lib/zfsutilities/bin`)             | —                                                                                                                    |
 | `$ZFSUTILITIES_CURRENT_BIN_DIR` | Override current version bin directory for `find_zfsutility_script` (default `/usr/local/lib/zfsutilities/current/bin`) | —                                                                                                                    |
 | `$ZFSUTILITIES_SYSTEM_LIB_DIR`  | Override system library directory for `find_zfsutility_script` (default `/usr/local/lib`)                               | —                                                                                                                    |
@@ -120,8 +124,9 @@ rootcheck
 2. If the script is executed directly and log inheritance is not enabled, it creates a timestamped log file under `$ZFSUTILITIES_LOG_DIR` and exports `$ZFSUTILITIES_LOG_FILE` when the file is writable (otherwise messages go to stderr only).
 3. `log_msg` builds a `realpath(file):line:` prefix (falling back to the raw caller path when `realpath` cannot resolve it, e.g. a relative script path after a `cd`), writes the message to stderr (with color when connected to a terminal) unless the message-level gate suppresses it, and appends a timestamped copy — timestamp, `[hostname]` tag, then the long prefix — to the session log when one is owned by the process.
 4. `ask_yn` loops until the user enters `y`, `yes`, `n`, or `no`. An optional second argument sets the default answer used when the user presses Enter (`N` if omitted).
-5. `warn` is a thin wrapper around `log_msg` that prefixes the message with `WARN:`.
-6. `die` logs `FATAL:` and sources `bashfatal` to terminate with exit code `1`.
+5. Under the input-hold protocol a held question follows two rules: it is released as unanswered when `ZFSUTILITIES_INPUT_HOLD_TIMEOUT` runs out (the run is marked unattended and asks nothing more), and it ends the job when the answer channel is closed ([conventions](../developer-guide/conventions.md#unanswered-questions-and-closed-channels)).
+6. `warn` is a thin wrapper around `log_msg` that prefixes the message with `WARN:`.
+7. `die` logs `FATAL:` and sources `bashfatal` to terminate with exit code `1`.
 
 ---
 
@@ -1774,9 +1779,13 @@ released only when the original holder releases it.
    the lock file. `zfslock_cleanup_stale` removes stale locks and dead PID files.
 6. `zfslock_wait_or_resolve` repeatedly attempts acquisition. On conflict, it
    offers interactive choices: wait, retry now, skip, abort, or force-release.
-   In non-interactive/headless mode it aborts immediately by default, but waits
-   up to `ZFSLOCK_HEADLESS_WAIT_SECONDS` when that variable is set to a positive
-   number.
+   Interactive means `stdin_is_interactive` (bashinit) and no
+   `ZFSUTILITIES_HEADLESS=Y`. In non-interactive/headless mode it aborts
+   immediately by default, but waits up to `ZFSLOCK_HEADLESS_WAIT_SECONDS`
+   when that variable is set to a positive number. The wait is counted from
+   the first non-interactive pass. A menu nobody answers therefore leads to
+   a full bounded wait, not to the menu's default of waiting without a bound
+   ([conventions](../developer-guide/conventions.md#unanswered-questions-and-closed-channels)).
 7. `zfslock_release` removes the lock file and the corresponding entry from the
    PID file. `zfslock_release_all` removes every lock owned by the current PID
    (used by the `EXIT` trap).

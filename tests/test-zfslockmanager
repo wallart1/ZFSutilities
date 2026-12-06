@@ -1242,6 +1242,74 @@ test_strict_headless_decision() {
     rm -f "$_mock_zfs_state_dir/strict_child.sh" "$_strict_child_marker"
 }
 
+# A GUI-attached profile run bounds its held questions. Nobody answering is
+# not a closed channel and not an answer: the run switches to unattended, and
+# the conflict takes the bounded headless wait a scheduled run would take.
+test_strict_unanswered_switch() {
+    echo ""
+    echo "=== Strict Caller Unanswered Switch Tests ==="
+    cleanup_test_locks
+    local ds prelude marker="$_mock_zfs_state_dir/run.unattended"
+
+    # One second on the menu, then a one-second headless wait checked often.
+    # Both are the knobs under test; the suite adds no sleep of its own.
+    prelude="export ZFSUTILITIES_INPUT_HOLD_TIMEOUT=1 ZFSUTILITIES_UNATTENDED_MARKER='$marker'"
+    prelude+=" ZFSLOCK_HEADLESS_WAIT_SECONDS=1 ZFSLOCK_WAIT_INTERVAL=0.2"
+
+    test_start "An unanswered menu falls to the bounded headless wait, which then aborts"
+    ds="test/strict/unanswered"
+    _strict_holder_start "$ds" || return
+    rm -f "$marker"
+    _pty_child gui "$(_strict_body_cond "$ds" "$prelude")" \
+        --expect "$_strict_prompt" \
+        --expect "waited 1s. Aborting."
+    _bg_lock_kill
+    if [[ "$_pty_marker" == "RC=1" \
+        && "$_pty_out" == *"WARN: No answer within 1s;"* \
+        && "$_pty_out" == *"INFO: Lock conflict on '$ds': "* \
+        && -f "$marker" ]]; then
+        test_pass
+    else
+        test_fail "$(_pty_diag "RC=1 after the unanswered WARN and the bounded wait")"
+    fi
+    cleanup_test_locks
+
+    test_start "An unanswered menu still acquires once the holder leaves during the wait"
+    ds="test/strict/unansweredfreed"
+    _strict_holder_start "$ds" || return
+    rm -f "$marker"
+    _pty_child gui "$(_strict_body_cond "$ds" "$prelude")" \
+        --expect "$_strict_prompt" \
+        --expect "INFO: Lock conflict on '$ds': " \
+        --run "$(_strict_holder_release_cmd "$ds")"
+    _bg_lock_kill
+    if [[ "$_pty_marker" == "RC=0" \
+        && "$_pty_out" == *"WARN: No answer within 1s;"* \
+        && -f "$marker" ]]; then
+        test_pass
+    else
+        test_fail "$(_pty_diag "RC=0 after the unanswered WARN")"
+    fi
+    cleanup_test_locks
+
+    test_start "A run already marked unattended never shows the menu"
+    ds="test/strict/alreadyunattended"
+    _strict_holder_start "$ds" || return
+    : > "$marker"
+    _pty_child gui "$(_strict_body_cond "$ds" "$prelude")"
+    _bg_lock_kill
+    if [[ "$_pty_marker" == "RC=1" \
+        && "$_pty_out" == *"FATAL: Lock conflict on '$ds' in non-interactive mode"* \
+        && "$_pty_out" != *"$_strict_prompt"* \
+        && "$_pty_out" != *"ZFSU-INPUT-REQ"* ]]; then
+        test_pass
+    else
+        test_fail "$(_pty_diag "RC=1 with the headless FATAL and no prompt")"
+    fi
+    cleanup_test_locks
+    rm -f "$_mock_zfs_state_dir/strict_child.sh" "$_strict_child_marker" "$marker"
+}
+
 # ---------------------------------------------------------------------------
 # Timing-knob sanitization (ZFSLOCK_WAIT_INTERVAL, ZFSLOCK_RETRY_THROTTLE,
 # ZFSLOCK_REMOTE_POLL_INTERVAL)
@@ -1839,6 +1907,7 @@ test_set_e_safety
 test_strict_terminal_prompt_choices
 test_strict_terminal_prompt_fences
 test_strict_headless_decision
+test_strict_unanswered_switch
 test_sanitize_interval
 test_wait_interval_fallback_reaches_sleep
 test_retry_throttle_fallback_reaches_sleep

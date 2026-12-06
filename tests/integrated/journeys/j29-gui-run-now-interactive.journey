@@ -1,0 +1,204 @@
+#!/usr/bin/env bash
+# j29-gui-run-now-interactive.journey — an interactive Run Now under a
+# real Cinnamon desktop.
+#
+# A profile started from the Schedule tab's Run Now can ask questions: the
+# GUI gives the run a pseudo-terminal and the numbered-prompt protocol, a
+# step's question is held in the bottom panel, and the operator's answer
+# reaches the step. The unit suites, the payload e2e matrix, and the
+# realized-window check prove the pieces on a bare Xvfb; this journey is
+# the judge for what only a desktop shows: does the typed answer land in
+# the Input entry under Muffin, does the run behave when nobody answers,
+# and does it end itself when the GUI is killed mid-question.
+#
+# Guest state required: the mint desktop baseline template (bare Cinnamon,
+# no product). The product joins through the first-time-user installer,
+# as j28 does. ITF_SW_SOURCE must be dev-tarball.
+#
+# Steps (survey/j29_run_now_driver.sh, in the guest):
+#   deps, session, desktop      a Cinnamon session with Muffin really is
+#                               running — the journey refuses to judge
+#                               without it
+#   config                      the user's configuration, staged as the
+#                               product reads it: three registered pools
+#                               and one inactive backup profile
+#   holder                      a bounded background job holds the lock of
+#                               the profile's source dataset
+#   gui-start, desktop-clear    the main window appears; the desktop's own
+#                               first-run screens are closed
+#   run-now-start               Schedule page, profile row, Run Now: a
+#                               run starts
+#   held, held-and-answered     the lock conflict is held as a question;
+#                               `1 S` typed on the keyboard skips the
+#                               dataset and the run finishes
+#   answered-clean              nothing was sent, nothing left behind
+#   unanswered, unanswered-clean
+#                               nobody answers: released at the bound, the
+#                               bounded headless wait, rc 9, no residue
+#   gui-killed, killed-clean    the GUI is killed while the question is
+#                               held: the step ends itself, no process left
+#   payload e2e: lock-conflict  the two real-pool payload scenarios on the
+#                               same lab (j11's staging)
+# Screenshots (start, schedule page, held, typed, answered, unanswered,
+# after the kill) and the runs' session logs are pulled into the run
+# directory for the operator to look at.
+
+# shellcheck source=common.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
+# shellcheck source=survey-lib.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/survey-lib.sh"
+
+journey_main() {
+    local gname="j29-gui-run-now-interactive"
+    if [[ "${ITF_SW_SOURCE:-}" != "dev-tarball" ]]; then
+        itf_step fail "site config: dev tarball source" \
+            "ITF_SW_SOURCE=${ITF_SW_SOURCE:-?} — set dev-tarball (the tree" \
+            "under test is pushed from dev)"
+        return 1
+    fi
+    local placement template base
+    placement="$(itf_journey_profile_placement mint)" || return 1
+    read -r template base _ <<< "$placement"
+    itf_step info "journey start" \
+        "j29 interactive Run Now; template=$template base=$base"
+
+    # ------------------------------------------------------------------
+    # Lab: the desktop baseline, its test pools, the tree under test,
+    # the first-time install (j28's lab)
+    # ------------------------------------------------------------------
+    local -a lab_args=(--template "$template" --base "$base" --bare-baseline)
+    itf_single_node_lab_main "$gname" "${lab_args[@]}" || return 1
+    local guest_ip="$J_GUEST_IP"
+    if [[ -z "$guest_ip" || "$guest_ip" == "-" ]]; then
+        itf_step fail "guest address" "no usable IP in the guest record"
+        return 1
+    fi
+
+    itf_journey_stage_download "$guest_ip" || return 1
+    itf_survey_install_baseline "$guest_ip" || return 1
+
+    # ------------------------------------------------------------------
+    # The driver: dev-side test code, pushed independently of the tree
+    # under test (the survey probe's rule).
+    # ------------------------------------------------------------------
+    local driver="$ITF_ROOT/survey/j29_run_now_driver.sh"
+    if [[ ! -f "$driver" ]]; then
+        itf_step fail "driver staged" "missing $driver"
+        return 1
+    fi
+    itf_guest_exec "$guest_ip" 'mkdir -p /root/j29-harness' > /dev/null 2>&1
+    if ! itf_guest_put "$guest_ip" "$driver" /root/j29-harness/driver.sh \
+            > "$ITF_RUN_DIR/j29-put.log" 2>&1; then
+        itf_step fail "driver staged" "see j29-put.log"
+        return 1
+    fi
+    itf_step pass "driver staged" "j29_run_now_driver.sh in the guest"
+
+    local out="$ITF_RUN_DIR/j29-driver.out" rc=0
+    # The bound lives guest-side: timeout runs programs, not shell functions.
+    if ! itf_guest_exec "$guest_ip" \
+            'timeout 1200 bash /root/j29-harness/driver.sh' > "$out" 2>&1; then
+        rc=$?
+    fi
+    # itf_guest_exec's capture leads with the ssh known-hosts banner; the
+    # verdict lines are marker-anchored.
+    if ! grep -q '^RESULT	' "$out"; then
+        itf_step fail "desktop session drive" \
+            "driver produced no verdict (rc=$rc) — see j29-driver.out"
+        itf_artifact "j29-driver" "$out"
+        return 1
+    fi
+    itf_step pass "desktop session drive" \
+        "driver ran to the end (rc=$rc); one step per verdict below"
+    itf_artifact "j29-driver" "$out"
+    itf_guest_exec "$guest_ip" \
+        'pkill -f j29-harness/driver.sh; pkill -f cinnamon-session; pkill -x Xorg' \
+        > /dev/null 2>&1
+
+    # The guest-side logs (apt, X server, session, GUI, lock holder) travel
+    # with every run: a failed early gate is otherwise invisible.
+    itf_guest_exec "$guest_ip" \
+        'cd /root && tar czf /root/j29-logs.tgz j29-*.log 2>/dev/null; true' \
+        > /dev/null 2>&1
+    if itf_guest_get "$guest_ip" /root/j29-logs.tgz "$ITF_RUN_DIR/j29-logs.tgz" \
+            > /dev/null 2>&1; then
+        tar xzf "$ITF_RUN_DIR/j29-logs.tgz" -C "$ITF_RUN_DIR" 2>/dev/null \
+            && itf_artifact "j29-guest-logs" "$ITF_RUN_DIR/j29-logs.tgz"
+    fi
+
+    # The runs' own session logs: what each leg came to, in the product's
+    # words.
+    local runs_dir="$ITF_RUN_DIR/j29-session-logs"
+    mkdir -p "$runs_dir"
+    local pack_logs='cd /var/log/zfsutilities/sessions'
+    pack_logs+=' && tar czf /root/j29-runs.tgz *_profile-j29-lock-conflict.log'
+    pack_logs+=' 2>/dev/null; true'
+    itf_guest_exec "$guest_ip" "$pack_logs" > /dev/null 2>&1
+    if itf_guest_get "$guest_ip" /root/j29-runs.tgz "$runs_dir/j29-runs.tgz" \
+            > /dev/null 2>&1; then
+        tar xzf "$runs_dir/j29-runs.tgz" -C "$runs_dir" 2>/dev/null \
+            && itf_artifact "j29-session-logs" "$runs_dir/j29-runs.tgz"
+    fi
+
+    # Screenshots for the operator: the look is theirs to judge.
+    local shot name
+    for name in 1-gui-start 2-schedule-page 3-no-run 4-held 4-no-question \
+            5-typed 6-answered 7-unanswered-held 8-unanswered-done \
+            9-killed-held 10-after-kill; do
+        shot="$ITF_RUN_DIR/j29-shot-$name.png"
+        itf_guest_get "$guest_ip" "/root/j29-shot-$name.png" "$shot" \
+            > /dev/null 2>&1 && itf_artifact "j29-shot-$name" "$shot"
+    done
+
+    # ------------------------------------------------------------------
+    # Verdicts: one step per driver RESULT line
+    # ------------------------------------------------------------------
+    local verdict detail failures=0
+    while IFS=$'\t' read -r marker name verdict detail; do
+        [[ "$marker" == RESULT && -n "$name" ]] || continue
+        itf_step "$verdict" "$name" "$detail"
+        [[ "$verdict" == pass ]] || failures=$(( failures + 1 ))
+    done < <(sed -n '/^RESULT\t/p' "$out")
+
+    # ------------------------------------------------------------------
+    # The two real-pool payload scenarios on the same lab (j11's staging:
+    # the tree under test sits in the guest with its tests).  They follow
+    # the driver's verdicts on purpose: nothing below returns early, so a
+    # failing payload step is counted, never a reason to skip a verdict.
+    # ------------------------------------------------------------------
+    local e2e_log="$ITF_RUN_DIR/guest-payload-e2e.log"
+    local e2e_cmd='cd /root/ZFSutilities'
+    e2e_cmd+=' && python3 tests/integrated/e2e/payload-e2e-driver.py'
+    e2e_cmd+=' --scenarios lock-conflict-'
+    itf_step_start "payload e2e: lock-conflict" \
+        "guest-side driver, the lock-conflict scenarios"
+    if itf_guest_exec "$guest_ip" "$e2e_cmd" > "$e2e_log" 2>&1; then
+        itf_step pass "payload e2e: lock-conflict" \
+            "lock-conflict-held-prompt and lock-conflict-unattended green"
+    else
+        itf_step fail "payload e2e: lock-conflict" "see guest-payload-e2e.log"
+        failures=$(( failures + 1 ))
+    fi
+    itf_artifact "payload-e2e" "$e2e_log"
+
+    # The matrix must leave nothing behind in the pools it borrowed.
+    local leftover_log="$ITF_RUN_DIR/guest-pool-residue.log"
+    # shellcheck disable=SC2016  # the $ expansions run in the guest
+    if itf_guest_exec "$guest_ip" \
+            'zfs list -H -o name -r zfstest1 zfstest2 zfstest3 | grep -q "test-e2e-"' \
+            > "$leftover_log" 2>&1; then
+        itf_step fail "pool residue check" "test-e2e-* datasets left behind"
+        itf_artifact "pool-residue" "$leftover_log"
+        failures=$(( failures + 1 ))
+    else
+        itf_step pass "pool residue check" "no test-e2e-* datasets remain"
+    fi
+
+    if (( failures > 0 )); then
+        itf_step fail "j29 verdict" "$failures interactive Run Now step(s) failed"
+        return 1
+    fi
+    itf_step info "journey stage reached" \
+        "interactive Run Now clean under Cinnamon (Muffin)"
+    return 0
+}

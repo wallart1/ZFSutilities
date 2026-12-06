@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
-"""Headless profile runner for cron execution.
+"""Profile runner: runs one saved profile step by step.
 
 Usage:
-    python3 profile_runner.py run <profile_name>
+    python3 profile_runner.py run <profile_name> [--ignore-schedule]
+
+cron starts scheduled runs; the GUI's Run Now button and operators add
+--ignore-schedule.  A run is interactive when it has an answer channel (the
+GUI's numbered-prompt protocol, or a terminal on stdin) and headless
+otherwise; see _run_is_interactive.
 """
 
 import fcntl
 import json
 import os
 import re
+import select
 import shlex
 import signal
 import subprocess
@@ -66,6 +72,7 @@ from feature_config import (
     pool_name_from_endpoint,
     remove_snapfile,
 )
+from input_channel import ACK_REASON_UNANSWERED, REQ, parse_marker
 from logging_config import get_log_hostname, log_msg, session_log_context
 from notifications import notify_run_finished
 from offsite_runner import build_offsite_step_command, detect_offsite_pool, detect_offsite_pools
@@ -87,8 +94,30 @@ PROFILE_LOCK_DIR = os.environ.get("ZFSUTILITIES_PROFILE_LOCK_DIR", paths.get_pro
 PROFILE_LOCK_TIMEOUT = float(os.environ.get("ZFSUTILITIES_PROFILE_LOCK_TIMEOUT", "600.0"))
 
 # How long bash ZFS steps invoked by this runner should wait for a dataset lock
-# in headless mode before aborting.
+# in headless mode before aborting. Passed in every mode: an interactive run
+# that stops being answered falls back to this wait for its lock conflicts.
 HEADLESS_LOCK_WAIT_SECONDS = int(os.environ.get("ZFSUTILITIES_HEADLESS_LOCK_WAIT_SECONDS", "600"))
+
+
+def _input_hold_timeout_from_env(default=600):
+    """Seconds a held question waits before the run continues unattended.
+
+    Read from ZFSUTILITIES_INPUT_HOLD_TIMEOUT so no site value is hard-coded.
+    Zero, a negative number, or text that is not an integer leaves the held
+    question unbounded.
+    """
+    raw = os.environ.get("ZFSUTILITIES_INPUT_HOLD_TIMEOUT")
+    if raw is None:
+        return default
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 0
+
+
+# Only GUI-attached runs (Run Now) carry this to their steps; the tab Run
+# buttons leave it unset, so their held questions wait as before.
+INPUT_HOLD_TIMEOUT = _input_hold_timeout_from_env()
 
 # Exit code for a run cancelled by the operator (Dashboard Cancel, or
 # SIGTERM/SIGINT to the runner). 125 sits outside rsync's 0-35 exit-code
@@ -312,6 +341,30 @@ def _other_profile_locks_held():
     return False
 
 
+def _unattended_marker_path(lock_path):
+    """Return the unattended marker that belongs to the lock file *lock_path*.
+
+    A sibling of the lock, like the ``.waiting`` file: its presence tells
+    the step-side prompt helpers the operator stopped answering this run.
+    """
+    return f"{lock_path.removesuffix('.lock')}.unattended"
+
+
+def _reset_unattended_marker(lock_path):
+    """Remove a stale unattended marker for *lock_path* and return its path.
+
+    A marker left by an interrupted earlier run would silence this run's
+    questions from the first one, so it is cleared once the profile lock is
+    ours and no other run can own it.
+    """
+    marker = _unattended_marker_path(lock_path)
+    try:
+        os.unlink(marker)
+    except OSError:
+        pass
+    return marker
+
+
 def release_profile_lock(fd, lock_path):
     """Release a profile lock and close its file descriptor."""
     if fd is None:
@@ -324,12 +377,14 @@ def release_profile_lock(fd, lock_path):
         os.close(fd)
     except OSError:
         pass
-    # Best-effort cleanup of the lock file; failure is harmless.
-    try:
-        if os.path.exists(lock_path):
-            os.unlink(lock_path)
-    except OSError:
-        pass
+    # Best-effort cleanup of the lock file and of the unattended marker that
+    # is its sibling; failure is harmless.
+    for stale in (lock_path, _unattended_marker_path(lock_path)):
+        try:
+            if os.path.exists(stale):
+                os.unlink(stale)
+        except OSError:
+            pass
 
 
 _session_log_file = None
@@ -341,6 +396,53 @@ _PROFILE_LOG_SIZE_CHECK_INTERVAL = session_log._LOG_SIZE_CHECK_INTERVAL
 
 # Log path used on the source host for pull-step rsync output in headless mode.
 _REMOTE_RSYNC_LOG_PATH = paths.get_rsync_pull_log_path()
+
+# Set by main() for a GUI-attached run: the per-run file whose presence tells
+# the step-side prompt helpers that the operator stopped answering. None in
+# every other launch, so only Run Now carries a bound on held questions.
+_unattended_marker = None
+
+
+def _run_is_attached():
+    """Return True when the launcher attached the numbered-prompt protocol."""
+    return os.environ.get("ZFSUTILITIES_INPUT_HOLD") == "Y"
+
+
+def _run_is_interactive():
+    """Return True when an operator can answer this run's questions.
+
+    The answer channel is the GUI's (``ZFSUTILITIES_INPUT_HOLD=Y``: the
+    numbered-prompt protocol on a pseudo-terminal it owns) or a real
+    terminal on this process's own stdin.  Without either the run is
+    headless: its steps get no stdin to wait on (see _run_command).
+    """
+    if _run_is_attached():
+        return True
+    try:
+        return sys.stdin is not None and sys.stdin.isatty()
+    except (AttributeError, ValueError, OSError):
+        # stdin exists but is closed or unusable: nobody can answer through it.
+        return False
+
+
+def _note_input_marker(kind, uuid, text, session_log_file, held):
+    """Record a relayed input-hold marker in the session log.
+
+    The marker itself has already gone to this process's stderr for the GUI
+    to intercept and never reaches the session log.  These lines do, so the
+    log explains a wait and its outcome without the side channel.  *held*
+    maps a held question's uuid to the time it was announced.
+    """
+    if kind == REQ:
+        held[uuid] = time.monotonic()
+        session_log.write_raw_line(session_log_file, f"INFO: Waiting on the operator: {text or ''}")
+        return
+    since = held.pop(uuid, None)
+    # An unanswered release is reported by the step's own WARN that follows.
+    if text == ACK_REASON_UNANSWERED:
+        return
+    waited = f" after {int(time.monotonic() - since)}s" if since is not None else ""
+    log_msg(f"VERB: Operator answered{waited}")
 
 
 def _run_command(step, session_log_file=None):
@@ -354,14 +456,22 @@ def _run_command(step, session_log_file=None):
         log_msg(f"INFO: {step.description}")
         log_msg(f"DEBUG: {' '.join(shlex.quote(str(c)) for c in step.command)}")
         env = os.environ.copy()
-        env["ZFSUTILITIES_HEADLESS"] = "Y"
+        interactive = _run_is_interactive()
+        if not interactive:
+            env["ZFSUTILITIES_HEADLESS"] = "Y"
         env["ZFSLOCK_HEADLESS_WAIT_SECONDS"] = str(HEADLESS_LOCK_WAIT_SECONDS)
+        if _unattended_marker:
+            env["ZFSUTILITIES_INPUT_HOLD_TIMEOUT"] = str(INPUT_HOLD_TIMEOUT)
+            env["ZFSUTILITIES_UNATTENDED_MARKER"] = _unattended_marker
         if session_log_file:
             env["ZFSUTILITIES_LOG_FILE"] = session_log_file
             env["ZFSUTILITIES_LOG_INHERIT"] = "Y"
         try:
             process = subprocess.Popen(
                 step.command,
+                # An interactive run passes its answer channel on by
+                # inheritance; a headless run gives its step nothing to wait on.
+                stdin=None if interactive else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -373,11 +483,18 @@ def _run_command(step, session_log_file=None):
             # Collect merged stdout/stderr for rsync steps so we can diagnose
             # common failure modes (e.g., rc=24 "vanished source files").
             step_lines = [] if step.is_rsync else None
+            held = {}
             try:
                 with process.stdout:
                     for line in process.stdout:
                         line = line.rstrip("\n")
-                        print(line, file=sys.stderr)
+                        _relay_to_launcher(line)
+                        marker = parse_marker(line)
+                        if marker is not None:
+                            _note_input_marker(
+                                *marker, session_log_file=session_log_file, held=held
+                            )
+                            continue
                         if step.is_rsync:
                             step_lines.append(line)
                         # pv progress lines update the GUI status bar via stderr
@@ -392,6 +509,19 @@ def _run_command(step, session_log_file=None):
                             )
             finally:
                 returncode = process.wait()
+            if interactive and returncode == -signal.SIGHUP:
+                # Every step is a session leader, so the terminal on its stdin
+                # is its controlling terminal: when the launcher's end of that
+                # terminal closes (the GUI died), the kernel hangs the step up
+                # before any read can fail. The step's exit cleanup has run;
+                # this is the closed answer channel, and the run says so.
+                _launcher_went_away()
+                log_msg("FATAL: Step ended on hangup; its terminal is gone")
+                returncode = 9
+            elif interactive and not _launcher_gone and _reader_is_gone(2):
+                # The step ended without another line to relay, and nobody
+                # reads this process's stderr any more.
+                _launcher_went_away()
             if returncode != 0:
                 if _cancel_requested:
                     log_msg(f"WARN: Step terminated by cancellation (rc={returncode})")
@@ -432,7 +562,12 @@ def _run_step_list(steps, session_log_file=None):
             return PROFILE_CANCELLED_RC
         rc = _run_command(step, session_log_file=session_log_file)
         if rc == 9:
-            log_msg("FATAL: Operation aborted due to lock conflict in headless mode.")
+            if _run_is_interactive():
+                # The step's own FATAL or WARN line above says which: an
+                # abort chosen at a prompt, or a prompt whose channel closed.
+                log_msg("FATAL: Step aborted (operator choice or closed input channel; rc=9)")
+            else:
+                log_msg("FATAL: Operation aborted due to lock conflict in headless mode.")
             return rc
         if rc != 0:
             if step.fatal:
@@ -997,6 +1132,72 @@ def _stdout_targets_cron_log(cron_log):
     return os.path.realpath(target) == os.path.realpath(cron_log)
 
 
+# True once this process's output streams were fenced because the launcher
+# that read them went away (the runner runs one profile per process).
+_launcher_gone = False
+
+
+def _fence_output_streams():
+    """Send this process's stdout and stderr to /dev/null, at the file-descriptor level.
+
+    No writer can re-open them afterwards: not the step-output relay, not a
+    ``log_msg`` echo, not a print. Used when nothing reads the streams any
+    more — a from-cron run once its session log exists, or a launcher that
+    went away.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except (OSError, ValueError):
+            pass
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    try:
+        os.dup2(devnull, 1)
+        os.dup2(devnull, 2)
+    finally:
+        os.close(devnull)
+
+
+def _reader_is_gone(fd):
+    """True when nothing reads the other end of the pipe on *fd* any more."""
+    poller = select.poll()
+    try:
+        poller.register(fd, select.POLLOUT)
+        events = poller.poll(0)
+    except (OSError, ValueError):
+        return False
+    return bool(events) and bool(events[0][1] & (select.POLLERR | select.POLLHUP))
+
+
+def _launcher_went_away():
+    """The launcher that read this process's streams is gone: say so and go quiet.
+
+    From here on the session log is the run's only record. The streams are
+    fenced so that no later write fails on them — the step-output relay, a
+    ``log_msg`` echo, the interpreter's last flush at exit — and the WARN is
+    written once per run.
+    """
+    global _launcher_gone
+    _fence_output_streams()
+    if not _launcher_gone:
+        _launcher_gone = True
+        log_msg("WARN: The GUI that launched this run is gone")
+
+
+def _relay_to_launcher(line):
+    """Copy one step line to this process's stderr, where the launcher reads it.
+
+    The GUI shows a Run Now run through this relay and intercepts the
+    input-hold markers in it. When the launcher has gone away its end of the
+    pipe is closed and the write fails: the streams are then fenced (see
+    ``_launcher_went_away``) and the step keeps being drained into the log.
+    """
+    try:
+        print(line, file=sys.stderr)
+    except OSError:
+        _launcher_went_away()
+
+
 def _silence_cron_output(session_log_file, cron_log=None):
     """Silence this process's stdout/stderr for the rest of a from-cron run.
 
@@ -1022,14 +1223,7 @@ def _silence_cron_output(session_log_file, cron_log=None):
         not cron_log or not _stdout_targets_cron_log(cron_log)
     ):
         return False
-    sys.stdout.flush()
-    sys.stderr.flush()
-    devnull = os.open(os.devnull, os.O_WRONLY)
-    try:
-        os.dup2(devnull, 1)
-        os.dup2(devnull, 2)
-    finally:
-        os.close(devnull)
+    _fence_output_streams()
     return True
 
 
@@ -1079,12 +1273,14 @@ def main():
     profile = load_profile(profile_name)
     tab_type = profile.get("tab_type", "backup") if profile else "backup"
 
-    global _session_log_file, _session_start_time, _last_log_size_check
+    global _session_log_file, _session_start_time, _last_log_size_check, _unattended_marker
     # Reset the session log global so a patched/failed log creation does not
     # inherit a stale path from a previous invocation (e.g., in tests).
     _session_log_file = None
     _session_start_time = time.time()
     _last_log_size_check = time.time()
+    # Likewise for the unattended marker: only this run's own lock decides it.
+    _unattended_marker = None
     # Converge the scheduler drop-ins before the run proper: a pre-fence
     # cron line (no FROM_CRON marker) would otherwise keep flooding the
     # cron log for this run and every later one.  Placed ahead of the
@@ -1163,6 +1359,12 @@ def main():
                     )
                 session_log.write_session_trailer(_session_log_file, _session_start_time, rc=0)
                 sys.exit(0)
+
+            if _run_is_attached():
+                # Only a GUI-attached run's questions are bounded, and the
+                # marker that switches an unanswered run to unattended is
+                # this run's alone: a stale one is cleared under the lock.
+                _unattended_marker = _reset_unattended_marker(lock_path)
 
             config = load_config()
             prune_old_logs(config.get("log_retention_days", 30))

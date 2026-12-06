@@ -127,6 +127,223 @@ test_ask_line_returns_read_status() {
     rm -rf "$tmpdir"
 }
 
+# Write a wrapper that sources bashinit, exports the input-hold protocol with
+# $1 as the unattended marker, and runs the remaining arguments as its body.
+# Prints the wrapper's path.
+_hold_wrapper() {
+    local tmpdir="$1" marker="$2"
+    shift 2
+    local wrapper="$tmpdir/wrapper.sh"
+    {
+        echo '#!/usr/bin/bash'
+        echo "_bashinit=\"$mydir/bin/bashinit\""
+        echo 'source "$_bashinit"'
+        echo 'export ZFSUTILITIES_INPUT_HOLD=Y'
+        echo "export ZFSUTILITIES_UNATTENDED_MARKER=\"$marker\""
+        printf '%s\n' "$@"
+    } > "$wrapper"
+    chmod +x "$wrapper"
+    echo "$wrapper"
+}
+
+test_input_hold_timeout_marks_run_unattended() {
+    # A held question nobody answers in time is released as "unanswered",
+    # the default answers it, the run is marked unattended, and the next
+    # question of the run is not asked at all.
+    local tmpdir wrapper out
+    tmpdir=$(mktemp -d)
+    wrapper=$(_hold_wrapper "$tmpdir" "$tmpdir/run.unattended" \
+        'export ZFSUTILITIES_INPUT_HOLD_TIMEOUT=1' \
+        'if ask_yn "Proceed with test?" "Y"; then echo "ANSWER-YES"; else echo "ANSWER-NO"; fi' \
+        'ask_line "Enter word:" word; echo "LINE-RC=$? WORD=[$word]"' \
+        '[[ -f "$ZFSUTILITIES_UNATTENDED_MARKER" ]] && echo "MARKER-SET"')
+    # stdin is a FIFO held open with nothing to read: a live channel nobody answers.
+    mkfifo "$tmpdir/channel"
+    exec 3<> "$tmpdir/channel"
+    out=$("$wrapper" <&3 2>&1)
+    exec 3<&-
+    test_start "held question past its bound is released unanswered and the run goes unattended"
+    local req_count ack_line problem=""
+    req_count=$(printf '%s\n' "$out" | grep -c -F 'ZFSU-INPUT-REQ|')
+    ack_line=$(printf '%s\n' "$out" | grep -F 'ZFSU-INPUT-ACK|')
+    [[ "$req_count" -eq 1 ]] || problem="req_count=$req_count"
+    case "$ack_line" in
+        "ZFSU-INPUT-ACK|"*"|unanswered") ;;
+        *) problem+=" ack='$ack_line'" ;;
+    esac
+    case "$out" in
+        *"Proceed with test? [Y/n]: "*) ;;
+        *) problem+=" no-prompt" ;;
+    esac
+    case "$out" in
+        *"WARN: No answer within 1s; "*) ;;
+        *) problem+=" no-warn" ;;
+    esac
+    case "$out" in
+        *"ANSWER-YES"*) ;;
+        *) problem+=" no-default-answer" ;;
+    esac
+    case "$out" in
+        *"LINE-RC=1 WORD=[]"*) ;;
+        *) problem+=" second-question-asked" ;;
+    esac
+    case "$out" in
+        *"MARKER-SET"*) ;;
+        *) problem+=" no-marker" ;;
+    esac
+    case "$out" in
+        *FATAL*) problem+=" unexpected-fatal" ;;
+    esac
+    if [[ -z "$problem" ]]; then
+        test_pass
+    else
+        test_fail "$problem; output='$out'"
+    fi
+    rm -rf "$tmpdir"
+}
+
+test_input_hold_closed_channel_ends_the_job() {
+    # A held read that finds the launcher gone ends the job: the default is
+    # not taken, and nothing after the question runs.
+    local tmpdir wrapper out rc=0
+    tmpdir=$(mktemp -d)
+    wrapper=$(_hold_wrapper "$tmpdir" "$tmpdir/run.unattended" \
+        'if ask_yn "Proceed with test?" "Y"; then echo "ANSWER-YES"; else echo "ANSWER-NO"; fi' \
+        'echo "AFTER-THE-QUESTION"')
+    # End of file with no launcher behind it: the channel is closed.
+    out=$(: | "$wrapper" 2>&1)
+    rc=$?
+    test_start "held question on a closed channel aborts the job instead of taking the default"
+    if [[ "$rc" -eq 9 \
+        && "$out" == *"ZFSU-INPUT-REQ|"* \
+        && "$out" == *"FATAL: Input channel closed at a prompt; aborting"* \
+        && "$out" != *"ZFSU-INPUT-ACK|"* \
+        && "$out" != *"ANSWER-"* \
+        && "$out" != *"AFTER-THE-QUESTION"* ]]; then
+        test_pass
+    else
+        test_fail "rc=$rc output='$out'"
+    fi
+    rm -rf "$tmpdir"
+}
+
+test_input_hold_typed_eof_is_an_empty_answer() {
+    # An end-of-file typed on a live terminal answers the question with the
+    # empty default; only a closed channel aborts.
+    local tmpdir wrapper out rc=0
+    tmpdir=$(mktemp -d)
+    wrapper=$(_hold_wrapper "$tmpdir" "$tmpdir/run.unattended" \
+        'if ask_yn "Proceed with test?"; then echo "ANSWER-YES"; else echo "ANSWER-NO"; fi' \
+        'echo "AFTER-THE-QUESTION"')
+    out=$(python3 "$mydir/tests/pty_run.py" --shape gui --timeout 20 \
+        --expect "Proceed with test? [y/N]: " --send-eof -- bash "$wrapper" 2>&1)
+    rc=$?
+    test_start "end-of-file typed on a live channel is the empty answer, not a closed channel"
+    if [[ "$out" == *"PTYRUN-RC=0"* \
+        && "$out" == *"ANSWER-NO"* \
+        && "$out" == *"AFTER-THE-QUESTION"* \
+        && "$out" == *"ZFSU-INPUT-ACK|"* \
+        && "$out" != *"FATAL"* ]]; then
+        test_pass
+    else
+        test_fail "rc=$rc output='$out'"
+    fi
+    rm -rf "$tmpdir"
+}
+
+test_input_hold_unattended_run_asks_nothing() {
+    # With the run marker present, questions are not asked: ask_yn returns
+    # its default, ask_line the unanswered status, and no REQ is emitted.
+    local tmpdir wrapper out marker
+    tmpdir=$(mktemp -d)
+    marker="$tmpdir/run.unattended"
+    : > "$marker"
+    wrapper=$(_hold_wrapper "$tmpdir" "$marker" \
+        'if ask_yn "Proceed with test?"; then echo "ANSWER-YES"; else echo "ANSWER-NO"; fi' \
+        'ask_line "Enter word:" word; echo "LINE-RC=$? WORD=[$word]"')
+    out=$(printf 'y\nhello\n' | "$wrapper" 2>&1)
+    test_start "a run marked unattended asks nothing and takes the defaults"
+    if [[ "$out" == *"ANSWER-NO"* \
+        && "$out" == *"LINE-RC=1 WORD=[]"* \
+        && "$out" != *"ZFSU-INPUT-"* ]]; then
+        test_pass
+    else
+        test_fail "output='$out'"
+    fi
+    rm -rf "$tmpdir"
+}
+
+test_input_hold_bad_bound_leaves_the_question_waiting() {
+    # A bound that is not a positive whole number bounds nothing: the
+    # question waits for its answer, and the run stays attended.
+    local tmpdir wrapper out value
+    for value in soon 0 -5; do
+        tmpdir=$(mktemp -d)
+        wrapper=$(_hold_wrapper "$tmpdir" "$tmpdir/run.unattended" \
+            "export ZFSUTILITIES_INPUT_HOLD_TIMEOUT=$value" \
+            'if ask_yn "Proceed with test?"; then echo "ANSWER-YES"; else echo "ANSWER-NO"; fi' \
+            '[[ -f "$ZFSUTILITIES_UNATTENDED_MARKER" ]] && echo "MARKER-SET"')
+        # The answer is already waiting on the channel.
+        out=$(printf 'y\n' | "$wrapper" 2>&1)
+        test_start "a bound of '$value' leaves the question waiting for its answer"
+        if [[ "$out" == *"ANSWER-YES"* \
+            && "$out" != *"MARKER-SET"* \
+            && "$out" != *"No answer within"* \
+            && "$out" != *"read:"* ]]; then
+            test_pass
+        else
+            test_fail "output='$out'"
+        fi
+        rm -rf "$tmpdir"
+    done
+}
+
+test_stdin_is_interactive_needs_terminal_and_operator() {
+    # One test for "can anyone answer?": stdin must be a terminal and the
+    # operator must not have stopped answering the run.
+    local tmpdir wrapper out marker
+    tmpdir=$(mktemp -d)
+    marker="$tmpdir/run.unattended"
+    wrapper="$tmpdir/wrapper.sh"
+    {
+        echo '#!/usr/bin/bash'
+        echo "_bashinit=\"$mydir/bin/bashinit\""
+        echo 'source "$_bashinit"'
+        echo 'export ZFSUTILITIES_UNATTENDED_MARKER="$1"'
+        echo 'stdin_is_interactive && echo "INTERACTIVE" || echo "NOT-INTERACTIVE"'
+    } > "$wrapper"
+    chmod +x "$wrapper"
+
+    test_start "stdin_is_interactive is false without a terminal"
+    out=$(printf '' | "$wrapper" "$marker" 2>&1)
+    if [[ "$out" == *"NOT-INTERACTIVE"* ]]; then
+        test_pass
+    else
+        test_fail "output='$out'"
+    fi
+
+    test_start "stdin_is_interactive is true on a terminal with the operator present"
+    out=$(python3 "$mydir/tests/pty_run.py" --shape gui --timeout 20 \
+        -- bash "$wrapper" "$marker" 2>&1)
+    if [[ "$out" == *"PTYRUN-RC=0"* && "$out" == *"INTERACTIVE"* \
+        && "$out" != *"NOT-INTERACTIVE"* ]]; then
+        test_pass
+    else
+        test_fail "output='$out'"
+    fi
+
+    test_start "stdin_is_interactive is false once the run is marked unattended"
+    : > "$marker"
+    out=$(python3 "$mydir/tests/pty_run.py" --shape gui --timeout 20 \
+        -- bash "$wrapper" "$marker" 2>&1)
+    if [[ "$out" == *"PTYRUN-RC=0"* && "$out" == *"NOT-INTERACTIVE"* ]]; then
+        test_pass
+    else
+        test_fail "output='$out'"
+    fi
+    rm -rf "$tmpdir"
+}
+
 test_log_msg_survives_cd_with_relative_script_path() {
     # Regression: a script invoked via a relative path (e.g. ./bin/startdocserver)
     # used to die under set -e when log_msg's realpath of BASH_SOURCE failed
@@ -354,6 +571,12 @@ test_input_hold_markers_emitted_under_protocol
 test_ask_yn_reask_keeps_request_uuid
 test_input_hold_env_prefix_for_ssh_delegation
 test_ask_line_returns_read_status
+test_input_hold_timeout_marks_run_unattended
+test_input_hold_closed_channel_ends_the_job
+test_input_hold_typed_eof_is_an_empty_answer
+test_input_hold_unattended_run_asks_nothing
+test_input_hold_bad_bound_leaves_the_question_waiting
+test_stdin_is_interactive_needs_terminal_and_operator
 test_log_msg_survives_cd_with_relative_script_path
 test_log_msg_from_stdin_payload
 test_msg_prefix_from_stdin_payload

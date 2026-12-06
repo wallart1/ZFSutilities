@@ -956,7 +956,9 @@ otherwise, so completion messages in the log always reflect the real result.
 
 **Input-hold protocol:** `_spawn_process()` arms the numbered input-hold
 protocol for every job it launches (`ZFSUTILITIES_INPUT_HOLD=Y`, plus this
-package on `PYTHONPATH` so Python jobs can `import input_hold`). The runner
+package on `PYTHONPATH` so Python jobs can `import input_hold`). The job
+reads its answers from the pseudo-terminal that
+`input_channel.open_silent_pty()` opens with echo off. The runner
 intercepts `ZFSU-INPUT-REQ`/`ZFSU-INPUT-ACK` marker lines from the merged
 output before display and session-log writes and forwards them to the GUI
 through the optional `input_event_func` constructor callback; step exit,
@@ -975,6 +977,7 @@ input exchanges are attributed to the runner being answered.
 | `log_index`        | `LogIndex` for updating cached log metadata         |
 | `backup_history`   | Build and append history entries                    |
 | `command_builders` | `BashStep`                                          |
+| `input_channel`    | Marker regex, line assembler, and the job's pseudo-terminal of the input-hold protocol |
 
 **Data structures consumed / produced:**
 
@@ -987,19 +990,43 @@ input exchanges are attributed to the runner being answered.
 
 ---
 
+### `input_channel.py`
+
+Shared transport of the numbered-prompt (input-hold) protocol. The GUI
+runner, the profile runner, and the Run Now supervisor all parse the same
+marker lines, so the definitions live here. Dependency-free: the profile
+runner runs on hosts without GTK and must be able to import it.
+
+**Key functions / classes:**
+
+| Name                    | Purpose                                                                                             |
+| ----------------------- | --------------------------------------------------------------------------------------------------- |
+| `INPUT_MARKER_RE`       | Matches one `ZFSU-INPUT-REQ` / `ZFSU-INPUT-ACK` marker line                                          |
+| `parse_marker(line)`    | Splits a marker into `(kind, uuid, text)`; `None` for any other line                                |
+| `LineAssembler`         | Reassembles a pipe's 8 KiB reads into whole lines, so a marker split across reads still parses      |
+| `open_silent_pty()`     | Opens a pseudo-terminal pair for a job's stdin with echo off, for `BackupRunner` (a tab job) and the Schedule page (a Run Now child); raises `OSError` when none can be prepared |
+| `ACK_REASON_UNANSWERED` | The reason an ACK carries when its question was released without an answer                           |
+
+---
+
 ### `input_hold.py`
 
 Python twin of the bash `ask_yn`/`ask_line` input-hold helpers in
 `bashinit`, for jobs and user scripts the GUI launches. Dependency-free
 (no GUI imports) so any Python child process can use it; when
 `ZFSUTILITIES_INPUT_HOLD` is unset it prompts normally via `input()` and
-emits nothing.
+emits nothing. Under the protocol it carries the same two rules as the bash
+helpers ([conventions](../developer-guide/conventions.md#unanswered-questions-and-closed-channels)):
+a held question is released as unanswered when
+`ZFSUTILITIES_INPUT_HOLD_TIMEOUT` runs out, and a closed answer channel ends
+the job with exit status 9.
 
 **Key functions:**
 
 | Function                    | Purpose                                                       |
 | --------------------------- | ------------------------------------------------------------- |
 | `hold_active()`             | True when running under the GUI input-hold protocol           |
+| `unattended()`              | True once a question of this run ran out of time              |
 | `ask_yn(prompt, default=..)`| Yes/no question; re-asks invalid answers under the same uuid  |
 | `ask_line(prompt)`          | One free-text line, returned verbatim                         |
 
@@ -1088,24 +1115,32 @@ datasets' keylocation away from the restore key.
 
 ### `profile_runner.py`
 
-Runs scheduled/cron profiles from JSON files. Reuses much of the same logic
-as the GUI runners but writes its own session logs and history entries.
+Runs one saved profile from its JSON file, step by step. cron starts it for
+scheduled runs; the Schedule tab's Run Now button and operators
+(`--ignore-schedule`) start it for immediate runs. It reuses much of the same
+logic as the GUI runners but writes its own session logs and history entries.
 
 **Key functions:**
 
-| Function                                                         | Purpose                                                                               |
-| ---------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| Function                                                         | Purpose                                                                                                                                                                      |
+| ---------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `run_backup_profile(profile)`                                    | Build and run a backup profile; every rsync step (pulls and the keys copy) gets its rate from `resolve_rsync_rate`, and a refused rate marks the run rc=11 like any other refused pull |
-| `run_offsite_profile(profile)`                                   | Build and run an offsite profile                                                      |
-| `run_restore_profile(profile)`                                   | Build and run a restore profile                                                       |
-| `run_retention_profile(profile)`                                 | Run retention/cleanup for configured pools                                            |
-| `run_scrub_profile(profile)`                                     | Queue and poll scrubs for configured pools                                            |
-| `_check_weekday_ordinal(weekday_field)`                          | Runtime guard for weekday ordinal expressions                                         |
-| `acquire_profile_lock(profile_name, timeout=1.0, log_file=None)` | Acquire the profile lock; wait for an existing run and suppress duplicates on timeout; a cancellation request breaks the wait immediately |
-| `release_profile_lock(fd, lock_path)`                            | Release the profile lock                                                              |
-| `_silence_cron_output(session_log_file)`                         | From-cron stream fence: dup2 `/dev/null` onto fds 1 and 2 once the session log exists |
-| `_write_cron_breadcrumb(cron_log, message)`                      | Append a stamped audit line (run started/finished) for a cron-launched run            |
-| `main()`                                                         | CLI entry point: `run <name> [--ignore-schedule]`                                     |
+| `run_offsite_profile(profile)`                                   | Build and run an offsite profile                                                                                                                                             |
+| `run_restore_profile(profile)`                                   | Build and run a restore profile                                                                                                                                              |
+| `run_retention_profile(profile)`                                 | Run retention/cleanup for configured pools                                                                                                                                   |
+| `run_scrub_profile(profile)`                                     | Queue and poll scrubs for configured pools                                                                                                                                   |
+| `_check_weekday_ordinal(weekday_field)`                          | Runtime guard for weekday ordinal expressions                                                                                                                                |
+| `_run_is_interactive()`                                          | True when the run has an answer channel: `ZFSUTILITIES_INPUT_HOLD=Y` in the environment, or a terminal on the runner's stdin                                                 |
+| `_run_command(step, session_log_file=None)`                      | Run one `BashStep`. A headless run stamps `ZFSUTILITIES_HEADLESS=Y` and gives the step `/dev/null` as stdin. An interactive run passes its answer channel on by inheritance; a step the hangup signal ended counts as a closed answer channel (rc 9) |
+| `_relay_to_launcher(line)`                                       | Copy one step line to this process's stderr for the GUI; a broken pipe means the GUI is gone |
+| `_launcher_went_away()` / `_fence_output_streams()`               | The launcher is gone: send the output streams to `/dev/null` at the file-descriptor level and say so once; the from-cron fence uses the same helper |
+| `_note_input_marker(kind, uuid, text, ...)`                      | Record a relayed input-hold marker in the session log: `INFO: Waiting on the operator: …` for a held question, a `VERB` line when it is answered                            |
+| `acquire_profile_lock(profile_name, timeout=1.0, log_file=None)` | Acquire the profile lock; wait for an existing run and suppress duplicates on timeout; a cancellation request breaks the wait immediately                     |
+| `release_profile_lock(fd, lock_path)`                            | Release the profile lock and remove the lock file with its unattended marker                                                                                                 |
+| `_reset_unattended_marker(lock_path)`                            | Clear a stale unattended marker for this run and return its path (GUI-attached runs)                                                                                        |
+| `_silence_cron_output(session_log_file)`                         | From-cron stream fence: dup2 `/dev/null` onto fds 1 and 2 once the session log exists                                                                                       |
+| `_write_cron_breadcrumb(cron_log, message)`                      | Append a stamped audit line (run started/finished) for a cron-launched run                                                                                                   |
+| `main()`                                                         | CLI entry point: `run <name> [--ignore-schedule]`                                                                                                                            |
 
 **Internal flow:**
 
@@ -1129,10 +1164,25 @@ as the GUI runners but writes its own session logs and history entries.
    bypass this check.
 5. Generate snapshot names and build `BashStep` lists using the same helpers
    as the GUI pages.
-6. Run each step, write the trailer, and append a history entry. An
+6. Run each step, write the trailer, and append a history entry. A step is
+   headless or interactive by the run's answer channel: a headless step
+   gets `/dev/null` as stdin, an interactive one inherits the channel. An
    unhandled exception is caught at the top of the run: the traceback and a
    failed (`rc=1`) trailer are written to the session log before exiting 1,
    so a crash is never lost to the fenced streams.
+
+The answer channel comes from the launcher. cron gives a run none. The GUI's
+Run Now gives it a pseudo-terminal and sets `ZFSUTILITIES_INPUT_HOLD=Y`
+(`profile_run.py` holds the other end); the runner then relays the step's
+input-hold markers to its own stderr for the GUI and keeps them out of the
+session log. A run started from a terminal uses that terminal. In an attached
+run the bound and the unattended marker are passed on to every step
+(`ZFSUTILITIES_INPUT_HOLD_TIMEOUT`, `ZFSUTILITIES_UNATTENDED_MARKER`), and a
+step that ends with rc=9 — an operator's abort choice or a closed answer
+channel — is logged as such. If the GUI goes away, the runner fences its
+output streams, writes `WARN: The GUI that launched this run is gone`, and
+keeps the session log current; a step the kernel hung up with its terminal
+is logged and counted as that closed channel.
 
 Failed rsync steps log the raw exit code and a human-readable diagnosis
 (for example, `rc=24` is reported as "Source files vanished during transfer")
@@ -1160,6 +1210,7 @@ pipeline (bash + rsync/tee/zfs) is cancelled together.
 | `scrub_manager`    | Scrub queue operations                                     |
 | `config_core`      | `load_config`, session log directory                       |
 | `feature_config`   | Snapshot naming, pool names, snapfile removal, scrub state |
+| `input_channel`    | Input-hold marker parsing for interactive runs            |
 | `session_log`      | Create, append, truncate, and finalize session logs        |
 | `logging_config`   | Session log context, `log_msg`, `get_log_hostname` (host tag on cron breadcrumbs and rsync log lines) |
 | `log_index`        | Update log index entries                                   |
@@ -1175,6 +1226,38 @@ pipeline (bash + rsync/tee/zfs) is cancelled together.
 | Session log files / index  | [Session log index][ds-log]  |
 | Backup history             | [Backup history][ds-history] |
 | Scrub state / `ScrubQueue` | [Scrub state][ds-scrub]      |
+
+---
+
+### `profile_run.py`
+
+The GUI's supervisor for one Run Now child process. The Schedule tab's Run
+Now starts `profile_runner.py` through this class so the run gets the
+numbered-prompt channel the tab Run buttons give their jobs: a pseudo-terminal
+on the child's stdin, and the hold marker in its environment. The class has
+no GTK imports; the GUI hands it its callbacks.
+
+**Key class:**
+
+| Name          | Purpose                                                                                                                      |
+| ------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `ProfileRun`  | Owns a Run Now child's terminal and output streams; presents the child to the GUI as a runner of the input-hold protocol |
+
+**Runner face** (what `input_requests` and the main window read):
+
+| Member          | Meaning                                                                                           |
+| --------------- | ------------------------------------------------------------------------------------------------- |
+| `label`         | The profile name, shown on the held message and in the log prefix                                 |
+| `running`       | True from launch until the child exits                                                           |
+| `step_active`   | True while the child is alive: a bare reply may be meant for it                                   |
+| `send_input()`  | Write one answer line to the child's terminal                                                     |
+| `log_input()`   | Log a prompt exchange under the profile's `[name]` prefix                                         |
+| `read_output()` | GLib io-watch callback body: reassembles both output streams into lines, turns markers into input events, relays the rest |
+| `finish()`      | The child exited: close the terminal and emit the `clear` event so no held message outlives the run |
+
+A marker line never reaches the log; it becomes an input event (`req` or
+`ack`) through the callback the GUI supplies. An `ack` whose reason is
+`unanswered` is logged by the window as `VERB: [Input N] unanswered`.
 
 ---
 
@@ -1931,6 +2014,17 @@ snapshot names follow the UTC calendar day (see `snapshot_naming.py`).
 | `_refresh_profile_list()`                                              | Show all profiles of the current tab type                       |
 | `_on_selection_changed()`                                              | Update the detail pane (cron entry + config summary)            |
 | `on_schedule_save()` / `on_schedule_revert()` / `on_schedule_delete()` | Persist/revert/delete                                           |
+| `_run_profile_now(app, profile_name)`                                   | Launch one profile through `profile_runner.py` with `--ignore-schedule` |
+
+**Run Now:** `_run_profile_now()` opens a pseudo-terminal
+(`input_channel.open_silent_pty()`) and gives it to the child as stdin, sets
+`ZFSUTILITIES_INPUT_HOLD=Y`, and puts this package on `PYTHONPATH` — the same
+channel `BackupRunner` gives a tab job. A `profile_run.ProfileRun` holds the
+other end of the terminal; the child's output watches go through it, so a
+step's question is held as a numbered message and an answer typed in the
+Input entry reaches the step. The runs live in `app._profile_runs`, which the
+main window counts among its runners. When no pseudo-terminal can be opened
+the profile still runs, unattached and headless, and a `WARN` says so.
 
 **Called modules / imported helpers:**
 
@@ -1941,6 +2035,8 @@ snapshot names follow the UTC calendar day (see `snapshot_naming.py`).
 | `logrotate_manager` | Logrotate drop-in refresh on schedule save   |
 | `snapshot_naming` | Bucket letter for the next run's UTC instant    |
 | `profile_dialogs` | Add/recall profile dialogs                      |
+| `profile_run`     | Run Now supervisor: terminal, output, input events |
+| `input_channel`   | Pseudo-terminal for a Run Now child             |
 | `gui_helpers`     | Widget helpers                                  |
 | `logging_config`  | `log_msg`                                       |
 
@@ -2872,7 +2968,7 @@ Reusable GTK helpers and utility functions used by nearly every page.
 | `show_error_dialog()` / `show_warning_dialog()`                      | Modal error/warning message dialogs                                                                                           |
 | `style_expander_label()`                                             | Color an Advanced expander label orange when any child value differs from its defaults                                        |
 | `style_widget_value_nondefault()` / `style_var_widgets_nondefault()` | Color the non-default values themselves orange (via a `zfsu-nondefault` CSS class) in addition to the expander label          |
-| `create_info_panel()`                                                | Build the shared log/info panel                                                                                               |
+| `create_info_panel()`                                                | Build the shared log/info panel, including the strip of held input requests                                                   |
 | `create_menu_bar()`                                                  | Build the application menu bar (includes the View-menu log font submenus)                                                     |
 | `restore_log_font_scale()` / `get_log_font_controller()`             | Apply the saved relative font size to a log widget on creation; return the app's per-widget controller                        |
 | `confirm_and_minimize_width()`                                       | Reset column widths and shrink window                                                                                         |
@@ -2995,7 +3091,7 @@ Priority-based logging, session-log management, and GUI sink routing.
 
 | Function                                      | Purpose                                                 |
 | --------------------------------------------- | ------------------------------------------------------- |
-| `log_msg(*args)`                              | Log with `file:line:` prefix, GUI sink, and session log (stored lines carry a `[hostname]` tag after the timestamp) |
+| `log_msg(*args)`                              | Log with `file:line:` prefix, GUI sink, and session log (stored lines carry a `[hostname]` tag after the timestamp). The stderr echo is best effort: a closed pipe never costs the session-log line |
 | `set_log_sink()` / `get_log_sink()`           | Route messages to the GUI info panel                    |
 | `set_session_log()` / `restore_session_log()` | Manage `ZFSUTILITIES_LOG_FILE` env                      |
 | `truncate_session_log()`                      | Enforce the 1 GB cap with tail retention                |

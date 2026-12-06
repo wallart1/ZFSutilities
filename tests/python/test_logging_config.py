@@ -85,6 +85,13 @@ class TestSessionLogHelpers(unittest.TestCase):
         self.assertEqual(os.environ["ZFSUTILITIES_LOG_FILE"], previous)
 
 
+class _DeadStderr(io.StringIO):
+    """A stderr whose reader is gone: every write fails as on a closed pipe."""
+
+    def write(self, text):
+        raise BrokenPipeError(32, "Broken pipe")
+
+
 class TestLogMsg(unittest.TestCase):
     """log_msg routes to sink, stderr, and file without priority filtering."""
 
@@ -344,6 +351,27 @@ class TestLogMsg(unittest.TestCase):
             with open(path) as fh:
                 content = fh.read()
             self.assertIn("INFO: hidden on stderr, kept downstream", content)
+        finally:
+            os.unlink(path)
+
+    @patch("logging_config._stderr_is_terminal")
+    @patch("sys.stderr", _DeadStderr())
+    def test_dead_stderr_costs_neither_the_record_nor_the_call(self, mock_terminal):
+        """The echo is best effort: a launcher that went away must not cost the line.
+
+        The GUI reads a Run Now run through the runner's stderr; when the
+        GUI dies the pipe is closed and the echo fails. The session log is
+        the record and still receives the message, and the caller goes on.
+        """
+        mock_terminal.return_value = False
+        with tempfile.NamedTemporaryFile(mode="w", delete=False) as f:
+            path = f.name
+        try:
+            returned = log_msg("WARN: recorded despite a dead stderr", session_log_file=path)
+            self.assertIn("recorded despite a dead stderr", returned)
+            with open(path) as fh:
+                content = fh.read()
+            self.assertIn("WARN: recorded despite a dead stderr", content)
         finally:
             os.unlink(path)
 

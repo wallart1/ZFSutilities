@@ -1415,6 +1415,48 @@ class TestInputRoutingLadder(unittest.TestCase):
         echoed = [c.args[0] for c in runner.log_input.call_args_list]
         self.assertEqual(echoed, [f"VERB: > {request.number} y"])
 
+    def test_all_runners_lists_every_kind_oldest_first(self):
+        window, _ = self._make_window()
+        tab_run = self._runner(window, "Backup")
+        action_run = self._runner(window, "Dataset action")
+        profile_run = self._runner(window, "nightly")
+        window._runners = [tab_run, None]
+        window.dataset_actions = SimpleNamespace(live_runners=lambda: [action_run])
+        window._profile_runs = [profile_run]
+        self.assertEqual(window._all_runners(), [tab_run, action_run, profile_run])
+
+    def test_numbered_reply_reaches_a_profile_run(self):
+        """A Run Now profile is a runner: its held question takes `N answer`."""
+        window, _ = self._make_window()
+        profile_run = self._runner(window, "nightly")
+        window._profile_runs = [profile_run]
+        request = window._input_registry.register(profile_run, "u1", "Choice [W/S/A/F]: ")
+        self._set_input(window, f"{request.number} S")
+        window._send_stdin_text()
+        profile_run.send_input.assert_called_once_with("S")
+        echoed = [c.args[0] for c in profile_run.log_input.call_args_list]
+        self.assertEqual(echoed, [f"VERB: > {request.number} S"])
+
+    def test_bare_text_reaches_the_live_profile_run(self):
+        window, _ = self._make_window()
+        profile_run = self._runner(window, "nightly", running=True, step_active=True)
+        window._profile_runs = [profile_run]
+        self._set_input(window, "hello")
+        window._send_stdin_text()
+        profile_run.send_input.assert_called_once_with("hello")
+
+    def test_profile_run_counts_when_judging_ambiguity(self):
+        """A tab job and a profile both live: bare text could reach either."""
+        window, _ = self._make_window()
+        tab_run = self._runner(window, "Backup", running=True, step_active=True)
+        profile_run = self._runner(window, "nightly", running=True, step_active=True)
+        window._runners = [tab_run]
+        window._profile_runs = [profile_run]
+        self._set_input(window, "hello")
+        window._send_stdin_text()
+        tab_run.send_input.assert_not_called()
+        profile_run.send_input.assert_not_called()
+
 
 class TestInputEventLifecycle(unittest.TestCase):
     """Input-hold events maintain the registry and the action strip."""
@@ -1458,6 +1500,23 @@ class TestInputEventLifecycle(unittest.TestCase):
         self.assertIsNone(window._input_registry.by_uuid("u1"))
         logged = [c.args[0] for c in runner.log_input.call_args_list]
         self.assertIn("VERB: [Input 1] closed", logged)
+
+    def test_unanswered_release_is_logged_as_unanswered(self):
+        """A question released by its time limit was not answered."""
+        window, gui = self._make_window()
+        runner = self._runner("nightly")
+        window._on_input_event(runner, "req", "u1", "Choice [W/S/A/F]: ")
+        window._on_input_event(runner, "ack", "u1", gui.ACK_REASON_UNANSWERED)
+        self.assertIsNone(window._input_registry.by_uuid("u1"))
+        logged = [c.args[0] for c in runner.log_input.call_args_list]
+        self.assertEqual(logged[-1], "VERB: [Input 1] unanswered")
+
+    def test_profile_run_is_named_by_its_profile(self):
+        window, _ = self._make_window()
+        runner = self._runner("nightly")
+        window._on_input_event(runner, "req", "u1", "Choice [W/S/A/F]: ")
+        logged = [c.args[0] for c in runner.log_input.call_args_list]
+        self.assertEqual(logged, ["INFO: [Input 1][nightly] Choice [W/S/A/F]: "])
 
     def test_clear_withdraws_all_runner_holds(self):
         window, _ = self._make_window()
@@ -1523,6 +1582,13 @@ class TestStdinEnableRecompute(unittest.TestCase):
     def test_any_running_runner_enables(self):
         window, _ = self._make_window()
         window._runners = [self._runner(False), self._runner(True)]
+        window._set_stdin_enabled(False)
+        window.stdin_entry.set_sensitive.assert_called_with(True)
+
+    def test_live_profile_run_enables(self):
+        window, _ = self._make_window()
+        window._runners = [self._runner(False)]
+        window._profile_runs = [self._runner(True)]
         window._set_stdin_enabled(False)
         window.stdin_entry.set_sensitive.assert_called_with(True)
 

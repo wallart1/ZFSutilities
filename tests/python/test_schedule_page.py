@@ -1115,6 +1115,9 @@ class TestRunNow(_FreshSchedulePageTestCase):
             [FakeTreePath(p) for p in selected_paths],
         )
         app._running_profiles = set()
+        # Live Run Now runs; each holds a real pseudo-terminal until finished.
+        app._profile_runs = []
+        self.addCleanup(lambda: [run.finish() for run in app._profile_runs])
         app._schedule_save_button = MagicMock()
         app._schedule_pending = {}
         app._schedule_ignore_changes = False
@@ -1208,6 +1211,42 @@ class TestRunNow(_FreshSchedulePageTestCase):
         self.assertEqual(app._running_profiles, {"p1", "p2"})
         self.assertEqual(mock_io_add_watch.call_count, 4)
         mock_child_watch.assert_called()
+        # Each child has its own terminal, its own run, and its own watches.
+        self.assertEqual([run.label for run in app._profile_runs], ["p1", "p2"])
+        for index, call in enumerate(mock_popen.call_args_list):
+            self.assertIsInstance(call[1]["stdin"], int, f"child {index} has no terminal")
+            self.assertEqual(call[1]["env"]["ZFSUTILITIES_INPUT_HOLD"], "Y")
+        watches = mock_io_add_watch.call_args_list
+        for call, profile_name in zip(watches, ["p1", "p1", "p2", "p2"]):
+            self.assertIs(call[0][3], schedule_page._on_profile_output)
+            self.assertEqual(call[0][4].label, profile_name)
+
+    @patch("schedule_page.set_button_markup_red")
+    @patch("schedule_page.os.set_blocking")
+    @patch("schedule_page.GLib.io_add_watch")
+    @patch("schedule_page.GLib.child_watch_add")
+    def test_run_now_child_env_carries_the_package_dir(
+        self, _mock_child_watch, _mock_io_add_watch, _mock_set_blocking, _mock_red
+    ):
+        """A Python job of the run can import input_hold, as a tab Run job can."""
+        schedule_page = self._import_schedule_page()
+        rows = [[True, "p1", "backup", "* * * * *", "", "next", ""]]
+        app = self._make_app(rows, [0])
+        process = self._make_popen()
+
+        with (
+            patch("schedule_page.subprocess.Popen", return_value=process) as mock_popen,
+            patch(
+                "schedule_page._resolve_profile_runner_path",
+                return_value="/fake/profile_runner.py",
+            ),
+            patch.dict(os.environ, {"PYTHONPATH": "/prior/entry"}),
+        ):
+            schedule_page.on_schedule_run_now(app)
+
+        env = mock_popen.call_args[1]["env"]
+        package_dir = os.path.dirname(os.path.abspath(schedule_page.__file__))
+        self.assertEqual(env["PYTHONPATH"].split(os.pathsep), [package_dir, "/prior/entry"])
 
     @patch("schedule_page.set_button_markup_red")
     @patch("schedule_page.os.set_blocking")
@@ -1259,6 +1298,174 @@ class TestRunNow(_FreshSchedulePageTestCase):
         self.assertTrue(
             any("[p1] line2" in msg for msg in captured), f"Expected prefixed line2 in {captured}"
         )
+
+    @patch("schedule_page.set_button_markup_red")
+    @patch("schedule_page.os.set_blocking")
+    @patch("schedule_page.GLib.io_add_watch")
+    @patch("schedule_page.GLib.child_watch_add")
+    @patch("schedule_page.log_msg")
+    def test_run_now_holds_a_question_and_delivers_the_answer(
+        self, mock_log, _mock_child_watch, mock_io_add_watch, _mock_set_blocking, _mock_red
+    ):
+        """A step's prompt marker becomes an input event; the reply reaches the step."""
+        schedule_page = self._import_schedule_page()
+        rows = [[True, "p1", "backup", "* * * * *", "", "next", ""]]
+        app = self._make_app(rows, [0])
+        process = self._make_popen()
+        real_open = schedule_page.open_silent_pty
+        ends = {}
+
+        def open_pty():
+            ends["master"], ends["slave"] = real_open()
+            self.addCleanup(os.close, ends["slave"])
+            return ends["master"], ends["slave"]
+
+        prompt = "Choice [W/S/A/F]: "
+        with (
+            patch("schedule_page.subprocess.Popen", return_value=process),
+            patch(
+                "schedule_page._resolve_profile_runner_path", return_value="/fake/profile_runner.py"
+            ),
+            patch("schedule_page.open_silent_pty", side_effect=open_pty),
+            # Keep the child's end open here: no real child holds it.
+            patch("schedule_page._close_fd"),
+        ):
+            schedule_page.on_schedule_run_now(app)
+            run = app._profile_runs[0]
+            callback, watched = mock_io_add_watch.call_args_list[1][0][3:5]
+            self.assertIs(watched, run)
+            with patch(
+                "schedule_page.os.read",
+                return_value=f"ZFSU-INPUT-REQ|u1|{prompt}\nINFO: plain\n".encode(),
+            ):
+                self.assertTrue(
+                    callback(process.stderr.fileno(), schedule_page.GLib.IOCondition.IN, watched)
+                )
+            app._on_input_event.assert_called_once_with(run, "req", "u1", prompt.strip())
+            run.send_input("S")
+            os.set_blocking(ends["slave"], False)
+            self.assertEqual(os.read(ends["slave"], 16), b"S\n")
+
+        logged = [c.args[0] for c in mock_log.call_args_list]
+        self.assertIn("[p1] INFO: plain", logged)
+        self.assertFalse(any("ZFSU-INPUT" in msg for msg in logged), logged)
+
+    @patch("schedule_page.set_button_markup_red")
+    @patch("schedule_page.os.set_blocking")
+    @patch("schedule_page.GLib.io_add_watch")
+    @patch("schedule_page.GLib.child_watch_add")
+    def test_run_now_pv_line_through_the_run_updates_status_label(
+        self, _mock_child_watch, mock_io_add_watch, _mock_set_blocking, _mock_red
+    ):
+        """A pv progress line read through the run updates the status label."""
+        schedule_page = self._import_schedule_page()
+        rows = [[True, "p1", "backup", "* * * * *", "", "next", ""]]
+        app = self._make_app(rows, [0])
+        process = self._make_popen()
+        pv_line = "0:00:05 [28.1MiB/s] [===> ] 20% ETA 0:00:20"
+
+        with (
+            patch("schedule_page.subprocess.Popen", return_value=process),
+            patch(
+                "schedule_page._resolve_profile_runner_path", return_value="/fake/profile_runner.py"
+            ),
+        ):
+            schedule_page.on_schedule_run_now(app)
+            callback, watched = mock_io_add_watch.call_args_list[0][0][3:5]
+            with patch("schedule_page.os.read", return_value=(pv_line + "\n").encode()):
+                callback(process.stdout.fileno(), schedule_page.GLib.IOCondition.IN, watched)
+
+        app._update_progress.assert_any_call(0.2, f"[p1] {pv_line}")
+
+    @patch("schedule_page.set_button_markup_red")
+    @patch("schedule_page.os.set_blocking")
+    @patch("schedule_page.GLib.io_add_watch")
+    @patch("schedule_page.GLib.child_watch_add")
+    @patch("schedule_page.log_msg")
+    def test_run_now_without_a_terminal_launches_headless(
+        self, mock_log, _mock_child_watch, mock_io_add_watch, _mock_set_blocking, _mock_red
+    ):
+        """No pseudo-terminal: the run starts unattached and the operator is told."""
+        schedule_page = self._import_schedule_page()
+        rows = [[True, "p1", "backup", "* * * * *", "", "next", ""]]
+        app = self._make_app(rows, [0])
+        process = self._make_popen()
+
+        with (
+            patch("schedule_page.subprocess.Popen", return_value=process) as mock_popen,
+            patch(
+                "schedule_page._resolve_profile_runner_path", return_value="/fake/profile_runner.py"
+            ),
+            patch("schedule_page.open_silent_pty", side_effect=OSError("no pseudo-terminal")),
+        ):
+            schedule_page.on_schedule_run_now(app)
+
+        kwargs = mock_popen.call_args[1]
+        self.assertIsNone(kwargs["stdin"])
+        self.assertNotIn("ZFSUTILITIES_INPUT_HOLD", kwargs["env"])
+        self.assertEqual(app._profile_runs, [])
+        self.assertEqual(mock_io_add_watch.call_count, 2)
+        for call in mock_io_add_watch.call_args_list:
+            self.assertIs(call[0][3], schedule_page._log_profile_line)
+            self.assertEqual(call[0][4:], (app, "p1", "[p1] "))
+        warnings = [c.args[0] for c in mock_log.call_args_list if c.args[0].startswith("WARN:")]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn(
+            "No pseudo-terminal for p1 (no pseudo-terminal); running headless", warnings[0]
+        )
+
+    @patch("schedule_page.log_msg")
+    def test_on_profile_finished_releases_the_run(self, mock_log):
+        """The child's exit closes its terminal and withdraws its held question."""
+        schedule_page = self._import_schedule_page()
+        app = self._make_app([], [])
+        app._running_profiles.add("p1")
+        process = MagicMock()
+        master_read, master_write = os.pipe()
+        self.addCleanup(os.close, master_read)
+        run = schedule_page.ProfileRun(
+            "p1",
+            process,
+            master_write,
+            on_line=MagicMock(),
+            input_event=app._on_input_event,
+            log_func=MagicMock(),
+        )
+        app._profile_runs.append(run)
+
+        schedule_page._on_profile_finished(12345, 0, (app, "p1", process))
+
+        self.assertEqual(app._profile_runs, [])
+        self.assertFalse(run.running)
+        with self.assertRaises(OSError):
+            os.fstat(master_write)
+        app._on_input_event.assert_called_once_with(run, "clear", None, None)
+
+    @patch("schedule_page.set_button_markup_red")
+    @patch("schedule_page.os.set_blocking")
+    @patch("schedule_page.GLib.io_add_watch")
+    @patch("schedule_page.GLib.child_watch_add")
+    @patch("schedule_page.log_msg")
+    def test_run_now_watch_failure_releases_the_run(
+        self, mock_log, mock_child_watch, _mock_io_add_watch, _mock_set_blocking, _mock_red
+    ):
+        """A run that cannot be watched gives up its terminal at once."""
+        schedule_page = self._import_schedule_page()
+        rows = [[True, "p1", "backup", "* * * * *", "", "next", ""]]
+        app = self._make_app(rows, [0])
+        process = self._make_popen()
+        mock_child_watch.side_effect = TypeError("expected at most 4 positional arguments")
+
+        with (
+            patch("schedule_page.subprocess.Popen", return_value=process),
+            patch(
+                "schedule_page._resolve_profile_runner_path", return_value="/fake/profile_runner.py"
+            ),
+        ):
+            schedule_page.on_schedule_run_now(app)
+
+        self.assertEqual(app._profile_runs, [])
+        process.terminate.assert_called_once()
 
     @patch("schedule_page.set_button_markup_red")
     @patch("schedule_page.os.set_blocking")

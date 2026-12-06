@@ -115,8 +115,9 @@ Containers:
 
 - **GTK GUI** — a Python/GTK3 desktop application. Interactive runs, config
   editing, logs, dashboards, and disk operations.
-- **Profile runner** — `profile_runner.py`, a separate Python entry point
-  that cron starts for scheduled headless runs.
+- **Profile runner** — `profile_runner.py`, a separate Python entry point.
+  cron starts it for scheduled runs. The Schedule tab's Run Now button and
+  operators start it for immediate runs.
 - **CLI orchestrators** — the bash commands a human or the GUI runs:
   `zfsdailybackup`, `zfssendoffsite`, `zfsrestore`, `archive-vm`, the
   installers, and the maintenance commands.
@@ -293,7 +294,7 @@ Returns:
 The GTK GUI (`python/`) does not reimplement ZFS logic in Python. Instead, it **orchestrates** the same bash scripts used on the command line. Two Python runners handle this:
 
 - **`BackupRunner`** (`backup_runner.py`) — used by the GUI for interactive Backup, Offsite, Restore, and Retention tabs.
-- **`profile_runner.py`** — used by cron for scheduled, headless execution.
+- **`profile_runner.py`** — used by cron for scheduled runs, by the Schedule tab's Run Now button, and by operators from a terminal.
 
 Both runners share the same architectural contract with bash:
 
@@ -352,6 +353,59 @@ The cron drop-in is created then as well, and also when the nightly
 settings backup is on (the default) — that line rides the same file — so a
 host with no schedules still gains the cron drop-in for that one line.
 
+#### Interactive and headless runs
+
+A profile run is **interactive** when an operator can answer its questions
+and **headless** when nobody can. The profile runner applies one rule: a run
+has an *answer channel* when the launcher set `ZFSUTILITIES_INPUT_HOLD=Y`
+(the GUI's numbered-prompt protocol) or when the runner's own stdin is a
+terminal. Every other launch is headless.
+
+The rule decides what each step receives:
+
+| Launch                    | Answer channel            | `ZFSUTILITIES_HEADLESS` | Step stdin               |
+| ------------------------- | ------------------------- | ----------------------- | ------------------------ |
+| cron                      | none                      | `Y`                     | `/dev/null`              |
+| Run Now from the GUI      | the GUI's pseudo-terminal | unset                   | inherited (the terminal) |
+| By hand from a terminal   | that terminal             | unset                   | inherited (the terminal) |
+| Piped or redirected stdin | none                      | `Y`                     | `/dev/null`              |
+
+A headless step has nothing to wait on. A question reads end-of-file at
+once and takes its non-interactive branch, so a run cannot stall on input
+that nobody sends. An interactive run keeps its channel: the step inherits
+the terminal and the prompt helpers raise numbered prompts through it.
+
+In an interactive run the profile runner relays each `ZFSU-INPUT-REQ` and
+`ZFSU-INPUT-ACK` marker to its own stderr, where the GUI intercepts it
+(`profile_run.py` holds the other end of the pseudo-terminal, turns a marker
+into an input event for the main window, and writes the operator's answer
+back to the terminal).
+The markers never reach the session log. The log gets plain lines instead:
+`INFO: Waiting on the operator: <question>` when a question is held, and a
+`VERB` line when the operator answers.
+
+The GUI reads the relay through a pipe it owns. When the GUI goes away the
+pipe breaks: the runner then sends its own output streams to `/dev/null`
+(the fence the from-cron path uses), says so once in the session log, and
+keeps draining the step into it, so the run still ends with a complete
+record — session-log trailer, history entry, exit code.
+
+#### The closed answer channel
+
+A step that asks a question needs its answer channel open. When it is not:
+
+- **Nobody answers in time.** The question is released as unanswered and
+  the run continues unattended; the bound is the launcher's.
+- **The channel closes.** A held read that fails ends the step with
+  `FATAL: Input channel closed at a prompt; aborting` and exit 9.
+- **The GUI is killed or crashes while a question is held.** Every
+  profile-runner step is a session leader, so the terminal on its stdin is
+  its controlling terminal: the kernel hangs the step up (SIGHUP) the
+  moment the GUI's end of that terminal closes, before any read can fail.
+  The step's exit cleanup still runs. The runner recognizes the hangup,
+  logs `FATAL: Step ended on hangup; its terminal is gone`, and ends the
+  run as a closed channel: rc 9, recorded as failed.
+
 #### Progress parsing
 
 `BackupRunner` uses two regexes to extract live transfer metrics from stdout and
@@ -390,7 +444,7 @@ flowchart TB
         end
     end
     subgraph prof["Profile runner [Python]"]
-        prunner["profile_runner<br/>[Component]<br/>Headless scheduled runs,<br/>same log contract"]
+        prunner["profile_runner<br/>[Component]<br/>Scheduled, Run Now, and manual runs,<br/>same log contract"]
     end
 
     pages -->|"start runs"| brunner

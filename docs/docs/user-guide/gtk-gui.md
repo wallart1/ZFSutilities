@@ -234,6 +234,9 @@ log. The text size can be changed with **View → GUI Log Font**
   is answered; it never scrolls away with the log. Each held message starts
   with a stable action number and the asking task's name, for example
   `3  [Restore]  Roll back and transfer? (y=proceed, n=skip this dataset)`.
+  The strip grows with the questions it holds, up to about four rows;
+  further questions scroll inside it. A profile started with **Run Now**
+  asks under its profile name.
 - **Input** box and **Send** button — type the number of the held message, a
   space, and your answer (for example `3 y`) and click **Send** (or press
   Enter); the answer goes to exactly the task that asked, and the held message
@@ -530,7 +533,7 @@ interrupted (SIGINT), and a waiting profile process is stopped (SIGTERM).
 | **Dataset action**       | Disks-page pool operations — Migrate Pool, Create Pool, vdev growth (Add Data Vdev, Attach, Replace, Detach, Add Infra Vdev), Enroll iSCSI — and Datasets-page profile actions (Apply Profile, Rewrite Data), started from their dialogs | Graceful cancel (SIGTERM the runner subprocess); the run is recorded as cancelled. Shown with its operation name and Step N/M status. |
 | **Scrub**                | Pool scrubs started from the Pools tab or detected as externally running                                                                                                                                                                 | `zpool scrub -s <pool>`. While running, the progress text includes an ETA when `zpool status` reports remaining time. |
 | **ZFS-native operation** | In-progress resilver, RAIDZ expansion, or vdev removal on any pool, discovered from live `zpool status` on every refresh                                                                                                                 | Cannot be cancelled from the GUI; ZFS offers no cancel for these. The status shows percent done.                      |
-| **Profile**              | `profile_runner.py` jobs launched by **Run Now** in the Schedule tab (running or waiting on the profile lock)                                                                                                                             | Graceful cancel: SIGTERM the profile-runner process — the in-flight step is terminated and no further steps run; the run is recorded as cancelled (rc=125) |
+| **Profile**              | `profile_runner.py` jobs launched by **Run Now** in the Schedule tab (running, waiting on the profile lock, or waiting for your answer to a held question)                                                                                                                             | Graceful cancel: SIGTERM the profile-runner process — the in-flight step is terminated and no further steps run; the run is recorded as cancelled (rc=125) |
 | **Scheduled**            | `profile_runner.py` jobs launched by cron                                                                                                                                                                                                | SIGTERM the profile-runner process                                                                                    |
 
 The operation name shown on a **Dataset action** row (for example,
@@ -944,6 +947,28 @@ launched via `profile_runner.py`, so it produces
 its own session log and history entry exactly like a scheduled cron run. Output
 streams to the info panel with a `[profile-name]` prefix so you can tell which
 log line came from which running profile.
+
+A **Run Now** run can ask you questions. When one of its steps needs an answer
+— a dataset lock held by another job, with its wait/resolve menu, or a
+confirmation from a user script — the question appears in the strip above the
+**Input** box as a numbered message carrying the profile's name, and the
+**Input** box takes focus. Answer it there as `N answer` (see
+[Bottom panel](#bottom-panel)); the question and your answer are recorded in
+the info panel under the profile's prefix. A scheduled run has no one to
+answer, so it never asks: a dataset lock conflict waits a bounded time and
+then aborts, and a yes/no question takes its default answer.
+
+A question you leave unanswered is not held forever. After ten minutes the
+question is released, a `WARN` line says so, and the run carries on unattended
+— the way a scheduled run would — for the rest of that run. To change the
+wait, set `ZFSUTILITIES_INPUT_HOLD_TIMEOUT` (seconds) in the environment the
+GUI is started from; `0` waits without limit.
+
+If the GUI is killed or crashes while a question is waiting, nobody can
+answer it. The step is hung up with its terminal; the run says so in its
+session log (`The GUI that launched this run is gone`, then `Step ended on
+hangup`) and is recorded as failed (rc 9). The step's cleanup has run by
+then: nothing is left running or locked.
 
 ### Creating a profile
 

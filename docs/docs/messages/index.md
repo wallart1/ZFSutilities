@@ -59,7 +59,7 @@ DEBUG:  VERB:  INFO:  WARN:  FATAL:  [none]
 | `INFO: A common snapshot between ... and ... was found. However, the destination snapshot is not the most recent one. ...` | A common base exists but the destination has newer snapshots; the listed snapshots would be rolled back, bypassing holds | Prompt: y rolls back and transfers, n skips the dataset |
 | `INFO: This rollback is caused by a scope mismatch: ...` | The newer destination snapshots carry a different label than the one being sent — overlapping backup/offsite profile scopes | Align the source scopes of the overlapping profiles; the y/n rollback prompt still decides this run |
 | `WARN: autoproceed=Y — rolling back ... to ... and proceeding with transfer` | Non-interactive runs take the rollback branch automatically | Informational; holds are released and the rollback executes |
-| `WARN: Non-interactive mode — skipping ... (rollback required for ...)` / `WARN: No interactive input — skipping ... (rollback required)` | A rollback decision is needed but stdin is not a terminal (cron/GUI), or three reads returned nothing | Dataset skipped, run continues |
+| `WARN: Non-interactive mode — skipping ... (rollback required for ...)` / `WARN: No interactive input — skipping ... (rollback required)` | A rollback decision is needed and nobody can answer (no terminal on stdin, or the run is marked unattended), or three reads returned nothing | Dataset skipped, run continues |
 | `INFO: Skipping ... (rollback declined).` | The operator answered n at the rollback prompt | Dataset skipped, run continues |
 | `INFO: Dry-run: Would release matching holds and rollback ... to ...` | Dry-run replacement for the rollback branch | Informational; nothing rolled back |
 | `WARN: Cannot roll back ... to ... — snapshot(s) still have user holds: .... Skipping .....` | After releasing the offsite holds, other user holds still block `zfs rollback` | Dataset skipped; release the listed holds or re-examine why they are set |
@@ -70,7 +70,7 @@ DEBUG:  VERB:  INFO:  WARN:  FATAL:  [none]
 | `WARN: Resume token validation failed with unexpected error: ...` | The token probe failed with an unrecognized error | autoproceed aborts the token and retries; non-interactive runs skip the dataset; interactive runs get the [A]/[S]/[Q] menu |
 | `INFO: Options: [A] Abort resume token and retry (may trigger full copy) [S] Skip this dataset [Q] Quit` | Interactive menu for the resume-token error | A aborts the token and retries, S skips the dataset, Q exits 8 |
 | `INFO: Aborting resume token...` | The operator chose [A] | Token discarded, dataset retried fresh |
-| `WARN: Non-interactive mode — skipping ... (resume token error for ...)` / `WARN: No interactive input — skipping ... (resume token error)` | Token error and no interactive input | Dataset skipped, run continues |
+| `WARN: Non-interactive mode — skipping ... (resume token error for ...)` / `WARN: No interactive input — skipping ... (resume token error)` | Token error and nobody can answer (no terminal on stdin, or the run is marked unattended) | Dataset skipped, run continues |
 | `INFO: Remaining data to transfer: ....` | Human-readable size of the resumed receive | Informational; the resume transfer follows |
 | `INFO: Approximately ... bytes to transfer.` | Per-step size plan, printed when the estimate exceeds the `pvthreshold` (default 300 MB), which also enables `pv` progress display | Informational; confirm the destination has room |
 | `INFO: Small transfer.` | The estimate is at or below `pvthreshold`, so `pv` is disabled for this step | Informational |
@@ -1765,7 +1765,7 @@ Sourced library providing lock acquire/check/release. On conflict, interactive c
 | `WARN: zfslock_check/acquire/release ... requires ...` / `WARN: Invalid lock type '...'. Must be r, w, or x.` | Argument validation | Caller bug; check the call site |
 | `WARN: Failed to create lock file ...` / `WARN: Failed to install lock file ...` | The lock file could not be written | Check the locks directory |
 | `WARN: Cannot release lock owned by PID ... (we are ...)` | Ownership gate: another process holds the lock id | Release from the owning process or use force |
-| `FATAL: Lock conflict on '...' in non-interactive mode[; waited ...s]. Aborting.` | Headless gate: a conflict persists and no interactive resolution is possible | The operation aborts; resolve the lock and rerun |
+| `FATAL: Lock conflict on '...' in non-interactive mode[; waited ...s]. Aborting.` | Headless gate: a conflict persists and nobody can resolve it (a headless run, or a run left unattended) | The operation aborts; resolve the lock and rerun |
 | `INFO`/`WARN: Lock conflict on '...': held by dataset='...' type=... pid=... script='...' acquired='...' description='...' [host='...']` | Holder details for the lock(s) blocking a headless acquisition — logged once at INFO when the headless wait starts, and again at WARN immediately before the abort | Diagnostic: identifies the blocking holder(s) in the session log; remote conflicts carry `host=` and may omit `acquired`/`description` |
 | `INFO: Removed stale lock on ...; retrying acquisition.` | The conflicting lock's holder is dead; removed without asking | Informational |
 | `WARN: Force-released [remote ]lock on ... (was held by ... PID ...[ on ...])` | The operator force-released a lock via the F menu choice | Audit note; the acquisition retries |
@@ -2782,6 +2782,8 @@ The shared runtime sourced by every bash script; its helpers can emit messages o
 | `FATAL: Could not locate ...` | A required library/helper could not be resolved for sourcing | Script exits 8 (or returns 8 when sourced); reinstall the scripts directory |
 | `FATAL: ...` | The `die()` wrapper: the text is the calling script's fatal error | The script exits 1 |
 | `WARN: ...` | The `warn()` wrapper: the text is the calling script's warning | Informational; execution continues |
+| `WARN: No answer within ...s; continuing unattended like a scheduled run` | A held question ran out of time; the run is marked unattended and asks nothing more | The question takes its default; the run continues like a scheduled run |
+| `FATAL: Input channel closed at a prompt; aborting` | A held question's launcher is gone; nobody can answer it | The job exits 9; its exit traps release its locks |
 
 ## GUI (Python)
 
@@ -2803,8 +2805,9 @@ The GUI application shell: startup config checks, close confirmation, docs ancho
 | `VERB: > ...` | The user sent text via the stdin entry; it is echoed under the runner the input-hold ladder routed it to | Answer forwarded to that runner's subprocess |
 | `WARN: No outstanding input message numbered ...` | The reply named an action number that is not currently held | Input rejected; check the held-message strip for live numbers |
 | `WARN: Input ignored - nothing is asking; reply to a held message as 'N response' (e.g. '3 y')` | Bare input arrived while no question is held and no single job is live (or several are) | Input rejected with a hint; input is never routed by a fixed priority order |
-| `INFO: [Input N][task] ...` | A job's question was held as numbered input request N | Answer it in the Input entry as `N response` |
+| `INFO: [Input N][task] ...` | A job's question was held as numbered input request N; the task is the job's name, or the profile's name for a Run Now run | Answer it in the Input entry as `N response` |
 | `VERB: [Input N] closed` | The held question N was answered and released | Informational |
+| `VERB: [Input N] unanswered` | The held question N ran out of time and was released; the job took its unattended answer | Informational; later questions of that run are not asked |
 | `VERB: [Input N] withdrawn (task ended)` | The task that held question N exited or was cancelled, releasing the hold | Informational |
 | `INFO: Memory stats refreshed` | The menu **Refresh** ran on the Performance page | Informational; charts/values already updated |
 | `WARN: backup-settings not found on this host` | The Settings-menu backup/restore could not resolve the companion script | Reinstall or check the deployment layout |
@@ -2975,7 +2978,7 @@ Routes the GUI's action buttons to page handlers; emits one refresh-completion m
 
 ### [profile_runner](../commands-and-modules/python-modules.md#profile_runnerpy)
 
-Headless runner for scheduled profiles (cron): loads a profile JSON, builds its steps (backup, offsite, restore, retention, or scrub), and runs them — the same runs the tabs launch interactively are logged here when started from the Schedule tab.
+Runner for saved profiles: loads a profile JSON, builds its steps (backup, offsite, restore, retention, or scrub), and runs them. cron starts the scheduled runs; the Schedule tab's Run Now button and operators start immediate ones. A run is interactive when it has an answer channel and headless otherwise.
 
 | Message prefix | Meaning | Response |
 | -------------- | ------- | -------- |
@@ -2989,7 +2992,12 @@ Headless runner for scheduled profiles (cron): loads a profile JSON, builds its 
 | `FATAL: Aborting run because step failed` | A fatal step failed; the remaining steps are skipped | The run aborts with the step's rc |
 | `WARN: ... failed: ...` | Rsync failure diagnosis appended to the step | Informational; run continues per fatality |
 | `WARN: Error running step: ...` | Spawning the step raised | Step counted as rc=1 |
-| `FATAL: Operation aborted due to lock conflict in headless mode.` | Step rc=9 — the bash side hit the headless dataset-lock wait limit | The whole run aborts immediately |
+| `FATAL: Operation aborted due to lock conflict in headless mode.` | Step rc=9 in a headless run — the bash side hit the headless dataset-lock wait limit | The whole run aborts immediately |
+| `FATAL: Step aborted (operator choice or closed input channel; rc=9)` | Step rc=9 in an interactive run: an abort chosen at a prompt, or a prompt whose answer channel closed | The whole run aborts immediately; the step's own FATAL or WARN line above says which |
+| `INFO: Waiting on the operator: ...` | A step of an interactive run holds a question; written to the session log only (the GUI shows it as a numbered input message) | The run waits for the answer, bounded by the question's time limit when one is set |
+| `VERB: Operator answered[ after ...s]` | The held question was answered | The step continues |
+| `WARN: The GUI that launched this run is gone` | Nothing reads the runner's output any more (the GUI was killed or crashed); written once, after which the runner's output streams go to `/dev/null` | Informational; the session log is the run's record from here on |
+| `FATAL: Step ended on hangup; its terminal is gone` | A step of an interactive run was killed by the hangup signal: the GUI's end of its terminal closed while a question was held | The run ends as a closed answer channel — rc 9, recorded as failed; the step's exit cleanup has run |
 | `VERB: Could not list profiles for scope validation: ...` | Profile listing failed; scope checks skipped | Run continues without scope warnings |
 | `WARN: ...` (scope validation) | A profile-scope warning naming this profile (source/destination overlap across profiles) | Informational; run continues |
 | `INFO: Dry run mode enabled — no changes will be made` | The profile is flagged dry-run | Continue in no-change mode |
@@ -3113,6 +3121,7 @@ Schedule tab: profile list with Active toggles, Run Now, cron consistency checks
 | `INFO: Running profile now: ...` | Immediate run triggered regardless of Active status | Subprocess launched |
 | `WARN: Could not start profile ...: ...` | Spawning the profile runner failed | Run-now aborted |
 | `WARN: Could not watch profile ... output: ...` | Output-watch setup failed | The process is terminated; run aborted |
+| `WARN: No pseudo-terminal for ... (...); running headless` | No pseudo-terminal could be prepared for a Run Now child, so the run cannot hold questions | The profile runs unattended, like a scheduled run |
 | `WARN: No profile selected` | Run Now / Delete with empty selection | Action aborted |
 | `INFO: Updated schedule profiles` | Pending active/cron/comment changes saved and the cron file regenerated | Informational |
 | `INFO: Reverted schedule changes` | Pending edits discarded; UI restored to the saved state | Informational |

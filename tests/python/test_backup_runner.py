@@ -1039,9 +1039,7 @@ class TestStdoutStderrMerging(unittest.TestCase):
         return br.BackupRunner(MagicMock(), MagicMock())
 
     @patch("backup_runner.os.close")
-    @patch("backup_runner.pty.openpty")
-    @patch("backup_runner.termios.tcgetattr")
-    @patch("backup_runner.termios.tcsetattr")
+    @patch("backup_runner.open_silent_pty")
     @patch("backup_runner.os.set_blocking")
     @patch("backup_runner.GLib.io_add_watch")
     @patch("backup_runner.GLib.timeout_add")
@@ -1052,9 +1050,7 @@ class TestStdoutStderrMerging(unittest.TestCase):
         _mock_timeout,
         mock_io_add_watch,
         _mock_set_blocking,
-        _mock_tcsetattr,
-        _mock_tcgetattr,
-        _mock_openpty,
+        _mock_open_pty,
         _mock_close,
     ):
         fake_process = MagicMock()
@@ -1063,7 +1059,7 @@ class TestStdoutStderrMerging(unittest.TestCase):
         mock_popen.return_value = fake_process
         fake_master_fd = 5
         fake_slave_fd = 6
-        _mock_openpty.return_value = (fake_master_fd, fake_slave_fd)
+        _mock_open_pty.return_value = (fake_master_fd, fake_slave_fd)
 
         runner = self._runner()
         runner.steps = [BashStep(["zfs-send-receive"], "zfs step", is_rsync=False)]
@@ -1082,9 +1078,7 @@ class TestStdoutStderrMerging(unittest.TestCase):
         self.assertEqual(args[3], runner._on_stderr)
 
     @patch("backup_runner.os.close")
-    @patch("backup_runner.pty.openpty")
-    @patch("backup_runner.termios.tcgetattr")
-    @patch("backup_runner.termios.tcsetattr")
+    @patch("backup_runner.open_silent_pty")
     @patch("backup_runner.os.set_blocking")
     @patch("backup_runner.GLib.io_add_watch")
     @patch("backup_runner.GLib.timeout_add")
@@ -1095,9 +1089,7 @@ class TestStdoutStderrMerging(unittest.TestCase):
         _mock_timeout,
         mock_io_add_watch,
         _mock_set_blocking,
-        _mock_tcsetattr,
-        _mock_tcgetattr,
-        _mock_openpty,
+        _mock_open_pty,
         _mock_close,
     ):
         fake_process = MagicMock()
@@ -1106,7 +1098,7 @@ class TestStdoutStderrMerging(unittest.TestCase):
         mock_popen.return_value = fake_process
         fake_master_fd = 5
         fake_slave_fd = 6
-        _mock_openpty.return_value = (fake_master_fd, fake_slave_fd)
+        _mock_open_pty.return_value = (fake_master_fd, fake_slave_fd)
 
         runner = self._runner()
         runner.steps = [BashStep(["rsync"], "rsync step", is_rsync=True)]
@@ -1717,9 +1709,7 @@ class TestInputHoldProtocol(unittest.TestCase):
             return fake
 
         with (
-            patch("backup_runner.pty.openpty", return_value=(10, 11)),
-            patch("backup_runner.termios.tcgetattr", return_value=[0, 1, 2, 0]),
-            patch("backup_runner.termios.tcsetattr"),
+            patch("backup_runner.open_silent_pty", return_value=(10, 11)),
             patch("backup_runner.subprocess.Popen", side_effect=fake_popen),
             patch("backup_runner.os.close"),
             patch("backup_runner.os.set_blocking"),
