@@ -19,6 +19,7 @@ import traceback
 import warnings
 from datetime import datetime
 
+import process_control
 import session_log
 from backup_history import _parse_human_size, add_history_entry, build_entry
 from command_builders import _PV_RATE_RE, _diagnose_rsync_failure, _get_local_hostname
@@ -64,6 +65,11 @@ _INPUT_MARKER_RE = re.compile(r"^ZFSU-INPUT-(REQ|ACK)\|([^|]+)(?:\|(.*))?$")
 #          CRLF pair counts once, and a bare \r ends a pv progress update.
 # Example: "a\r\nb\rc\nd" -> ["a", "b", "c", "d"]
 _LINE_END_RE = re.compile(r"\r\n|\r|\n")
+
+# How long the daily rsync-log truncate waits for the exclusive lock.  A
+# handle left open holds the shared lock for good; the backup must not wait
+# with it — past this bound the truncate is skipped and the run starts.
+RSYNC_LOG_LOCK_WAIT_SECONDS = 5.0
 
 # How long a stream must stay silent before an unterminated fragment (a
 # prompt without a newline, the newest pv update) is shown as-is.  Shorter
@@ -121,15 +127,29 @@ def _truncate_rsync_log():
     file lock serializes against live appenders (which hold the shared lock
     for their handle's lifetime), so a midnight truncate can never land
     under a run that is still appending.
+
+    The wait for that lock is bounded: a handle left open would otherwise
+    hold the start of the next backup forever. When the lock is still held
+    at the bound, today's truncate is skipped with a WARN and the run
+    starts; the next run truncates instead.
     """
     _ensure_rsync_log_dir()
     try:
         if os.path.exists(RSYNC_LOG_FILE):
-            with file_lock(RSYNC_LOG_LOCK_PATH, fcntl.LOCK_EX):
-                mtime_date = datetime.fromtimestamp(os.path.getmtime(RSYNC_LOG_FILE)).date()
-                today_date = datetime.now().date()
-                if mtime_date < today_date:
-                    os.truncate(RSYNC_LOG_FILE, 0)
+            try:
+                with file_lock(
+                    RSYNC_LOG_LOCK_PATH, fcntl.LOCK_EX, timeout=RSYNC_LOG_LOCK_WAIT_SECONDS
+                ):
+                    mtime_date = datetime.fromtimestamp(os.path.getmtime(RSYNC_LOG_FILE)).date()
+                    today_date = datetime.now().date()
+                    if mtime_date < today_date:
+                        os.truncate(RSYNC_LOG_FILE, 0)
+            except TimeoutError:
+                log_msg(
+                    f"WARN: Rsync log not cleared today on {get_log_hostname()}: "
+                    f"{RSYNC_LOG_LOCK_PATH} stayed in use for "
+                    f"{RSYNC_LOG_LOCK_WAIT_SECONDS:g}s"
+                )
     except OSError:
         pass
 
@@ -235,6 +255,19 @@ class BackupRunner:
         # Epoch when the current lock wait began (None while not waiting),
         # shown by the Dashboard as "Waiting since <time>".
         self._lock_wait_started = None
+        # The process group cancel() is stopping (None while none is), when
+        # its SIGTERM went out, and whether SIGKILL has followed.
+        self._stop_pgid = None
+        self._stop_started = 0.0
+        self._kill_sent = False
+        # A start() that arrived while a stop was still in progress; it runs
+        # once the stopped step's processes have ended.
+        self._pending_start = None
+        # True from the moment the step at current_step launched until the
+        # step is left behind (current_step moves on). A cancel in between
+        # owes that step its post-step callback; one outside it owes the
+        # next step nothing, its work never having begun.
+        self._step_started = False
         self._last_log_size_check = 0.0
         self._current_rsync_stderr = []
         # Per-stream (pipe fd) line reassembly for the current step.
@@ -331,10 +364,22 @@ class BackupRunner:
     def start(self, on_complete=None):
         if self.running:
             return
+        if self._stop_pgid is not None:
+            # The previous run's step is still stopping, at most until the
+            # stop's bound.  Begin once it has ended, so a new step never
+            # shares the runner with the old one's processes.
+            if self._pending_start is not None:
+                # One run begins, and it is the newer start that describes
+                # it (its steps, its label); the earlier caller is not told
+                # of an ending that is not its run's.
+                self._log("INFO: Replacing a queued start that had not begun")
+            self._pending_start = on_complete
+            return
         if self.on_start:
             self.on_start()
         self.running = True
         self.current_step = 0
+        self._step_started = False
         self._on_complete = on_complete
         self._session_start_time = time.time()
         self._in_lock_wait = False
@@ -354,17 +399,108 @@ class BackupRunner:
         self._run_next_step()
 
     def cancel(self):
-        if self.process and self.process.poll() is None and self._in_lock_wait:
+        """Stop the run, the current step's whole process group included.
+
+        A step's pipeline (``zfs send | pace_stream | zfs receive``) must not
+        outlive its cancel: an orphaned receive keeps writing to the pool
+        after the dataset lock has gone with its shell.  The group gets
+        SIGTERM here and the regular process check watches it end
+        (_check_stopping), so the GUI never blocks on a slow exit.
+        """
+        if self._stop_pgid is not None:
+            # Already stopping; a start queued behind the stop is withdrawn.
+            self._pending_start = None
+            return
+        process = self.process
+        alive = process is not None and process.poll() is None
+        if alive and self._in_lock_wait:
+            # Only the lock wait ends; the step itself carries on.
             self._log("INFO: Interrupting lock wait")
-            self.process.send_signal(signal.SIGINT)
+            process.send_signal(signal.SIGINT)
             return
         self.running = False
-        if self.process and self.process.poll() is None:
-            self.process.terminate()
+        if alive and self._begin_stop(process):
+            return
+        if alive:
+            # A step that leads no group of its own (never one this runner
+            # spawned) is stopped on its own, unwatched: nothing then waits
+            # for it to go, nor for the last of its output.
+            process.terminate()
+        self._finish_cancel(abandoned=alive)
+
+    def _begin_stop(self, process):
+        """SIGTERM the step's process group and hand it to the process check.
+
+        Return True once the group is being watched.  Return False when
+        *process* leads no group of its own, so there is no group to stop.
+        """
+        pgid = process_control.step_group_id(process.pid)
+        if pgid is None:
+            return False
+        self._stop_pgid = pgid
+        self._stop_started = time.monotonic()
+        self._kill_sent = False
+        self._log(f"INFO: Stopping {self.label.lower()}...")
+        if not self._signal_stop_group(signal.SIGTERM):
+            self._finish_cancel()
+        return True
+
+    def _signal_stop_group(self, sig):
+        """Signal the group being stopped; return True while any of it exists."""
+        try:
+            return process_control.signal_group(self._stop_pgid, sig)
+        except OSError as exc:
+            self._log(f"WARN: Could not signal the step processes on {get_log_hostname()}: {exc}")
+            return True
+
+    def _check_stopping(self):
+        """One tick of the stop cancel() began; True keeps the watch going.
+
+        SIGKILL follows a group that outlives the first bound.  At the second
+        the run ends regardless: what is still alive is named in a WARN, with
+        the kernel wait that holds it, and left to die on its own.
+        """
+        try:
+            elapsed = time.monotonic() - self._stop_started
+            # Reap the step shell first: until then it still counts as a member.
+            self.process.poll()
+            members = process_control.group_members(self._stop_pgid)
+            host = get_log_hostname()
+            if members and elapsed >= process_control.KILL_AFTER_SECONDS and not self._kill_sent:
+                self._kill_sent = True
+                self._log(process_control.kill_warning(host))
+                self._signal_stop_group(signal.SIGKILL)
+            if not members:
+                self._finish_cancel()
+                return False
+            if elapsed >= process_control.BOUND_SECONDS:
+                for line in process_control.survivor_warnings(host, members):
+                    self._log(line)
+                self._finish_cancel(abandoned=True)
+                return False
+            return True
+        except Exception as exc:
+            self._log(f"WARN: Unexpected error while stopping step: {exc}")
+            for line in traceback.format_exc().splitlines():
+                self._log(f"WARN: {line}")
+            self._finish_cancel(abandoned=True)
+            return False
+
+    def _finish_cancel(self, abandoned=False):
+        """Close out a cancelled step once its processes have ended.
+
+        With *abandoned*, processes outlived the stop's bound: what they
+        still write is no longer collected, and nothing waits for them.
+        """
+        self._stop_pgid = None
+        if not abandoned:
+            # Every writer has ended, so the pipes read to EOF: keep the
+            # step's last output.
+            self._drain_remaining()
         # Keep the step's last unterminated output in the log.
         self._flush_partial_lines()
         self._line_assemblers = {}
-        if not self._is_finally and self.current_step < len(self.steps):
+        if not self._is_finally and self._step_started:
             step = self.steps[self.current_step]
             if step.post_callback is not None:
                 try:
@@ -373,6 +509,9 @@ class BackupRunner:
                     self._log(f"WARN: Post-step callback failed during cancel: {exc}")
         self._cleanup_io()
         self._end_cancelled()
+        pending, self._pending_start = self._pending_start, None
+        if pending is not None:
+            self.start(on_complete=pending)
 
     def _end_cancelled(self):
         """Close out a run the operator cancelled.
@@ -503,6 +642,9 @@ class BackupRunner:
             # as ZFSU-INPUT-* markers this runner intercepts.  Put this
             # package on PYTHONPATH so python jobs can `import input_hold`.
             child_env["ZFSUTILITIES_INPUT_HOLD"] = "Y"
+            # Locks this job's steps take name the job (the name the
+            # Dashboard's Running Tasks list shows), not the helper script.
+            child_env["ZFSLOCK_CALLER"] = self.operation_detail or self.label
             package_dir = os.path.dirname(os.path.abspath(__file__))
             prior = child_env.get("PYTHONPATH")
             child_env["PYTHONPATH"] = f"{package_dir}{os.pathsep}{prior}" if prior else package_dir
@@ -511,6 +653,8 @@ class BackupRunner:
             # original order in the captured session log. Rsync steps keep
             # separate streams because rsync stdout is written to a dedicated
             # log file.
+            # The step leads its own process group in both cases, so cancel()
+            # stops the shell and every process it started as one.
             if is_rsync:
                 self.process = subprocess.Popen(
                     cmd,
@@ -518,6 +662,7 @@ class BackupRunner:
                     stderr=subprocess.PIPE,
                     stdin=slave_fd,
                     env=child_env,
+                    start_new_session=True,
                 )
             else:
                 self.process = subprocess.Popen(
@@ -526,6 +671,7 @@ class BackupRunner:
                     stderr=subprocess.STDOUT,
                     stdin=slave_fd,
                     env=child_env,
+                    start_new_session=True,
                 )
         except (OSError, FileNotFoundError) as e:
             os.close(master_fd)
@@ -593,6 +739,7 @@ class BackupRunner:
                 self._on_stderr,
             )
         GLib.timeout_add(250, self._check_process)
+        self._step_started = True
         return True
 
     def _run_next_step(self):
@@ -785,6 +932,8 @@ class BackupRunner:
     def _check_process(self):
         if self.process is None:
             return False
+        if self._stop_pgid is not None:
+            return self._check_stopping()
         if not self.running:
             return False
         self._maybe_truncate_session_log()
@@ -849,6 +998,7 @@ class BackupRunner:
                 self.set_stdin_enabled(False)
 
                 self.current_step += 1
+                self._step_started = False
                 GLib.idle_add(self._run_next_step)
                 return False
             return True

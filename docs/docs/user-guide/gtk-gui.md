@@ -42,6 +42,13 @@ and asks whether you really want to quit. Scrubs are not listed because they
 continue independently of the GUI; scheduled or profile tasks started outside
 this GUI process are also excluded.
 
+After you answer **Yes**, the GUI stops every listed task through its usual
+cancel. A **Please wait: stopping running tasks...** dialog covers the window
+and dims the other windows of the application until the tasks have ended.
+The wait lasts 15 seconds at most. A step still running then is killed, and
+its session log gets no ending line. The window closes after the last task
+has stopped.
+
 The same dialog also warns about unsaved changes: if any tab with a **Save**
 button has edits that have not been saved yet (Backup, Offsite, Restore,
 Schedule, Pools, Checkagainst, or Retention), the dialog lists those tabs so
@@ -243,6 +250,12 @@ log. The text size can be changed with **View → GUI Log Font**
   when it is unambiguous — one held question, or exactly one running job —
   otherwise it is rejected with a hint. Input is never routed to a task by a
   fixed priority order.
+- **A hold that has not completed** — a job that protects snapshots with holds
+  can meet one hold that waits a long time, usually behind another transfer or
+  a scrub on the same pool. After a minute the job asks `Choice [W/S/A]:`. The
+  held message names the snapshot and what is loading the pool. Answer `W` to
+  keep waiting and be asked again, `S` to leave that snapshot unheld and go on,
+  or `A` to end the run.
 - **Log** dropdown — chooses which message levels are shown in the bottom panel:
   `DEBUG`, `VERB`, `INFO`, `WARN`, or `FATAL`. The default is `INFO`. This only
   filters the on-screen view; everything is still written to the session log
@@ -519,12 +532,40 @@ interrupted (SIGINT), and a waiting profile process is stopped (SIGTERM).
 
 | Task type                | Source                                                                                                                                                                                                                                   | Cancel behaviour                                                                                                      |
 | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| **GUI**                  | Backup, Offsite, Restore, or Prune started from their respective tabs                                                                                                                                                                    | Graceful cancel (SIGTERM the runner subprocess); the run is recorded as cancelled                                     |
-| **Dataset action**       | Disks-page pool operations — Migrate Pool, Create Pool, vdev growth (Add Data Vdev, Attach, Replace, Detach, Add Infra Vdev), Enroll iSCSI — and Datasets-page profile actions (Apply Profile, Rewrite Data), started from their dialogs | Graceful cancel (SIGTERM the runner subprocess); the run is recorded as cancelled. Shown with its operation name and Step N/M status. |
+| **GUI**                  | Backup, Offsite, Restore, or Prune started from their respective tabs                                                                                                                                                                    | Cancel: the step and every process it started are stopped; the run is recorded as cancelled                                     |
+| **Dataset action**       | Disks-page pool operations — Migrate Pool, Create Pool, vdev growth (Add Data Vdev, Attach, Replace, Detach, Add Infra Vdev), Enroll iSCSI — and Datasets-page profile actions (Apply Profile, Rewrite Data), started from their dialogs | Cancel: the step and every process it started are stopped; the run is recorded as cancelled. Shown with its operation name and Step N/M status. |
 | **Scrub**                | Pool scrubs started from the Pools tab or detected as externally running                                                                                                                                                                 | `zpool scrub -s <pool>`. While running, the progress text includes an ETA when `zpool status` reports remaining time. |
 | **ZFS-native operation** | In-progress resilver, RAIDZ expansion, or vdev removal on any pool, discovered from live `zpool status` on every refresh                                                                                                                 | Cannot be cancelled from the GUI; ZFS offers no cancel for these. The status shows percent done.                      |
-| **Profile**              | `profile_runner.py` jobs launched by **Run Now** in the Schedule tab (running or waiting on the profile lock)                                                                                                                             | Graceful cancel: SIGTERM the profile-runner process — the in-flight step is terminated and no further steps run; the run is recorded as cancelled (rc=125) |
+| **Profile**              | `profile_runner.py` jobs launched by **Run Now** in the Schedule tab (running or waiting on the profile lock)                                                                                                                             | Cancel: SIGTERM the profile-runner process — the step and every process it started are stopped (SIGKILL after 10 seconds), no further steps run, and the run is recorded as cancelled (rc=125) |
 | **Scheduled**            | `profile_runner.py` jobs launched by cron                                                                                                                                                                                                | SIGTERM the profile-runner process                                                                                    |
+
+##### What a cancel stops
+
+A GUI or Dataset action cancel stops the whole step, not only its shell. A
+step runs as one process group: the shell and every process the shell
+started. A transfer pipeline (`zfs send`, the pacer, `zfs receive`) belongs
+to that group, so all three end with the cancel. Earlier releases signalled
+only the shell, and a cancelled transfer could keep writing to its pool for
+hours with no dataset lock held.
+
+The stop takes a fraction of a second in the normal case. The GUI stays
+responsive throughout, and the session log records the ending:
+
+- The log gains `INFO: Stopping <run>...` when the cancel begins.
+- A process still alive after 10 seconds receives SIGKILL. The log then
+  shows `WARN: Step processes did not stop on <host> after 10s; sending
+  SIGKILL`.
+- The run ends after 15 seconds at the most. Each process still alive is
+  named in a WARN with its state and its kernel wait, and is left to exit
+  on its own.
+- The log ends with `INFO: <run> cancelled` and the trailer
+  `# END: cancelled`. The Tasks list shows the run as *cancelled*.
+
+A cancelled transfer keeps its resume point, and a rerun of the same job
+resumes from there instead of starting over. This holds for a resumed
+transfer too: cancelling it again keeps the progress it had made.
+
+A new run on the same tab waits for the old step to end before it starts.
 
 The operation name shown on a **Dataset action** row (for example,
 *Migrate Pool: fivebays*) is set by the dialog that started the action before
@@ -570,7 +611,8 @@ Lists every currently held (non-stale) ZFS dataset lock. Each row shows:
 | **Dataset**     | Locked dataset path                                                             |
 | **Type**        | Lock type: `r` (shared read), `w` (exclusive write), or `x` (exclusive destroy) |
 | **PID**         | Process ID holding the lock                                                     |
-| **Script**      | Name of the script or process that acquired the lock                            |
+| **Held by**     | The profile, GUI job, or script that holds the lock                             |
+| **Host**        | Host the lock holder runs on (this host, or the storage node in two-node mode)  |
 | **Acquired**    | ISO timestamp when the lock was acquired                                        |
 | **Description** | Optional description written when the lock was acquired                         |
 

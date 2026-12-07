@@ -33,12 +33,18 @@ eval "$_test_log_msg_copy"
 unset _test_log_msg_copy
 
 # ------------------------------------------------------------------------------
-# Mock zfs: snapshots come from an array; holds are tracked in an
-# associative array and mirror real zfs semantics (hold fails when the
-# tag is already present, holds lists name/tag columns).
+# Mock zfs: snapshots come from an array; holds are recorded in a file and
+# mirror real zfs semantics (hold fails when the tag is already present,
+# holds lists name/tag columns).
 # ------------------------------------------------------------------------------
 declare -a _mock_snaps=()
-declare -gA _mock_holds=()
+# Holds live in a file, not an array: zfshold applies each hold in a
+# background subshell, which an in-shell array could not record into.
+_mock_holds_file="$_mock_zfs_state_dir/holds"
+
+_mock_hold_tags() {  # snap -> the tags held on it, space separated
+    awk -v s="$1" '$1 == s { printf "%s ", $2 }' "$_mock_holds_file"
+}
 
 install_default_zfs_mock() {
     zfs() {
@@ -49,19 +55,24 @@ install_default_zfs_mock() {
                 return 0
                 ;;
             hold)
-                local tag="$2" snap="$3"
-                if [[ "${_mock_holds[$snap]:-}" == *"$tag"* ]]; then
-                    echo "cannot create hold '$tag' on '$snap': hold already exists" >&2
-                    return 1
-                fi
-                _mock_holds[$snap]="${_mock_holds[$snap]:-}$tag "
+                # The tag is compared whole: a hold "keep" does not stand in
+                # the way of "keep-long".
+                local tag="$2" snap="$3" held
+                for held in $(_mock_hold_tags "$snap"); do
+                    if [[ "$held" == "$tag" ]]; then
+                        echo "cannot create hold '$tag' on '$snap': hold already exists" >&2
+                        return 1
+                    fi
+                done
+                flock "$_mock_holds_file" bash -c 'printf "%s %s\n" "$1" "$2" >> "$0"' \
+                    "$_mock_holds_file" "$snap" "$tag"
                 return 0
                 ;;
             holds)
                 # The -H flag may precede the snapshot; the snapshot is the
                 # last argument.
                 local snap="${*: -1}" t
-                for t in ${_mock_holds[$snap]:-}; do
+                for t in $(_mock_hold_tags "$snap"); do
                     echo "$snap  $t  timestamp"
                 done
                 return 0
@@ -75,10 +86,12 @@ install_default_zfs_mock() {
 
 reset_mocks() {
     _mock_snaps=()
-    _mock_holds=()
+    : > "$_mock_holds_file"
     # Tests may install sabotage mocks (e.g. the real-failure test); every
     # reset restores the faithful default.
     install_default_zfs_mock
+    install_default_probes
+    install_real_timer
     : > "$(get_test_log_file)"
 }
 
@@ -90,7 +103,7 @@ test_already_present_tag_is_verb_not_failure() {
     test_start "already-present hold tag logs VERB and returns 0"
     reset_mocks
     _mock_snaps=("pool/fs@snap-1")
-    _mock_holds["pool/fs@snap-1"]="offsite-dest "
+    echo "pool/fs@snap-1 offsite-dest" > "$_mock_holds_file"
     zfshold offsite-dest "pool/fs" "@snap-1"
     local rc=$?
     local log
@@ -119,7 +132,7 @@ test_nested_dataset_duplicate_from_parent_subtree_hold() {
     local failed=0
     [[ $rc1 -eq 0 ]] || { failed=1; echo "    subtree rc=$rc1"; }
     [[ $rc2 -eq 0 ]] || { failed=1; echo "    nested rc=$rc2"; }
-    [[ "${_mock_holds[pool/fs/nested@snap-1]}" == *"offsite-dest"* ]] \
+    [[ "$(_mock_hold_tags pool/fs/nested@snap-1)" == *"offsite-dest"* ]] \
         || { failed=1; echo "    nested snapshot lost its hold"; }
     if [[ $failed -eq 0 ]]; then test_pass; else test_fail "nested duplicate mishandled"; fi
 }
@@ -166,6 +179,362 @@ test_missing_pattern_argument_is_rejected() {
     if [[ $rc -eq 1 ]]; then test_pass; else test_fail "rc=$rc on missing pattern"; fi
 }
 
+# ------------------------------------------------------------------------------
+# Stall watchdog
+# ------------------------------------------------------------------------------
+
+# A hold that blocks until its gate file appears, then lands.  It checks
+# every 50 ms, for ten seconds at most, so a gate that never comes still
+# ends its test.
+_mock_hold_gate=""
+_mock_hold_max=0
+
+install_gated_hold_mock() {
+    _mock_hold_gate="$1"
+    _mock_hold_max="${2:-200}"
+    zfs() {
+        case "$1" in
+            list) local s; for s in "${_mock_snaps[@]}"; do echo "$s"; done ;;
+            hold)
+                local _loops=0
+                while [[ ! -e "$_mock_hold_gate" ]] && (( _loops < _mock_hold_max )); do
+                    command sleep 0.05
+                    _loops=$((_loops + 1))
+                done
+                [[ -e "$_mock_hold_gate" ]] || return 1
+                echo "$3 $2" >> "$_mock_holds_file"
+                ;;
+            *) return 0 ;;
+        esac
+    }
+}
+
+# This suite stubs the loader, so the real zfslockmanager is never sourced:
+# stand-ins for the two helpers zfshold borrows from it.
+_zfslock_is_interactive() { [[ -t 0 && "${ZFSUTILITIES_HEADLESS:-}" != "Y" ]]; }
+_zfslock_sanitize_interval() { echo "$1"; }
+
+# The product's timer is a builtin read on a pipe and needs no stub.  The
+# resolve tests install one that fires after a fifth of a second: the hold
+# is already being waited for when it fires, and no test waits in real
+# time for long.  Every reset restores the product's own, taken from its
+# definition once, so a change to the product cannot leave a stale copy.
+_zfshold_timer_product=$(declare -f _zfshold_timer)
+install_short_timer() { _zfshold_timer() { command sleep 0.2; }; }
+install_real_timer() {
+    eval "$_zfshold_timer_product"
+}
+
+# What the stall path asks of the system when no test replaces it: no
+# transfer running, no scan, bashinit's own prompt reader, and the
+# interactive test (a terminal, and not a headless run).  A test that
+# installs its own gets these back at the next reset.
+_ask_line_product=$(declare -f ask_line)
+install_default_probes() {
+    pgrep() { return 1; }
+    zpool() { echo "  scan: none requested"; }
+    eval "$_ask_line_product"
+    _zfslock_is_interactive() { [[ -t 0 && "${ZFSUTILITIES_HEADLESS:-}" != "Y" ]]; }
+}
+
+test_fast_hold_is_silent() {
+    test_start "a fast hold resolves silently and is not delayed"
+    reset_mocks
+    _mock_snaps=("tank/data@snap1" "tank/data@snap2")
+    export ZFSHOLD_RESOLVE_AFTER_SECONDS=1
+    zfshold keep tank/data snap
+    local rc=$?
+    unset ZFSHOLD_RESOLVE_AFTER_SECONDS
+    local log
+    log=$(cat "$(get_test_log_file)")
+    local failed=0
+    [[ $rc -eq 0 ]] || { failed=1; echo "    rc=$rc"; }
+    [[ "$log" != *"is waiting"* && "$log" != *"STALL"* && "$log" != *"FATAL"* ]] \
+        || { failed=1; echo "    unexpected message; log: $log"; }
+    [[ "$(_mock_hold_tags tank/data@snap1)" == "keep " \
+        && "$(_mock_hold_tags tank/data@snap2)" == "keep " ]] \
+        || { failed=1; echo "    holds not applied"; }
+    if [[ $failed -eq 0 ]]; then test_pass; else test_fail "fast hold mishandled"; fi
+}
+
+test_blockers_name_transfers_scans_and_else_the_hold() {
+    test_start "blockers name a transfer, a scan, or else the hold process"
+    pgrep() { echo "4321 zfs receive -u -s tank/other"; echo "7 zfs send other/x"; }
+    zpool() { echo "  scan: scrub in progress since Fri (12% done)"; }
+    local out
+    out=$(_zfshold_blockers tank 999)
+    local failed=0
+    [[ "$out" == *"Transfer: zfs receive -u -s tank/other (PID 4321)"* ]] \
+        || { failed=1; echo "    transfer not named: $out"; }
+    [[ "$out" == *"Scan: scrub in progress"* ]] || { failed=1; echo "    scan not named"; }
+    [[ "$out" != *"other/x"* ]] || { failed=1; echo "    a foreign pool's transfer listed"; }
+    pgrep() { return 1; }
+    zpool() { echo "  scan: none requested"; }
+    out=$(_zfshold_blockers tank "$$")
+    [[ "$out" == "Hold process: PID $$, state "*"kernel wait "* ]] \
+        || { failed=1; echo "    hold process not named: $out"; }
+    if [[ $failed -eq 0 ]]; then test_pass; else test_fail "blockers mishandled"; fi
+}
+
+# Every headless test says so: on a terminal the product would prompt.
+test_headless_aborts_at_the_threshold_naming_the_transfer() {
+    test_start "headless, no wait configured: a stuck hold aborts the operation"
+    reset_mocks
+    _mock_snaps=("tank/data@snap1")
+    install_gated_hold_mock "$_mock_holds_file.never"
+    pgrep() { echo "4321 zfs receive -u -s tank/other"; }
+    install_short_timer
+    zpool() { echo "  scan: none requested"; }
+    export ZFSHOLD_RESOLVE_AFTER_SECONDS=1 ZFSUTILITIES_HEADLESS=Y
+    zfshold keep tank/data snap1
+    local rc=$?
+    unset ZFSHOLD_RESOLVE_AFTER_SECONDS ZFSUTILITIES_HEADLESS
+    local log
+    log=$(cat "$(get_test_log_file)")
+    local failed=0 expected
+    [[ $rc -eq 1 ]] || { failed=1; echo "    rc=$rc (must abort)"; }
+    expected="WARN: Hold on 'tank/data@snap1' is waiting:"
+    expected+=" Transfer: zfs receive -u -s tank/other (PID 4321)"
+    [[ "$log" == *"$expected"* ]] || { failed=1; echo "    transfer not named; log: $log"; }
+    expected="FATAL: Hold on 'tank/data@snap1' did not complete in"
+    expected+=" non-interactive mode; waited 1s. Aborting."
+    [[ "$log" == *"$expected"* ]] || { failed=1; echo "    missing FATAL; log: $log"; }
+    [[ "$log" != *"INFO:"*"is waiting"* ]] \
+        || { failed=1; echo "    INFO before an immediate abort"; }
+    [[ "$(_mock_hold_tags tank/data@snap1)" == "" ]] \
+        || { failed=1; echo "    hold landed"; }
+    if [[ $failed -eq 0 ]]; then test_pass; else test_fail "headless abort mishandled"; fi
+}
+
+test_headless_waits_then_the_hold_lands() {
+    test_start "headless with a wait: the transfer is named at INFO, the hold lands"
+    reset_mocks
+    _mock_snaps=("tank/data@snap1")
+    install_gated_hold_mock "$_mock_holds_file.gate"
+    install_short_timer
+    pgrep() { echo "4321 zfs receive -u -s tank/other"; }
+    zpool() { echo "  scan: none requested"; }
+    export ZFSHOLD_RESOLVE_AFTER_SECONDS=1 ZFSLOCK_HEADLESS_WAIT_SECONDS=600
+    export ZFSUTILITIES_HEADLESS=Y
+    # The transfer ends one resolve cycle in: its process is gone and the
+    # hold lands.
+    (
+        read -t 0.3 _ < /dev/zero
+        touch "$_mock_holds_file.gate"
+    ) &
+    zfshold keep tank/data snap1
+    local rc=$?
+    unset ZFSHOLD_RESOLVE_AFTER_SECONDS ZFSLOCK_HEADLESS_WAIT_SECONDS
+    unset ZFSUTILITIES_HEADLESS
+    wait
+    local log
+    log=$(cat "$(get_test_log_file)")
+    local failed=0
+    [[ $rc -eq 0 ]] || { failed=1; echo "    rc=$rc"; }
+    [[ "$log" == *"INFO: Hold on 'tank/data@snap1' is waiting: Transfer:"* ]] \
+        || { failed=1; echo "    INFO detail missing; log: $log"; }
+    [[ "$log" != *"WARN"* && "$log" != *"FATAL"* ]] \
+        || { failed=1; echo "    spoke on success"; }
+    [[ "$(_mock_hold_tags tank/data@snap1)" == "keep " ]] \
+        || { failed=1; echo "    hold not applied"; }
+    if [[ $failed -eq 0 ]]; then test_pass; else test_fail "headless wait mishandled"; fi
+}
+
+# A mock clock for the expiry tests: every read of the clock is one step
+# later.  File-based: the product reads the clock in command substitutions,
+# where a shell variable would not carry.  The harness's own date stub is
+# taken from its definition once and put back after each clock test, so the
+# tests that follow keep the clock the harness gives them.
+_mock_clock_step=100
+_date_product=$(declare -f date)
+install_step_clock() {
+    echo 1000000 > "$_mock_holds_file.clock"
+    _mock_clock_step="$1"
+    date() {
+        echo $(( $(cat "$_mock_holds_file.clock") + _mock_clock_step )) \
+            > "$_mock_holds_file.clock"
+        cat "$_mock_holds_file.clock"
+    }
+}
+restore_harness_date() { eval "$_date_product"; }
+
+test_headless_wait_expires_with_warn_then_fatal() {
+    test_start "headless: an expired wait logs the findings at WARN, then FATAL"
+    reset_mocks
+    _mock_snaps=("tank/data@snap1")
+    install_gated_hold_mock "$_mock_holds_file.never"
+    pgrep() { return 1; }
+    install_short_timer
+    zpool() { echo "  scan: none requested"; }
+    export ZFSHOLD_RESOLVE_AFTER_SECONDS=1 ZFSLOCK_HEADLESS_WAIT_SECONDS=5
+    export ZFSUTILITIES_HEADLESS=Y
+    # A hundred seconds a step, so the five-second wait expires on its
+    # first check.
+    install_step_clock 100
+    zfshold keep tank/data snap1
+    local rc=$?
+    unset ZFSHOLD_RESOLVE_AFTER_SECONDS ZFSLOCK_HEADLESS_WAIT_SECONDS
+    unset ZFSUTILITIES_HEADLESS
+    restore_harness_date
+    local log
+    log=$(cat "$(get_test_log_file)")
+    local failed=0
+    [[ $rc -eq 1 ]] || { failed=1; echo "    rc=$rc"; }
+    [[ "$log" == *"WARN: Hold on 'tank/data@snap1' is waiting: Hold process: PID"* ]] \
+        || { failed=1; echo "    hold process not named; log: $log"; }
+    [[ "$log" == *"waited 1s. Aborting."* ]] || { failed=1; echo "    missing FATAL"; }
+    if [[ $failed -eq 0 ]]; then test_pass; else test_fail "expired wait mishandled"; fi
+}
+
+# A slow hold that is waited for through several resolve cycles. It covers
+# the two ways the watchdog used to stand still: a wait window taken again
+# at every check, and the timer's reap — a timer the interrupted wait had
+# already collected made `wait` stand until the hold itself ended.
+test_headless_wait_is_counted_from_the_first_resolve() {
+    test_start "headless: the wait is one window per hold, not a fresh one per check"
+    reset_mocks
+    _mock_snaps=("tank/data@snap1")
+    install_gated_hold_mock "$_mock_holds_file.never"
+    pgrep() { return 1; }
+    install_short_timer
+    zpool() { echo "  scan: none requested"; }
+    export ZFSHOLD_RESOLVE_AFTER_SECONDS=1 ZFSLOCK_HEADLESS_WAIT_SECONDS=10
+    export ZFSUTILITIES_HEADLESS=Y
+    # Four seconds a step against a ten-second wait: every check is still
+    # inside a window that started at that check, so a window taken again
+    # per check would never let the hold go.
+    install_step_clock 4
+    zfshold keep tank/data snap1
+    local rc=$?
+    unset ZFSHOLD_RESOLVE_AFTER_SECONDS ZFSLOCK_HEADLESS_WAIT_SECONDS
+    unset ZFSUTILITIES_HEADLESS
+    restore_harness_date
+    local log
+    log=$(cat "$(get_test_log_file)")
+    local failed=0 expected
+    [[ $rc -eq 1 ]] || { failed=1; echo "    rc=$rc (the wait must run out)"; }
+    [[ "$log" == *"did not complete in non-interactive mode"* ]] \
+        || { failed=1; echo "    no abort; the hold was waited for without end; log: $log"; }
+    # Logged once when the wait starts, and again before giving up: the
+    # INFO line comes first.
+    local info_before="${log%%INFO: Hold on*}" warn_before="${log%%WARN: Hold on*}"
+    [[ "$info_before" != "$log" && "$warn_before" != "$log" ]] \
+        || { failed=1; echo "    findings not logged at INFO and WARN; log: $log"; }
+    [[ ${#info_before} -lt ${#warn_before} ]] \
+        || { failed=1; echo "    WARN not after INFO; log: $log"; }
+    if [[ $failed -eq 0 ]]; then test_pass; else test_fail "per-hold wait window mishandled"; fi
+}
+
+interactive_setup() {
+    reset_mocks
+    _mock_snaps=("tank/data@snap1" "tank/data@snap2")
+    install_gated_hold_mock "$_mock_holds_file.never"
+    rm -f "$_mock_holds_file.never"
+    install_short_timer
+    pgrep() { return 1; }
+    zpool() { echo "  scan: none requested"; }
+    _zfslock_is_interactive() { true; }
+    ask_line() { printf '%s' "$1"; printf -v "$2" '%s' "$ZFSHOLD_TEST_CHOICE"; }
+    export ZFSHOLD_RESOLVE_AFTER_SECONDS=1
+}
+
+test_interactive_wait_then_the_hold_lands() {
+    test_start "interactive: Wait keeps checking and a landed hold succeeds"
+    interactive_setup
+    export ZFSHOLD_TEST_CHOICE=W
+    # The hold lands one prompt in: the operator is waiting, the transfer
+    # ends.
+    (
+        command sleep 0.6
+        touch "$_mock_holds_file.never"
+    ) &
+    zfshold keep tank/data snap > "$_mock_holds_file.out" 2>&1
+    local rc=$?
+    wait
+    unset ZFSHOLD_RESOLVE_AFTER_SECONDS ZFSHOLD_TEST_CHOICE
+    local out
+    out=$(cat "$_mock_holds_file.out")
+    local failed=0
+    [[ $rc -eq 0 ]] || { failed=1; echo "    rc=$rc"; }
+    [[ "$out" == *"STALL: A hold on 'tank/data@snap1' has not completed after"* ]] \
+        || { failed=1; echo "    no STALL block; output: $out"; }
+    [[ "$out" == *"Choice [W/S/A]"* ]] || { failed=1; echo "    no choice"; }
+    [[ "$out" == *"Hold process: PID"* ]] || { failed=1; echo "    findings missing"; }
+    [[ "$out" == *"Waiting for the hold"* ]] || { failed=1; echo "    wait not acknowledged"; }
+    [[ "$(_mock_hold_tags tank/data@snap1)" == "keep " ]] \
+        || { failed=1; echo "    hold not applied"; }
+    if [[ $failed -eq 0 ]]; then test_pass; else test_fail "interactive wait mishandled"; fi
+}
+
+# The prompt answers a test feeds it, in order; one per ask.
+_zfshold_test_answers=()
+_zfshold_test_asked=0
+install_answered_prompt() {
+    _zfshold_test_answers=("$@")
+    _zfshold_test_asked=0
+    ask_line() {
+        printf '%s' "$1"
+        printf -v "$2" '%s' "${_zfshold_test_answers[$_zfshold_test_asked]:-}"
+        _zfshold_test_asked=$((_zfshold_test_asked + 1))
+    }
+}
+
+test_interactive_unrecognized_answer_asks_again() {
+    test_start "interactive: an answer that is not W, S or A asks again"
+    interactive_setup
+    install_answered_prompt x A
+    zfshold keep tank/data snap > "$_mock_holds_file.out" 2>&1
+    local rc=$?
+    unset ZFSHOLD_RESOLVE_AFTER_SECONDS
+    local out
+    out=$(cat "$_mock_holds_file.out")
+    local failed=0
+    [[ $rc -eq 1 ]] || { failed=1; echo "    rc=$rc (the second answer aborts)"; }
+    [[ "$out" == *"Invalid choice. Please enter W, S or A."* ]] \
+        || { failed=1; echo "    no complaint; output: $out"; }
+    [[ "$_zfshold_test_asked" -eq 2 ]] \
+        || { failed=1; echo "    asked $_zfshold_test_asked times, not twice"; }
+    [[ "$out" != *"Waiting for the hold"* ]] \
+        || { failed=1; echo "    the bad answer was taken as Wait; output: $out"; }
+    if [[ $failed -eq 0 ]]; then test_pass; else test_fail "unrecognized answer mishandled"; fi
+}
+
+test_interactive_skip_continues_and_fails_the_call() {
+    test_start "interactive: Skip leaves that hold unapplied, continues, and fails the call"
+    interactive_setup
+    export ZFSHOLD_TEST_CHOICE=S
+    zfshold keep tank/data snap > /dev/null 2>&1
+    local rc=$?
+    unset ZFSHOLD_RESOLVE_AFTER_SECONDS ZFSHOLD_TEST_CHOICE
+    local log
+    log=$(cat "$(get_test_log_file)")
+    local failed=0 expected
+    [[ $rc -eq 1 ]] || { failed=1; echo "    rc=$rc (a skipped hold fails the call)"; }
+    expected="WARN: Stopped waiting for hold keep on tank/data@snap1 after 1s"
+    [[ "$log" == *"$expected"* ]] || { failed=1; echo "    skip not logged; log: $log"; }
+    [[ "$log" == *"FATAL: Aborting hold operation"* ]] \
+        && { failed=1; echo "    skip aborted the operation"; }
+    if [[ $failed -eq 0 ]]; then test_pass; else test_fail "interactive skip mishandled"; fi
+}
+
+test_interactive_abort_stops_the_whole_operation() {
+    test_start "interactive: Abort ends the operation at once"
+    interactive_setup
+    export ZFSHOLD_TEST_CHOICE=A
+    zfshold keep tank/data snap > /dev/null 2>&1
+    local rc=$?
+    unset ZFSHOLD_RESOLVE_AFTER_SECONDS ZFSHOLD_TEST_CHOICE
+    local log
+    log=$(cat "$(get_test_log_file)")
+    local failed=0
+    [[ $rc -eq 1 ]] || { failed=1; echo "    rc=$rc"; }
+    [[ "$log" == *"WARN: Abort chosen while waiting for hold keep on tank/data@snap1"* ]] \
+        || { failed=1; echo "    abort not logged; log: $log"; }
+    [[ "$log" == *"FATAL: Aborting hold operation on tank/data"* ]] \
+        || { failed=1; echo "    operation did not abort"; }
+    if [[ $failed -eq 0 ]]; then test_pass; else test_fail "interactive abort mishandled"; fi
+}
+
 # =============================================================================
 # Run
 # =============================================================================
@@ -175,5 +544,15 @@ test_nested_dataset_duplicate_from_parent_subtree_hold
 test_real_hold_failure_is_loud
 test_no_matching_snapshots_returns_zero
 test_missing_pattern_argument_is_rejected
+test_fast_hold_is_silent
+test_blockers_name_transfers_scans_and_else_the_hold
+test_headless_aborts_at_the_threshold_naming_the_transfer
+test_headless_waits_then_the_hold_lands
+test_headless_wait_expires_with_warn_then_fatal
+test_headless_wait_is_counted_from_the_first_resolve
+test_interactive_wait_then_the_hold_lands
+test_interactive_unrecognized_answer_asks_again
+test_interactive_skip_continues_and_fails_the_call
+test_interactive_abort_stops_the_whole_operation
 
 test_summary

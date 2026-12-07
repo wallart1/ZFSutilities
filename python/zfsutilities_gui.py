@@ -7,9 +7,11 @@ A GTK3 frontend for ZFS backup, snapshot, and retention operations.
 
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
+import time
 from typing import ClassVar
 
 
@@ -45,6 +47,7 @@ _script_dir = os.path.dirname(os.path.abspath(__file__))
 if _script_dir not in sys.path:
     sys.path.insert(0, _script_dir)
 
+import process_control
 from action_dispatch import ACTION_HANDLERS, PAGE_SPECS
 from app_context import AppContext
 from backup_page import create_backup_page
@@ -57,6 +60,7 @@ from config_core import (
 )
 from cron_manager import converge_scheduler_files
 from dashboard_page import (
+    _cancel_task,
     _collect_running_tasks,
     _get_host_version,
     _get_peer_host,
@@ -76,6 +80,7 @@ from gui_helpers import (
     confirm_and_minimize_width,
     create_info_panel,
     create_menu_bar,
+    dimmed_modal,
     get_log_font_controller,
     run_dialog,
 )
@@ -99,6 +104,10 @@ from schedule_page import create_schedule_page, refresh_schedule_page
 
 # Pool Registry refresh interval while the Pools tab is visible (seconds).
 POOLS_REFRESH_SECONDS = 30
+
+# How often the quit wait lists the running tasks again while it waits for
+# them to end (seconds).  GUI runners are asked on every pass of that loop.
+_QUIT_TASK_COLLECT_SECONDS = 1.0
 
 # Numbered operator questions ("INFO: [Input 4][Prune] Remove this
 # snapshot? [y/N]:") — matched anywhere in the message so the file:line
@@ -925,6 +934,97 @@ class ZFSUtilitiesWindow(Gtk.ApplicationWindow):
 
         return abortable
 
+    def _gui_runners(self):
+        """Return every GUI runner that may hold a step: the page runners
+        plus the live dataset-action runners."""
+        runners = [
+            getattr(self, name, None)
+            for name in ("backup_runner", "offsite_runner", "restore_runner", "retention_runner")
+        ]
+        tracker = getattr(self, "dataset_actions", None)
+        if tracker is not None:
+            runners.extend(runner for _action_id, runner in tracker.running_entries())
+        return [runner for runner in runners if runner is not None]
+
+    def _abortable_tasks_active(self):
+        """True while a task the quit aborts still runs or is still stopping."""
+        if self._collect_abortable_tasks():
+            return True
+        return self._runners_stopping(self._gui_runners())
+
+    @staticmethod
+    def _runners_stopping(runners):
+        """True while one of *runners* still waits for its step to end.
+
+        A runner being stopped has cleared its running flag already, but its
+        step's processes may be ending still.
+        """
+        return any(getattr(runner, "_stop_pgid", None) is not None for runner in runners)
+
+    def _stop_abortable_tasks(self):
+        """Stop every task a confirmed quit aborts, then wait a bounded time.
+
+        Each task takes the Dashboard's own cancel path, so a GUI run gets
+        its cancelled trailer, history row and notification.  A step slow to
+        stop gets at most the shared stop bound; what outlives it is ended
+        by force so the quit dialog's word holds.
+        """
+        runners = self._gui_runners()
+        tasks = self._collect_abortable_tasks()
+        if not tasks and not self._runners_stopping(runners):
+            return
+        log_msg("INFO: Stopping running tasks before quit")
+        for task in tasks:
+            _cancel_task(self, task.get("task_key", ""))
+        if self._abortable_tasks_active():
+            self._wait_for_tasks_to_stop()
+        # A profile or scheduled task is ended by its own runner, which
+        # escalates to SIGKILL on the same bounds; only a GUI runner's step
+        # is killed from here, through its process handle.
+        self._force_stop_leftovers(runners)
+
+    def _wait_for_tasks_to_stop(self):
+        """Keep the GUI responsive until the stopped tasks end or the bound."""
+        # Imported here: main imports this module lazily the other way round.
+        import main
+
+        wait = main._show_wait_dialog("Please wait: stopping running tasks...")
+        with dimmed_modal(wait):
+            try:
+                deadline = time.monotonic() + process_control.BOUND_SECONDS
+                # The GUI runners are asked on every pass, an attribute read
+                # each.  Collecting tasks reads the process table, so it
+                # runs once a second at most.
+                tasks_left = self._collect_abortable_tasks()
+                next_collect = time.monotonic() + _QUIT_TASK_COLLECT_SECONDS
+                while tasks_left or self._runners_stopping(self._gui_runners()):
+                    now = time.monotonic()
+                    if now >= deadline:
+                        break
+                    main._pump_events_for(0.05)
+                    if now >= next_collect:
+                        tasks_left = self._collect_abortable_tasks()
+                        next_collect = now + _QUIT_TASK_COLLECT_SECONDS
+            finally:
+                wait.destroy()
+
+    def _force_stop_leftovers(self, runners):
+        """Kill the step of any runner still holding one after the wait."""
+        for runner in runners:
+            process = getattr(runner, "process", None)
+            if process is None or process.poll() is not None:
+                continue
+            pgid = process_control.step_group_id(process.pid)
+            try:
+                if pgid is None:
+                    process.kill()
+                else:
+                    process_control.signal_group(pgid, signal.SIGKILL)
+            except OSError as exc:
+                log_msg(f"WARN: Could not end {runner.label} on quit: {exc}")
+                continue
+            log_msg(f"WARN: {runner.label} ended by force on quit; its log has no ending")
+
     def _dirty_page_titles(self):
         """Return sidebar titles of pages that report unsaved changes."""
         title_by_name = {name: title for name, title, _builder in PAGE_BUILDERS}
@@ -969,7 +1069,14 @@ class ZFSUtilitiesWindow(Gtk.ApplicationWindow):
 
     def _on_delete_event(self, _widget, _event):
         """Block window close if the user cancels the confirmation dialog."""
-        return not self._confirm_terminate()
+        return not self._confirm_and_stop()
+
+    def _confirm_and_stop(self):
+        """Confirm the quit; on a yes, stop the tasks it aborts first."""
+        if not self._confirm_terminate():
+            return False
+        self._stop_abortable_tasks()
+        return True
 
     def _on_main_destroy(self, _widget):
         """Clean up pop-out window, log timers, and held prompts on close."""
@@ -997,7 +1104,7 @@ class ZFSUtilitiesWindow(Gtk.ApplicationWindow):
 
     def on_quit(self, widget):
         """Handle quit menu item."""
-        if self._confirm_terminate():
+        if self._confirm_and_stop():
             self.get_application().quit()
 
     def on_minimize_width(self, _widget):

@@ -304,13 +304,13 @@ load_recorded_grants_map() {
         case "${rec[0]:-}" in
             ACLREC)
                 [[ "${rec[1]:-}" == iqn.* && "${rec[2]:-}" == iqn.* ]] || continue
-                _grants_map_acl["${rec[1]}|${rec[2]}"]=1
+                _grants_map_acl["${rec[1]:-}|${rec[2]:-}"]=1
                 ;;
             GRANT)
                 [[ "${rec[1]:-}" == iqn.* && "${rec[2]:-}" == iqn.* ]] || continue
                 [[ "${rec[3]:-}" != *[!0-9]* && -n "${rec[3]:-}" ]] || continue
                 [[ "${rec[4]:-}" != *[!0-9]* && -n "${rec[4]:-}" ]] || continue
-                _grants_map_tp["${rec[1]}|${rec[2]}|${rec[3]}"]="${rec[4]}"
+                _grants_map_tp["${rec[1]:-}|${rec[2]:-}|${rec[3]:-}"]="${rec[4]:-}"
                 ;;
         esac
     done < <(python3 - "$map_file" << 'PYEOF' 2>/dev/null
@@ -1144,7 +1144,7 @@ detect_pool_identity() {
     while IFS= read -r name; do
         read -ra words <<< "$name"
         [[ ${#words[@]} -gt 0 ]] || continue
-        case "${words[0]}" in
+        case "${words[0]:-}" in
             pool:)
                 if [[ -n "$cpool" ]]; then
                     cands+=("${cpool}|${cand_id}|${zvol_leaf}")
@@ -1154,7 +1154,7 @@ detect_pool_identity() {
                 zvol_leaf=false
                 ;;
             id:)
-                [[ -n "${words[1]:-}" ]] && cand_id="${words[1]}"
+                [[ -n "${words[1]:-}" ]] && cand_id="${words[1]:-}"
                 ;;
             *)
                 for word in "${words[@]}"; do

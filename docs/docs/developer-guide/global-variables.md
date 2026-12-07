@@ -26,6 +26,7 @@ Within a single script, conventions:
 | `$skipbusy`     | `'Y'` / `'N'` | `'Y'` in [zfsretain](../commands-and-modules/modules.md#zfsretain), `'N'` in direct `delsnap` | When `'Y'`, a `zfs destroy` failure (e.g. snapshot is busy or held) is logged as `WARN` and the script continues. When `'N'`, the failure is fatal. In both cases the [busy resolver](../commands-and-modules/modules.md#zfs-diagnose-busy) runs first: findings are printed, a human-present session is offered a guided remedy, and a resolved holder is retried once |
 | `$busyassist`   | `'N'` / unset | unset                                                                                          | When `'N'`, forces [zfs-diagnose-busy](../commands-and-modules/modules.md#zfs-diagnose-busy) into report-only mode everywhere (the automatic default for unattended runs such as cron backups and batch `ssh`). Unset, the guided remedy is offered whenever a terminal or the GUI input-hold panel can answer |
 | `$ZFSUTILITIES_HEADLESS` | `'Y'` / unset | unset | When `'Y'`, [zfslockmanager](../commands-and-modules/modules.md#zfslockmanager) never prompts on a lock conflict, even on a terminal: it aborts, or first waits when `$ZFSLOCK_HEADLESS_WAIT_SECONDS` is set. The profile runner sets it for every bash step it invokes. Unset, a conflict prompts whenever stdin is a terminal, which includes jobs run from the GUI |
+| `$ZFSLOCK_CALLER` | job name / unset | unset | Job name recorded as `caller` in every dataset lock the process takes ([Lock Caller](lock-manager.md#lock-caller)). The profile runner sets it to the profile name and the GUI job runner to the job's name, for the steps they invoke. Unset, a lock records only its script |
 
 ## Dataset and Snapshot Selection
 
@@ -112,5 +113,6 @@ scripts use the lowercase names.
 | Variable                | Set by     | Purpose                                                                                                      |
 | ----------------------- | ---------- | ------------------------------------------------------------------------------------------------------------ |
 | `$mydir`                | `bashinit` | Directory of the currently-running script. Used by `find_zfsutility_script` and `source_helper` to locate sibling scripts and libraries |
+| `$PATHS_LIB`            | `bashinit` | Path of `paths.sh`, resolved on every `bashinit` call and not only the first: a shell that sources `bashinit` again from another installation directory gets that directory's library. A value the environment or the caller supplied is an explicit choice, and is kept |
 | `$ZFSCONFIG_PATH`       | caller env | Override the JSON config path (`/var/lib/zfsutilities/config.json` by default). Useful for testing             |
 | `$ZFSCONFIG_LEGACY_DIR` | caller env | Directory searched for legacy `zfsretainpol-*` files when the JSON config has no retention data              |

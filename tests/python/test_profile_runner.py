@@ -8,19 +8,33 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+import uuid
 from contextlib import ExitStack, redirect_stderr
 from datetime import datetime
 from unittest.mock import MagicMock, patch
 
-from test_support import capture_logs, mock_subprocess, temp_config_dir
+import process_control
+from test_support import (
+    capture_logs,
+    kill_marked,
+    marked_pids,
+    mock_subprocess,
+    temp_config_dir,
+)
 
 
 def _mock_popen_process(stdout="", stderr="", rc=0):
     """Return a MagicMock that behaves like Popen with merged stdout/stderr."""
+    # A real pipe, already at EOF: _read_step_output reads the step's output
+    # with timed reads on the file descriptor, as it does for a live step.
+    read_fd, write_fd = os.pipe()
+    os.write(write_fd, ((stdout or "") + (stderr or "")).encode())
+    os.close(write_fd)
     proc = MagicMock()
-    proc.stdout = io.StringIO((stdout or "") + (stderr or ""))
+    proc.stdout = os.fdopen(read_fd, "r")
     proc.wait.return_value = rc
     return proc
 
@@ -144,6 +158,121 @@ class TestDetectOffsitePool(unittest.TestCase):
             )
             pool = offsite_runner.detect_offsite_pool(["z40tb"])
         self.assertIsNone(pool)
+
+
+class TestCancelStopsStep(unittest.TestCase):
+    """The SIGTERM handler ends the step and every process it started.
+
+    Each test runs a real step whose members block without sleeping and
+    carry a unique argv marker, so a survivor can be told from every other
+    process on the host.
+    """
+
+    WAIT_SECONDS = 10.0
+    PIPELINE = "exec -a {m}-send tail -f {b} | exec -a {m}-pace cat | exec -a {m}-recv cat"
+
+    def setUp(self):
+        names = ("_cancel_requested", "_cancel_at", "_kill_sent", "_current_step_process")
+        saved = {name: getattr(profile_runner, name) for name in names}
+
+        def _restore():
+            # Each module attribute returns to the value it had, whatever
+            # that was (the step process is None outside a run, not False).
+            for name, value in saved.items():
+                setattr(profile_runner, name, value)
+
+        self.addCleanup(_restore)
+        self._reset_cancel_state()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.blocker = os.path.join(tmp.name, "blocker")
+        open(self.blocker, "w").close()
+        self.marker = f"zfsu-headless-{uuid.uuid4().hex}"
+        self.addCleanup(kill_marked, self.marker)
+        self.logs = io.StringIO()
+        stderr = patch("sys.stderr", new=self.logs)
+        stderr.start()
+        self.addCleanup(stderr.stop)
+
+    def _reset_cancel_state(self):
+        profile_runner._cancel_requested = False
+        profile_runner._cancel_at = None
+        profile_runner._kill_sent = False
+        profile_runner._current_step_process = None
+
+    def _script(self, template=None):
+        return (template or self.PIPELINE).format(m=self.marker, b=self.blocker)
+
+    def _run_in_thread(self, step):
+        """Start _run_command off-thread; return (thread, result box)."""
+        box = {}
+
+        def target():
+            try:
+                box["rc"] = profile_runner._run_command(step, session_log_file=None)
+            except BaseException as exc:  # surfaced by the test
+                box["error"] = exc
+
+        thread = threading.Thread(target=target, daemon=True)
+        thread.start()
+        return thread, box
+
+    def _wait_for(self, condition, what):
+        deadline = time.monotonic() + self.WAIT_SECONDS
+        while time.monotonic() < deadline and not condition():
+            time.sleep(0.01)
+        if not condition():
+            self.fail(f"{what}: did not happen within {self.WAIT_SECONDS:g}s")
+
+    def _cancel_when_running(self, script):
+        """Run *script* as a step and request the cancel once it is live."""
+        thread, box = self._run_in_thread(BashStep(["bash", "-c", script], "step"))
+        self._wait_for(lambda: len(marked_pids(self.marker)) >= 3, "the pipeline to start")
+        profile_runner._handle_cancel_signal(signal.SIGTERM, None)
+        return thread, box
+
+    def test_cancel_ends_the_step_and_its_whole_pipeline(self):
+        thread, box = self._cancel_when_running(self._script())
+        thread.join(self.WAIT_SECONDS)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(marked_pids(self.marker), [])
+        self.assertIsNotNone(box.get("rc"))
+        self.assertNotIn("error", box)
+
+    def test_member_ignoring_sigterm_is_killed_at_the_kill_bound(self):
+        stubborn = "trap '' TERM; exec -a {m} tail -f {b}"
+        thread, box = self._run_in_thread(BashStep(["bash", "-c", self._script(stubborn)], "step"))
+        self._wait_for(lambda: len(marked_pids(self.marker)) >= 1, "the step to start")
+        with patch.object(process_control, "KILL_AFTER_SECONDS", 0.0):
+            profile_runner._handle_cancel_signal(signal.SIGTERM, None)
+            thread.join(self.WAIT_SECONDS)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(marked_pids(self.marker), [])
+        self.assertNotEqual(box.get("rc"), 0)
+        self.assertNotIn("error", box)
+
+    def test_survivors_outliving_the_bound_end_the_run(self):
+        """Processes that outlive the bound are named, and the run moves on."""
+        thread, box = self._run_in_thread(BashStep(["bash", "-c", self._script()], "step"))
+        self._wait_for(lambda: len(marked_pids(self.marker)) >= 3, "the pipeline to start")
+        # No signal reaches the group: it stands in for one stuck in the
+        # kernel, and the real member listing is what gets reported.
+        with (
+            patch.object(process_control, "signal_group", return_value=True),
+            patch.object(process_control, "KILL_AFTER_SECONDS", 0.0),
+            patch.object(process_control, "BOUND_SECONDS", 0.0),
+        ):
+            profile_runner._handle_cancel_signal(signal.SIGTERM, None)
+            thread.join(self.WAIT_SECONDS)
+            kill_warning = process_control.kill_warning(profile_runner.get_log_hostname())
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(box.get("rc"), profile_runner.PROFILE_CANCELLED_RC)
+        self.assertNotIn("error", box)
+        output = self.logs.getvalue()
+        host = profile_runner.get_log_hostname()
+        self.assertIn(kill_warning, output)
+        self.assertIn(f"WARN: Step processes still stopping on {host} after 0s:", output)
+        self.assertIn("WARN: Step cancelled with processes still running; moving on", output)
 
 
 class TestRunBackupProfile(unittest.TestCase):
@@ -1770,6 +1899,28 @@ class TestRunStepList(unittest.TestCase):
         call_kwargs = mock_popen.call_args[1]
         self.assertEqual(call_kwargs["env"]["ZFSLOCK_HEADLESS_WAIT_SECONDS"], "123")
 
+    def test_run_command_names_the_profile_as_the_lock_caller(self):
+        """Steps take their dataset locks in the profile's name."""
+        with patch.object(profile_runner, "_lock_caller", "root-backup-dailybackup"):
+            with patch("profile_runner.subprocess.Popen") as mock_popen:
+                mock_popen.return_value = _mock_popen_process(rc=0)
+                profile_runner._run_command(BashStep(["echo", "hello"], "Say hello"))
+        call_kwargs = mock_popen.call_args[1]
+        self.assertEqual(call_kwargs["env"]["ZFSLOCK_CALLER"], "root-backup-dailybackup")
+
+    def test_run_command_sends_no_caller_outside_a_profile_run(self):
+        """Without a run in progress no caller reaches the step environment."""
+        with (
+            patch.object(profile_runner, "_lock_caller", None),
+            patch.dict(os.environ),
+            patch("profile_runner.subprocess.Popen") as mock_popen,
+        ):
+            os.environ.pop("ZFSLOCK_CALLER", None)
+            mock_popen.return_value = _mock_popen_process(rc=0)
+            profile_runner._run_command(BashStep(["echo", "hello"], "Say hello"))
+        call_kwargs = mock_popen.call_args[1]
+        self.assertNotIn("ZFSLOCK_CALLER", call_kwargs["env"])
+
     def test_run_command_streams_merged_stdout_stderr(self):
         """_run_command merges stdout/stderr and writes each line in order."""
         with patch("profile_runner.subprocess.Popen") as mock_popen:
@@ -2129,6 +2280,25 @@ class TestMainHistoryEntry(unittest.TestCase):
         mock_add.assert_called_once()
         entry = mock_add.call_args[0][0]
         self.assertNotIn("log_file", entry)
+
+    def test_main_names_the_profile_as_the_lock_caller_of_its_steps(self):
+        """Every step a profile run spawns takes its locks in the profile's name."""
+        self.addCleanup(setattr, profile_runner, "_lock_caller", None)
+        seen_env = {}
+
+        def run_steps(profile, config, parent_dir, session_log_file=None):
+            with patch("profile_runner.subprocess.Popen") as mock_popen:
+                mock_popen.return_value = _mock_popen_process(rc=0)
+                profile_runner._run_command(BashStep(["echo", "hello"], "Say hello"))
+            seen_env.update(mock_popen.call_args[1]["env"])
+            return 0
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self._run_main(
+                tmpdir,
+                patch("profile_runner.run_backup_profile", side_effect=run_steps),
+            )
+        self.assertEqual(seen_env.get("ZFSLOCK_CALLER"), "Daily")
 
 
 class TestMainEarlyLogging(unittest.TestCase):

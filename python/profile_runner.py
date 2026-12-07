@@ -5,10 +5,12 @@ Usage:
     python3 profile_runner.py run <profile_name>
 """
 
+import codecs
 import fcntl
 import json
 import os
 import re
+import selectors
 import shlex
 import signal
 import subprocess
@@ -24,6 +26,7 @@ _script_dir = os.path.dirname(os.path.abspath(__file__))
 if _script_dir not in sys.path:
     sys.path.insert(0, _script_dir)
 
+import process_control
 import session_log
 from backup_history import _parse_human_size, add_history_entry, build_entry
 from command_builders import (
@@ -108,19 +111,115 @@ _cancel_requested = False
 # pipeline children together.
 _current_step_process = None
 
+# Job name recorded as the caller of every dataset lock this run's steps
+# take (ZFSLOCK_CALLER), so a held or blocking lock names the profile
+# instead of the helper script that happened to take it. main() sets it
+# once the profile is loaded; None outside a run.
+_lock_caller = None
+
+# When the cancel's SIGTERM went out (None until then), and whether its
+# SIGKILL has followed.  _read_step_output watches the step from there.
+_cancel_at = None
+_kill_sent = False
+
+# Regex: \r\n|\r|\n
+# Purpose: Split step output into lines at any terminator, so each pv
+#          carriage-return update is one line, as text-mode iteration had it.
+# Group: none
+# Example: "a\r\nb\rc" -> ["a", "b", "c"]
+_LINE_END_RE = re.compile(r"\r\n|\r|\n")
+
 
 def _handle_cancel_signal(signum, frame):
     """SIGTERM/SIGINT: request cancellation and stop the in-flight step."""
-    global _cancel_requested
+    global _cancel_requested, _cancel_at, _kill_sent
     _cancel_requested = True
+    _cancel_at = time.monotonic()
+    _kill_sent = False
     process = _current_step_process
     if process is not None:
         try:
             # The child is a session/group leader (start_new_session), so
             # its pid names the whole pipeline (bash + rsync/tee/zfs).
-            os.killpg(process.pid, signal.SIGTERM)
+            process_control.signal_group(process.pid, signal.SIGTERM)
         except OSError:
             pass
+
+
+def _read_step_output(process, step, session_log_file):
+    """Relay a step's merged output until its pipe ends; bound a cancel's wait.
+
+    Return the step's exit code and its rsync lines, or None for the code
+    when processes outlived the stop bound.  Their pipe would never reach
+    EOF, so the run reports them and lets them go instead of hanging.
+
+    The pipe ends only when every process holding it has exited, so a plain
+    read waits for a stuck zfs as long as the kernel does.  Each read is
+    timed instead: after a cancel, the step's process group is checked on
+    every wake-up, SIGKILL follows an ignored SIGTERM, and the run moves on
+    at the bound.
+    """
+    global _kill_sent
+    host = get_log_hostname()
+    step_lines = [] if step.is_rsync else None
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    pending = ""
+    fd = process.stdout.fileno()
+    os.set_blocking(fd, False)
+
+    def emit(line):
+        global _last_log_size_check
+        # Deliberate passthrough: the profile's step output goes to this
+        # process's stderr, where the caller's pipe reads it.
+        print(line, file=sys.stderr)
+        if step.is_rsync:
+            step_lines.append(line)
+        # pv progress lines update the GUI status bar via stderr but are
+        # not written to the session log, avoiding one line per second in
+        # the log file.
+        if not _PV_RATE_RE.search(line):
+            session_log.write_raw_line(session_log_file, line)
+            _, _last_log_size_check = session_log.maybe_truncate_session_log(
+                session_log_file,
+                _last_log_size_check,
+                interval=_PROFILE_LOG_SIZE_CHECK_INTERVAL,
+            )
+
+    with selectors.DefaultSelector() as readable:
+        readable.register(process.stdout, selectors.EVENT_READ)
+        while True:
+            if _cancel_at is not None:
+                elapsed = time.monotonic() - _cancel_at
+                members = process_control.group_members(process.pid)
+                if members and elapsed >= process_control.KILL_AFTER_SECONDS and not _kill_sent:
+                    _kill_sent = True
+                    log_msg(process_control.kill_warning(host))
+                    try:
+                        process_control.signal_group(process.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                if members and elapsed >= process_control.BOUND_SECONDS:
+                    for line in process_control.survivor_warnings(host, members):
+                        log_msg(line)
+                    return None, step_lines
+            if not readable.select(0.25):
+                continue
+            try:
+                data = os.read(fd, 65536)
+            except BlockingIOError:
+                continue
+            except OSError:
+                break
+            if not data:
+                break
+            lines = _LINE_END_RE.split(pending + decoder.decode(data))
+            pending = lines.pop()
+            for line in lines:
+                emit(line)
+    tail = pending + decoder.decode(b"", final=True)
+    if tail:
+        emit(tail)
+    return process.wait(), step_lines
 
 
 def _install_cancel_handlers():
@@ -347,7 +446,7 @@ _REMOTE_RSYNC_LOG_PATH = paths.get_rsync_pull_log_path()
 
 
 def _run_command(step, session_log_file=None):
-    global _last_log_size_check, _current_step_process
+    global _current_step_process
     if step.pre_callback is not None:
         try:
             step.pre_callback()
@@ -359,6 +458,8 @@ def _run_command(step, session_log_file=None):
         env = os.environ.copy()
         env["ZFSUTILITIES_HEADLESS"] = "Y"
         env["ZFSLOCK_HEADLESS_WAIT_SECONDS"] = str(HEADLESS_LOCK_WAIT_SECONDS)
+        if _lock_caller:
+            env["ZFSLOCK_CALLER"] = _lock_caller
         if session_log_file:
             env["ZFSUTILITIES_LOG_FILE"] = session_log_file
             env["ZFSUTILITIES_LOG_INHERIT"] = "Y"
@@ -375,26 +476,11 @@ def _run_command(step, session_log_file=None):
             _current_step_process = process
             # Collect merged stdout/stderr for rsync steps so we can diagnose
             # common failure modes (e.g., rc=24 "vanished source files").
-            step_lines = [] if step.is_rsync else None
-            try:
-                with process.stdout:
-                    for line in process.stdout:
-                        line = line.rstrip("\n")
-                        print(line, file=sys.stderr)
-                        if step.is_rsync:
-                            step_lines.append(line)
-                        # pv progress lines update the GUI status bar via stderr
-                        # but are not written to the session log, avoiding one
-                        # line per second in the log file.
-                        if not _PV_RATE_RE.search(line):
-                            session_log.write_raw_line(session_log_file, line)
-                            _, _last_log_size_check = session_log.maybe_truncate_session_log(
-                                session_log_file,
-                                _last_log_size_check,
-                                interval=_PROFILE_LOG_SIZE_CHECK_INTERVAL,
-                            )
-            finally:
-                returncode = process.wait()
+            with process.stdout:
+                returncode, step_lines = _read_step_output(process, step, session_log_file)
+            if returncode is None:
+                log_msg("WARN: Step cancelled with processes still running; moving on")
+                return PROFILE_CANCELLED_RC
             if returncode != 0:
                 if _cancel_requested:
                     log_msg(f"WARN: Step terminated by cancellation (rc={returncode})")
@@ -1099,12 +1185,15 @@ def main():
     profile = load_profile(profile_name)
     tab_type = profile.get("tab_type", "backup") if profile else "backup"
 
-    global _session_log_file, _session_start_time, _last_log_size_check
+    global _session_log_file, _session_start_time, _last_log_size_check, _lock_caller
     # Reset the session log global so a patched/failed log creation does not
     # inherit a stale path from a previous invocation (e.g., in tests).
     _session_log_file = None
     _session_start_time = time.time()
     _last_log_size_check = time.time()
+    # Every lock this run's steps take names the profile (a missing profile
+    # runs no steps, so the name is harmless there).
+    _lock_caller = profile_name
     # Converge the scheduler drop-ins before the run proper: a pre-fence
     # cron line (no FROM_CRON marker) would otherwise keep flooding the
     # cron log for this run and every later one.  Placed ahead of the

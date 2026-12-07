@@ -5,6 +5,8 @@ import io
 import json
 import os
 import re
+import signal
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -509,7 +511,16 @@ class _MockPopen:
 
     def __init__(self, completed):
         self._completed = completed
-        self.stdout = io.StringIO(completed.stdout or "")
+        # A real pipe holding the output, already at EOF: runners read a
+        # step's output with timed reads on the descriptor, as they do for a
+        # live step, which an in-memory string cannot stand in for. The
+        # runner closes it when it is done with the step (profile_runner
+        # enters `with process.stdout:`); a mock whose runner did not is
+        # closed together with the mock, when it is collected.
+        read_fd, write_fd = os.pipe()
+        os.write(write_fd, (completed.stdout or "").encode())
+        os.close(write_fd)
+        self.stdout = os.fdopen(read_fd, "r")
         self.returncode = None
 
     def wait(self):
@@ -556,6 +567,56 @@ def capture_stderr():
         yield buf
     finally:
         sys.stderr = old
+
+
+# ---------------------------------------------------------------------------
+# Real processes, for the suites that stop step processes
+# ---------------------------------------------------------------------------
+
+
+def reaped_pid():
+    """Return a pid no live process holds: one just spawned and reaped."""
+    child = subprocess.Popen([sys.executable, "-c", "pass"])
+    pid = child.pid
+    child.wait()
+    return pid
+
+
+def marked_pids(marker):
+    """Pids whose command line carries *marker* (this process left out)."""
+    pids = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit() or int(entry) == os.getpid():
+            continue
+        try:
+            with open(f"/proc/{entry}/cmdline", "rb") as fh:
+                cmdline = fh.read()
+        except OSError:
+            continue
+        if marker.encode() in cmdline:
+            pids.append(int(entry))
+    return pids
+
+
+def marked_names(marker):
+    """Process names (/proc/<pid>/comm) of the processes carrying *marker*."""
+    names = set()
+    for pid in marked_pids(marker):
+        try:
+            with open(f"/proc/{pid}/comm") as fh:
+                names.add(fh.read().strip())
+        except OSError:
+            continue
+    return names
+
+
+def kill_marked(marker):
+    """SIGKILL whatever still carries *marker*: the tests' safety net."""
+    for pid in marked_pids(marker):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
 
 
 # ---------------------------------------------------------------------------

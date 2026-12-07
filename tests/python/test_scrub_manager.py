@@ -986,6 +986,24 @@ class TestScrubEventLog(unittest.TestCase):
         q.tick({"tank": sm.ScrubInfo(state=sm.ScrubState.FINISHED)})
         self.assertIn("INFO: Scrub finished on 'tank'", self._log_text())
 
+    def test_debug_and_verb_lines_stay_out(self):
+        """Only INFO and above reach the event log, through both writers.
+
+        Regression: every backup step's DEBUG "not pausing" lines landed in
+        the event log and re-dated it, so the Logs page showed a scrub log
+        stamped today whose entries the default viewer level never shows.
+        """
+        sm.log_msg("DEBUG: Scrub on 'tank' is finished; not pausing")
+        sm.log_msg("VERB: Paused pools: tank")
+        sm.log_msg("INFO: Scrubs resumed: tank")
+        sm._emit(sm._base_log_msg, "DEBUG: Emitted debug line")
+        sm._emit(sm._base_log_msg, "WARN: Emitted warning line")
+        text = self._log_text()
+        self.assertNotIn("DEBUG:", text)
+        self.assertNotIn("VERB:", text)
+        self.assertIn("INFO: Scrubs resumed: tank", text)
+        self.assertIn("WARN: Emitted warning line", text)
+
     def test_tick_active_none_logs_finished(self):
         """Active pool whose scrub vanished without a record logs 'finished'."""
         q = sm.ScrubQueue(target=1)

@@ -13,6 +13,10 @@ read-layer, dev-host sudo, ITF guest).
 Usage:
     python3 tests/integrated/e2e/payload-e2e-driver.py \
         [--scenarios offsite-,backup-] [--timeout 300] [--list]
+
+Exit status: 0 only when every selected scenario ran and passed; 1 when
+one failed or could not run (a skip); 2 when this context cannot run the
+matrix at all.
 """
 
 from __future__ import annotations
@@ -51,7 +55,7 @@ def main(argv=None):
 
     if args.list:
         for name, _fn, level, engine in e2e.SCENARIOS:
-            print(f"{level:8s} {engine:3s} {name}")
+            print(f"{level:8s} {engine:6s} {name}")
         return 0
 
     prefixes = tuple(p for p in args.scenarios.split(",") if p) or None
@@ -68,19 +72,32 @@ def main(argv=None):
         )
         return 2
 
-    results, failed = e2e.run_matrix(
-        lambda engine: e2e.PtyExecutor(timeout=args.timeout, input_hold=(engine == "gui")),
-        prefixes=prefixes,
-    )
+    def executor_for(engine):
+        # "runner": the GUI's own BackupRunner, for the cancel scenarios.
+        if engine == "runner":
+            return e2e.RunnerExecutor(timeout=args.timeout)
+        return e2e.PtyExecutor(timeout=args.timeout, input_hold=(engine == "gui"))
+
+    results, failed = e2e.run_matrix(executor_for, prefixes=prefixes)
 
     print()
     print("=" * 60)
-    passed = sum(1 for _n, ok, _d in results if ok)
-    print(f"payload e2e: {passed} passed, {len(failed)} failed, {len(results)} total")
+    passed = sum(1 for _n, ok, _d in results if ok is True)
+    skipped = sum(1 for _n, ok, _d in results if ok is None)
+    # A skipped scenario is neither passed nor failed; the line says so
+    # when there is one, so the three counts always add up to the total.
+    suffix = f" ({skipped} skipped)" if skipped else ""
+    print(f"payload e2e: {passed} passed, {len(failed)} failed, {len(results)} total{suffix}")
     if failed:
         print("failed scenarios: " + ", ".join(failed))
+    if skipped:
+        print("skipped scenarios: " + ", ".join(n for n, ok, _d in results if ok is None))
     print("=" * 60)
-    return 1 if failed else 0
+    # A scenario that could not run is no pass. This driver runs where
+    # datasets may be mutated, the one context every scenario is written
+    # for: a skip there leaves part of the matrix unexercised, and the
+    # journeys that read this exit code must not go green on it.
+    return 1 if failed or skipped else 0
 
 
 if __name__ == "__main__":

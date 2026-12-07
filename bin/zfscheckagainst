@@ -92,50 +92,61 @@ function checkagainst {
     # (bin/bashinit), which owns the marker-name list.
     _ca_marker() {
         local _dir="${ZFSUTILITIES_CHECKAGAINST_MARKER_DIR:-}"
-        # Without the run dir there is nowhere root-owned to keep a marker;
-        # the caller then reports on every pass rather than once.
+        # Without a directory this user can write (the variable unset, or a
+        # run dir belonging to another user) there is nowhere root-owned to
+        # keep a marker: print nothing and let rc 1 tell the caller to
+        # report on every pass rather than once.
         [[ -n "$_dir" ]] || return 1
         mkdir -p "$_dir" 2>/dev/null || true
+        [[ -d "$_dir" && -w "$_dir" ]] || return 1
         printf '%s/%s.%s\n' "$_dir" "$1" "$PPID"
+    }
+    # _ca_first_time <marker name> <key> — true when <key> has not been seen
+    # this run under print-once marker <marker name> (a file of keys, keyed
+    # on the caller's $PPID), and record it. Without a marker directory
+    # every pass is the first.
+    _ca_first_time() {
+        local _marker
+        _marker=$(_ca_marker "$1") || _marker=""
+        [[ -n "$_marker" ]] || return 0
+        if grep -qFx "$2" "$_marker" 2>/dev/null; then
+            return 1
+        fi
+        { printf '%s\n' "$2" >> "$_marker"; } 2>/dev/null
+        return 0
     }
     # Log an absent counterpart dataset (its pool is online but the dataset
     # does not exist) once per run at INFO, then at VERB - keyed on the
     # caller's $PPID like the no-eligible-entry table-dump marker.
     _ca_log_absent() {
-        local _ds="$1" _marker
-        _marker=$(_ca_marker caabsentprinted)
-        if grep -qFx "$_ds" "$_marker" 2>/dev/null; then
-            log_verb "Counterpart dataset $_ds absent - no chain through this fss row."
-        else
-            printf '%s\n' "$_ds" >> "$_marker" 2>/dev/null
+        local _ds="$1"
+        if _ca_first_time caabsentprinted "$_ds"; then
             log_msg "INFO: Counterpart dataset $_ds absent - no chain through this fss row."
+        else
+            log_verb "Counterpart dataset $_ds absent - no chain through this fss row."
         fi
     }
     # Log the rc-5 no-eligible-entry WARN once per dataset per run, then at
     # VERB - same $PPID-keyed marker pattern as _ca_log_absent, so a prune
     # over many snapshots of one uncovered dataset does not repeat it.
     _ca_log_noentry() {
-        local _snap="$1" _ds="${1%%@*}" _marker
-        _marker=$(_ca_marker canoentryprinted)
-        if grep -qFx "$_ds" "$_marker" 2>/dev/null; then
-            log_verb "No eligible entries in the checkagainst array for $_snap."
-        else
-            printf '%s\n' "$_ds" >> "$_marker" 2>/dev/null
+        local _snap="$1" _ds="${1%%@*}"
+        if _ca_first_time canoentryprinted "$_ds"; then
             log_msg "WARN: No eligible entries in the checkagainst array for $_snap."
+        else
+            log_verb "No eligible entries in the checkagainst array for $_snap."
         fi
     }
     # Log the rc-4 all-counterparts-absent INFO once per dataset per run,
     # then at VERB - same $PPID-keyed marker pattern, so a bulk cleanup of
     # one uncovered dataset's snapshots does not repeat it per snapshot.
     _ca_log_all_absent() {
-        local _snap="$1" _counterparts="$2" _ds="${1%%@*}" _marker
-        _marker=$(_ca_marker caallabsentprinted)
-        if grep -qFx "$_ds" "$_marker" 2>/dev/null; then
-            log_verb "All matched counterparts absent for $_snap" \
+        local _snap="$1" _counterparts="$2" _ds="${1%%@*}"
+        if _ca_first_time caallabsentprinted "$_ds"; then
+            log_msg "INFO: All matched counterparts absent for $_snap" \
                 "($_counterparts) - nothing to protect."
         else
-            printf '%s\n' "$_ds" >> "$_marker" 2>/dev/null
-            log_msg "INFO: All matched counterparts absent for $_snap" \
+            log_verb "All matched counterparts absent for $_snap" \
                 "($_counterparts) - nothing to protect."
         fi
     }
@@ -506,9 +517,13 @@ function checkagainst {
         fi
         _ca_log_noentry "$snaptocheck"
         local _table_marker
-        _table_marker=$(_ca_marker fssalreadyprinted)
-        if [[ ! -f "$_table_marker" ]]; then
-            : > "$_table_marker"
+        _table_marker=$(_ca_marker fssalreadyprinted) || _table_marker=""
+        # Without a marker directory nothing remembers the last pass, so the
+        # table prints on every one.
+        if [[ -z "$_table_marker" || ! -f "$_table_marker" ]]; then
+            if [[ -n "$_table_marker" ]]; then
+                : > "$_table_marker"
+            fi
             echo 'Source root            Destination root       Label'
             for fullfs in "${fss[@]}"; do
                 echo "$fullfs"

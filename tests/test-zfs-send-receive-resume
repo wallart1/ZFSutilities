@@ -275,6 +275,9 @@ test_valid_token_is_resumed_and_then_caught_up() {
     assert_contains "$log" "Found resume token for pool/dest/data"
     # The engine logs the exact send options before the resumed transfer.
     assert_contains "$log" "zfs send -t token-1"
+    # The resumed receive is resumable again: an interrupted resume must
+    # keep its partial dataset, which only -s guarantees.
+    assert_contains "$log" "zfs receive -u -s pool/dest/data"
     # After the resumed receive completes, the reprocessed dataset must skip
     # the destructive full copy (the lineage gate) — not loop on the token
     # and not re-copy.

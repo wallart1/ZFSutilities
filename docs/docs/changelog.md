@@ -1,5 +1,140 @@
 # Changelog
 
+## 0.145.3
+
+*Released 2026-12-06*
+
+### Fixed
+
+- **A lock one node forwards to the other stays held (F-056).** In a
+  two-node install, a dataset lock the compute node forwarded to the
+  storage node was released the moment it was taken. The hold ran
+  through `ssh -n`, which closes the session's input at once, and the
+  storage node's agent read that as the end of the hold. It had been so
+  since the forwarding arrived in 0.87.0. The hold now runs over a
+  session of its own whose input stays open for as long as the
+  lock-taking process lives, so a forwarded lock ends only with a
+  release or with that process. While it holds, the storage node's agent
+  writes a keepalive line, every `ZFSLOCK_REMOTE_HOLD_KEEPALIVE`
+  seconds (30 by default): a session that is gone ends the hold instead
+  of waiting forever. A release can no longer fail a script that runs
+  under `set -euo pipefail`.
+
+- **A lock reaches the other node at all (F-057).** The lock manager
+  could not read the pool map in the form the installer writes it
+  (`declare -A POOL_TARGET=( ... )`), so the map stayed empty and every
+  lock was taken on the local node. No job on one node ever saw a job's
+  lock on the other. Both forms of the map are read now, and a reload of
+  `node.conf` reflects the file. Jobs on the two nodes therefore block
+  each other on datasets of the mapped pools from this release on.
+
+- **A cancelled transfer stops with its cancel.** A step is a shell plus
+  every process the shell started, a `zfs send`, pacer and
+  `zfs receive` pipeline included. A cancel or a quit used to end the
+  shell alone, and the pipeline ran on with no owner and no dataset
+  lock: a cancelled offsite receive kept writing to the production
+  storage node for more than two hours. Each step now runs as its own
+  process group and a cancel signals the whole group, under a bounded
+  wait. SIGKILL follows a group still alive after ten seconds. Each
+  process still alive after fifteen is named in a WARN with its state
+  and kernel wait, and the run ends.
+
+- **Quitting the GUI stops what its dialog promises.** The quit dialog
+  says "Running tasks will be aborted", but quitting only closed the
+  window. A confirmed quit now cancels every abortable task through the
+  Dashboard's own cancel path, waits for them under a **Please wait**
+  dialog that dims the other windows, and kills by force a step that
+  outlives the wait.
+
+- **A cancel that lands between two steps runs no after-step
+  callback.** The callback belonged to a step that never started.
+
+- **A resumed transfer keeps its progress when it is cancelled again
+  (F-055).** A receive resumed from a resume token dropped the resumable
+  flag, so a second interruption destroyed the partial dataset and the
+  next run started that dataset over.
+
+- **Two jobs can share a property-manifest store (F-058).** The job that
+  mounted the store unmounted it at its end with no lock, and took it
+  away from a second job between that job's check and its write. The
+  dataset then restored with an older generation's properties, or none.
+  Every read, write and unmount of the store now happens under the
+  store's write lock. An operator who skips the store's lock at the
+  prompt is told apart from a lock conflict in the log.
+
+- **`list-vm-disks` finishes its two-node report.** The report ended
+  with `fields[6]: unbound variable` at the first LUN whose zvol is
+  neither a clone nor cloned from, which is every VM disk of a
+  production pool. A record's last column is empty in that case, and
+  `read -a` drops a trailing empty field. Every column is read in
+  defaulting form now, in this script and wherever else the pattern
+  occurred.
+
+- **The optional VM-config mirror keeps its copy.** The
+  `pve-guest-config-mirror` unit of the installation guide removed the
+  mirrored files before it copied, so a run that fired while
+  `pve-cluster` was restarting left the mirror empty, and an empty
+  mirror read as "no VMs". The documented command now builds each copy
+  in a staging directory and replaces the mirror only after every
+  config was copied. A unit installed from the earlier text needs the
+  new command applied by hand.
+
+### Added
+
+- **A lock names the job it was taken for.** A lock record carries a
+  `caller` beside the script that holds it: the profile run or the GUI
+  job. The Dashboard's **Active Locks** table has a **Held by** column,
+  `zfslockctl list` and `status` show the caller, and so do the
+  conflict prompt and the headless conflict log lines. A script run on
+  its own records its script alone.
+
+- **A hold that stalls is named and resolved.** A `zfs hold` can sit for
+  minutes inside the kernel while another transfer or a scrub loads the
+  pool. After `ZFSHOLD_RESOLVE_AFTER_SECONDS` (60 by default), `zfshold`
+  shows what is loading the pool: a running `zfs send` or
+  `zfs receive`, the `scan:` line of `zpool status`, or else the hold
+  process itself with its state and kernel wait. It then resolves the
+  wait the way the lock manager resolves a conflict. On a terminal, a
+  `W` / `S` / `A` prompt. In a headless run, one wait of
+  `ZFSLOCK_HEADLESS_WAIT_SECONDS`, then an abort.
+
+- **The archive rate prompt takes Enter.** `archive-vm` and
+  `unarchive-vm` prompt for a transfer rate limit. Enter accepts the
+  saved rate, or unlimited when none is saved. `none` runs unlimited and
+  clears the saved rate. A typed rate runs at that rate and is saved as
+  typed.
+
+- **Lint is a CI job.** `.github/workflows/tests.yml` runs
+  `ruff check .`, `ruff format --check .` and the ShellCheck command of
+  the coding policies on every push and pull request. `ruff` is declared
+  in `requirements-dev.txt` and pinned exactly, so CI judges a change by
+  the same format rules as the machine that wrote it.
+
+- **Two integrated journeys.** `j27-test-gate-in-guest` runs the whole
+  test suite in a disposable guest, as root with the test pools, on the
+  current tree and then on a pristine clone after the packaged install.
+  `j30-two-node-forwarded-lock` proves a forwarded lock between two
+  guests: taken through the installed product, read held on the storage
+  guest, refused to a second ask, and free after a release that leaves
+  nothing behind.
+
+### Changed
+
+- **A skipped scenario fails the end-to-end driver (test
+  framework).** `payload-e2e-driver.py` records a scenario that could
+  not run as skipped, names it in its summary, and exits 1. The journeys
+  that read its exit code no longer go green with part of the matrix
+  unexercised.
+
+- **A bash suite can state its own time budget (test framework).** A
+  `# test-budget: <n>s` header line states the budget, with its reason
+  beside it. The harness lists non-soak suites over their budget at the
+  end of a run, as a report that never fails the run.
+
+- **The strict-mode suite guards one more pattern (test framework).** A
+  bare indexed read of an array a bash file fills with `read -a` fails
+  the suite.
+
 ## 0.145.2
 
 *Released 2026-12-01*

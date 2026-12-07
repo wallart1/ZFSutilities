@@ -13,7 +13,12 @@ on the development machine:
 - runs the ZFSutilities installer;
 - drives day-to-day workflows and tests for outcomes in the guest.
 
-Unit-style test suites are deliberately **not** run in the guests.
+The journeys drive the *ZFSutilities experience*; the unit-style suites
+have their own homes — the development host and CI — and no journey
+replays them for their own sake. The one exception is the test environment
+itself. When it is under test — a dependency floor, the test runner's
+version — the j27 journey replays the full gate in a guest; see
+[Test gate in a guest (j27)](#test-gate-in-a-guest-j27).
 
 ```
 dev (itf orchestrator)
@@ -249,6 +254,96 @@ The tree's sizes and the legs' timing are environment knobs
 (`ITF_J26_*`, defaults in the journey file). Lower them for a quick smoke
 pass; the defaults match the production tree's order of magnitude.
 
+## Test gate in a guest (j27)
+
+The **j27-test-gate-in-guest** journey replays CI's test job on a real
+system. It exists to test the test environment itself: a dependency floor
+in `requirements-dev.txt`, or the version of the test runner.
+
+CI proves the suites on a fresh runner. There pip takes the newest release
+a floor allows, and every suite that needs root or the test pools skips.
+The journey covers what that leaves open, on the storage baseline (Debian
+13, real root, the three test pools), in two legs on one clone.
+
+### The upgrade path (leg U)
+
+A raised floor changes nothing on a fresh install. It changes one thing on
+a developer machine that had pytest before the installer ran: pip must
+replace the older copy. The installer's own comment names the trap — a
+distro package carries no RECORD file, so pip cannot uninstall it.
+
+- **Premise.** The journey installs the packaged `python3-pytest` first.
+- **Comparison.** It reads the pytest floor from the staged
+  `requirements-dev.txt` and the packaged version from the guest.
+- **Unexercised case.** A packaged pytest that already satisfies the floor
+  leaves the upgrade a SKIP. The install still runs and must succeed.
+- **Evidence.** The install log is an artifact whichever way it goes. A
+  failure is recorded, not hidden, and the journey goes on to the gate.
+
+### The gate (leg G)
+
+Between the legs the guest rolls back to the `pools-created` checkpoint,
+so the gate starts from the pristine clone. CI's job then runs step for
+step:
+
+- `share/dev/install-test-deps.sh`, the single source of truth for the
+  pip manifest;
+- the `bashinit` link in the home directory;
+- the documentation site build;
+- `tests/run-tests` under xvfb, its full console output fetched back as an
+  artifact;
+- the documentation-integrity suite.
+
+After the install, the journey checks what resolved:
+
+- each floored requirement sits at or above the floor the staged manifest
+  states;
+- which pytest copy is in use is reported, not judged: pip leaves a distro
+  copy in place whenever it already satisfies the floor;
+- every requirement of the three floored packages is satisfied, walked by
+  the probe itself (a system-wide `pip check` would also judge distro
+  packages);
+- the GTK3-Agg backend loads against the system PyGObject.
+
+After the gate, the journey reports the pytest removal warnings
+(`PytestRemovedIn…` names breakage scheduled for a future pytest) and
+refuses any `test-e2e-*` dataset left in the pools.
+
+### Choosing the legs and reading a failure
+
+`ITF_J27_LEGS` selects the legs as a comma list: `upgrade`, `gate`, or
+both (the default; upgrade always runs first). The gate runs in leg G;
+with `upgrade` alone it runs there instead. `ITF_J27_LEGS=upgrade` is
+the control shape. When leg U fails, rerun that leg alone against another
+set of floors — the published ones, for example:
+
+```bash
+ITF_J27_LEGS=upgrade tests/integrated/itf journey run j27-test-gate-in-guest --rerun
+```
+
+- **The control passes.** The failure belongs to the floors under test.
+- **The control fails too.** The failure predates them; record it in
+  `PREEXISTING.md`.
+
+Every long guest command runs under a step cap, so a hang fails its step
+instead of the journey. The gate's cap is three times CI's job timeout: as
+root in the guest the bash layer alone runs for about half an hour, and the
+root-gated suites CI skips run here too. A test that runs past five minutes
+dumps its stacks into the gate log, so a stall names itself.
+
+### What the as-root gate shows
+
+The gate as root with pools is a context none of its usual homes covers.
+It shows two things they cannot:
+
+- **Three payload scenarios fail on this baseline**, whatever the pytest
+  version: `restore-manifest-replay`, `restore-receive-encrypted`, and
+  `holds-roundtrip`.
+- **A few tests presume their usual home**: a non-root runner, or a git
+  checkout (the dev tarball carries no `.git`).
+
+Each is recorded in `PREEXISTING.md`.
+
 ## GUI payload e2e matrix
 
 The GUI does its work by building bash payloads (`python/offsite_runner.py`,
@@ -265,7 +360,7 @@ instead of hand smoke tests. The scenarios live once in
   protocol, rc propagation) and the dry-run payload scenarios run for
   real; mutating scenarios skip with a stated reason. Entry point:
   `share/dev/run-e2e-container`.
-- **Dev host under sudo** The (`tests/python/test_offsite_e2e.py`,
+- **Dev host under sudo** (`tests/python/test_offsite_e2e.py`,
   `tests/python/test_backup_payload_e2e.py`): the full matrix against the
   host's zfstest1/2/3 pools, run as root by the operator. Scenario scripts create
   and destroy only `test-e2e-*` datasets inside those pools and verify they
@@ -281,7 +376,13 @@ instead of hand smoke tests. The scenarios live once in
   storage baseline only: every payload step reads the installed product's
   `node.conf`, and the other baseline templates carry no install.  A
   `--template` value that names one of them is refused by name before
-  anything is cloned.
+  anything is cloned.  Cancel scenarios run on a third scenario engine,
+  `runner`: the GUI's own `BackupRunner` in the guest, since only it can
+  take a GUI cancel. A scenario that cannot run there, because the
+  template lacks the GLib binding, is recorded as skipped and named in the
+  driver's summary, and it fails the run: the driver exits `1` on a skip,
+  because it runs where every scenario can, and a journey that reads only
+  the exit code must not go green with part of the matrix unexercised.
 
 Scenario levels are declared per scenario (`none` / `read` /
 `mutation`) together with an engine mode:

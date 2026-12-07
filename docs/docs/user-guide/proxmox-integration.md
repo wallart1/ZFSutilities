@@ -580,10 +580,12 @@ finish the removal, and exits non-zero.
 
 Both `archive-vm` and `unarchive-vm` can be run on either node — storage-side
 work executes on the storage host and compute-side work on the compute host,
-with no round-trip bounce. Each run prompts for a transfer rate limit (a
-rate value such as `100M`; empty means unlimited, and the answer becomes the
-saved default), so archiving or restoring a large disk cannot starve the
-storage host's other workloads. Re-running either script is safe: archive
+with no round-trip bounce. Each run prompts for a transfer rate limit, so
+archiving or restoring a large disk cannot starve the storage host's other
+workloads. The prompt says what Enter gives: the saved rate, or unlimited
+when no rate is saved. Type a rate such as `100M` to run at that rate, or
+`none` to run with no limit. Every answer becomes the saved default, and
+`none` removes a saved rate. Re-running either script is safe: archive
 disks that already passed verification are skipped, an interrupted run's
 unverified leftovers are removed and re-made, and a restore that already
 completed reports so and exits without touching anything.

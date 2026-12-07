@@ -2724,9 +2724,15 @@ class TestCancelTask(unittest.TestCase):
         mock_kill.assert_called_once_with(12345, dp.signal.SIGTERM)
 
     def test_cancel_unknown_key(self):
+        # An unknown key signals nothing, and the log names the key.
         app = MagicMock()
-        dp._cancel_task(app, "unknown:thing")
-        # Should not raise; just log a warning
+        with (
+            patch("dashboard_page.os.kill") as mock_kill,
+            capture_logs() as logs,
+        ):
+            dp._cancel_task(app, "unknown:thing")
+        mock_kill.assert_not_called()
+        self.assertIn("WARN: Unknown task key: unknown:thing", "|".join(logs))
 
     def test_cancel_dataset_runner(self):
         app = MagicMock()
@@ -3824,6 +3830,50 @@ class TestRefreshActiveLocksSection(unittest.TestCase):
             ],
         )
 
+    def test_held_by_shows_the_caller_a_lock_records(self):
+        """A profile-run or GUI-job lock names the job, not the helper script."""
+        with mock_gtk() as gtk_mock, patch.object(dp, "Gtk", gtk_mock):
+            app = MagicMock()
+            store = MagicMock()
+            app.dashboard_locks_store = store
+            locks = [
+                {
+                    "dataset": "tank/data",
+                    "type": "w",
+                    "pid": 4321,
+                    "script": "zfs-send-receive",
+                    "caller": "root-backup-dailybackup",
+                    "host": "storage1",
+                    "acquired": "2026-06-01T12:00:00",
+                    "description": "send-receive source: tank/data -> backup/tank/data",
+                }
+            ]
+            dp._refresh_active_locks_section(app, locks)
+
+        appended = store.append.call_args[0][0]
+        self.assertEqual(appended[3], "root-backup-dailybackup")
+
+    def test_held_by_falls_back_to_the_script_without_a_caller(self):
+        """An empty caller (a script run on its own) leaves the script showing."""
+        lock = {
+            "dataset": "tank/data",
+            "type": "x",
+            "pid": 555,
+            "script": "zfsdailybackup",
+            "caller": "",
+            "host": "storage1",
+            "acquired": "2026-06-01T12:00:00",
+            "description": "destroy dataset tank/data",
+        }
+        with mock_gtk() as gtk_mock, patch.object(dp, "Gtk", gtk_mock):
+            app = MagicMock()
+            store = MagicMock()
+            app.dashboard_locks_store = store
+            dp._refresh_active_locks_section(app, [lock])
+
+        appended = store.append.call_args[0][0]
+        self.assertEqual(appended[3], "zfsdailybackup")
+
 
 class TestGatherDashboardData(unittest.TestCase):
     """_gather_dashboard_data includes active locks and other dashboard state."""
@@ -4023,7 +4073,15 @@ class TestCreateDashboardPage(unittest.TestCase):
         app = self._create_app()
         self._run_create(app, label_factory=fake_label)
 
-        for title in ("Dataset", "Type", "PID", "Script", "Host", "Acquired", "Description"):
+        for title in (
+            "Dataset",
+            "Type",
+            "PID",
+            "Held by",
+            "Host",
+            "Acquired",
+            "Description",
+        ):
             headers_for_title = labels_by_text.get(title, [])
             self.assertTrue(headers_for_title, f"Expected a {title} header label")
             for lbl in headers_for_title:
@@ -4040,6 +4098,11 @@ class TestCreateDashboardPage(unittest.TestCase):
         self.assertIn(
             "when the lock was taken",
             labels_by_text["Acquired"][0].set_tooltip_text.call_args.args[0].lower(),
+        )
+        # The retitled column explains that a row names a job or a script.
+        self.assertIn(
+            "the profile, gui job, or script that holds the lock",
+            labels_by_text["Held by"][0].set_tooltip_text.call_args.args[0].lower(),
         )
 
     def test_refresh_and_threshold_spinbuttons_carry_tooltips(self):

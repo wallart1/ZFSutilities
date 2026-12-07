@@ -30,7 +30,7 @@ load_helper_from_run_tests() {
 
 for helper in detect_gi detect_pv detect_zfs detect_root detect_test_pools \
               load_requirements_manifest missing_requirements pytest_jobs_auto \
-              is_skipped_soak; do
+              is_skipped_soak suite_budget; do
     load_helper_from_run_tests "$helper"
 done
 
@@ -612,6 +612,36 @@ test_run_python_tests_help_prints_wrapper_usage() {
     fi
 }
 
+test_suite_budget_stated_in_the_suite_header() {
+    test_start "suite_budget reads a suite's stated budget and defaults to 5"
+    local tmpdir
+    tmpdir=$(mktemp -d)
+    printf '#!/usr/bin/bash\n# test-budget: 30s\n' > "$tmpdir/test-fixture-stated"
+    printf '#!/usr/bin/bash\n# test-budget: 12\n' > "$tmpdir/test-fixture-bare"
+    printf '#!/usr/bin/bash\n# test-budget: 30s   # why\n' > "$tmpdir/test-fixture-why"
+    printf '#!/usr/bin/bash\n# no budget here\n' > "$tmpdir/test-fixture-plain"
+    local got failed=0
+    # run-tests resolves a suite under its own directory (tests/), which is
+    # not this suite's $mydir (the repository root): point the function at
+    # the fixture directory for each call.
+    got=$(mydir="$tmpdir" suite_budget test-fixture-stated)
+    [[ "$got" == "30" ]] || { failed=1; echo "    stated with s: got '$got'"; }
+    got=$(mydir="$tmpdir" suite_budget test-fixture-bare)
+    [[ "$got" == "12" ]] || { failed=1; echo "    stated bare: got '$got'"; }
+    got=$(mydir="$tmpdir" suite_budget test-fixture-why)
+    [[ "$got" == "30" ]] || { failed=1; echo "    stated with a reason: got '$got'"; }
+    got=$(mydir="$tmpdir" suite_budget test-fixture-plain)
+    [[ "$got" == "5" ]] || { failed=1; echo "    default: got '$got'"; }
+    got=$(mydir="$tmpdir" suite_budget test-fixture-missing)
+    [[ "$got" == "5" ]] || { failed=1; echo "    missing suite: got '$got'"; }
+    # The same from a strict shell: no stated budget is the default, never
+    # a failed command.
+    got=$(set -euo pipefail; mydir="$tmpdir" suite_budget test-fixture-missing)
+    [[ "$got" == "5" ]] || { failed=1; echo "    missing suite, strict: got '$got'"; }
+    rm -rf "$tmpdir"
+    if (( failed )); then test_fail "suite_budget"; else test_pass; fi
+}
+
 test_missing_requirements_with_fabricated_caps
 test_is_skipped_soak_rules
 test_pytest_exit5_with_skips_is_clean
@@ -621,7 +651,9 @@ test_cleanup_completes_when_pytest_dies_under_term
 test_run_tests_help_prints_usage_and_exits_clean
 test_run_tests_h_matches_help
 test_run_tests_help_beats_log_and_runs_nothing
+
 test_run_python_tests_help_prints_wrapper_usage
 
+test_suite_budget_stated_in_the_suite_header
 test_summary
 teardown_test_env

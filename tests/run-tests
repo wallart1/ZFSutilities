@@ -11,7 +11,8 @@
 # Bash suites run in parallel by default; each suite is self-contained (mocked
 # zfs/zpool, own tmp state), so the default job count is one below nproc to
 # leave a core for the system. Per-suite wall times are always recorded; the
-# slowest list and the 5s soft-budget warning section print at the end.
+# slowest list and the soft-budget warning section (5s unless a suite states
+# its budget with a `# test-budget: <n>s` header line) print at the end.
 #
 # Python suites execute via pytest (python3 -m pytest tests/python -n N);
 # N is capped by available memory (each xdist worker peaks at ~600-900 MB) —
@@ -768,20 +769,40 @@ echo -e "  Passed:  ${GREEN}$total_passed${NC}"
 # Timing report: over-budget warning and --slowest
 # ---------------------------------------------------------------------------
 
+# Stated time budget of a bash suite, in seconds: 5 unless the suite
+# states its own in its header, on one line, with the reason beside it:
+#     # test-budget: 30s
+suite_budget() {
+    local suite="$1" stated
+    # Regex (grep -E, one header line): ^# *test-budget: *[0-9]+s? *(#.*)?$
+    # Purpose: The line that states the budget — the keyword, the number,
+    #          an optional "s", and an optional trailing comment holding
+    #          the reason.
+    # Example: "# test-budget: 30s   # why" -> match
+    #          "# test-budget: 12" -> match; "# test-budget: 30 s" -> no match
+    # A suite with no such line, or no suite at all, yields nothing from the
+    # pipeline: a strict caller then gets the default, not a failed command.
+    stated=$(grep -m1 -E '^# *test-budget: *[0-9]+s? *(#.*)?$' "$mydir/$suite" 2>/dev/null \
+        | grep -oE '[0-9]+' | head -n 1 || true)
+    echo "${stated:-5}"
+}
+
 # Soft budget (warning only, never a failure): non-soak bash suites taking
-# more than 5s are listed so slow suites get noticed before they pile up.
+# more than their budget are listed so slow suites get noticed before they
+# pile up.
 if [[ -z "$count_mode" ]]; then
 over_budget=()
 for suite_name in "${!suite_duration[@]}"; do
     [[ "$suite_name" == *-soak ]] && continue
     dur="${suite_duration[$suite_name]}"
-    if awk -v d="$dur" 'BEGIN{exit !(d > 5.0)}'; then
+    budget=$(suite_budget "$suite_name")
+    if awk -v d="$dur" -v b="$budget" 'BEGIN{exit !(d > b)}'; then
         over_budget+=("$dur $suite_name")
     fi
 done
 if [[ ${#over_budget[@]} -gt 0 ]]; then
     echo ""
-    echo -e "${YELLOW}Over budget (> 5s, non-soak suites):${NC}"
+    echo -e "${YELLOW}Over budget (non-soak suites; 5s unless the suite states one):${NC}"
     while IFS= read -r line; do
         dur="${line%% *}"
         suite_name="${line#* }"

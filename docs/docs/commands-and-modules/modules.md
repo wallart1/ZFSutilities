@@ -637,6 +637,7 @@ fails a transfer.
 | Function                          | Purpose                                                              |
 | --------------------------------- | -------------------------------------------------------------------- |
 | `archive_dev_wait(<dev>)`         | Bounded wait for a `/dev/zvol` node to settle (udev).                |
+| `archive_ask_rate()`              | Prompt for this run's transfer rate limit and set `$transfer_rate_limit`. Enter accepts the saved default (the `archive_rate_limit` rate, or unlimited); `none`/`unlimited` runs unlimited; every answer becomes the saved default and unlimited removes the key. Returns 1 on an invalid answer, a failed read, or a failed save (callers exit). |
 | `archive_pv_args([<total>])`      | Build the display-only pv option array from `$archive_progress_mode`; empty = no stage. |
 | `archive_copy_devices(<src>, <dst>, <var>, [<total>])` | Device copy that hashes the source in flight (`tee`→fifo→background `sha256sum`); stores the digest in `<var>`; pacer-read or plain-dd reader; optional `<total>` arms the progress display; failures are SIGPIPE-contained by pipefail. |
 | `archive_hash_verify(<src>, <dst>, <expected>, [<total>])` | Read back the destination and compare its sha256 against the in-flight source hash; FATAL on mismatch; optional `<total>` arms the progress display. |
@@ -722,6 +723,14 @@ GUI restore payload, and `zfsrestoresendstream`'s `.props` siblings). The
 transfer streams stay property-less (`-cw`) by design — the manifest is the
 only property carrier.
 
+The store is one small dataset per backup root
+(`<destfs>/<source pool>/zfsutilities-manifests`), mounted only while a job
+reads or writes it. Its mount is shared: a job that finds the store mounted
+uses it and leaves it to the job that mounted it. Every read, every write
+and every unmount of the store therefore happens under the store's write
+lock — the lock discipline of every other mutation — so one job's unmount
+can never take the mount away from another job mid-write or mid-read.
+
 ```bash
 source_helper property-manifest-lib.sh
 ```
@@ -735,19 +744,20 @@ source_helper property-manifest-lib.sh
 | `propmanifest_escape <dataset>`                                      | `/` → `%2F` escaping for manifest file names                                                                                                                                               |
 | `propmanifest_ensure_dataset <manifest-ds>`                          | Create the manifest dataset once per run (`zfs create -pu -o readonly=off` — protection flags are never inherited); a refusal WARNs and latches a run-level skip (fail open)                                                                       |
 | `propmanifest_props <fs>`                                            | Sorted `property=value` lines of `zfs get -s local all` minus the exclusion set (user properties ride free); rc 1 only when the `zfs get` itself fails                                     |
-| `propmanifest_mount <manifest-ds>`                                   | Mount-on-demand; sets `$_propmanifest_mnt` (empty on failure); arms the EXIT-trap unmount backstop when it mounts                                                                        |
+| `propmanifest_mount <manifest-ds>`                                   | Mount-on-demand; sets `$_propmanifest_mnt` (empty on failure); arms the EXIT-trap unmount backstop when it mounts. The caller holds the store's write lock and keeps it while it uses the mount |
 | `propmanifest_snapshot <manifest-ds> <snapname>`                     | Idempotent snapshot of the manifest dataset under the same generation snapname — snapshot retention prunes it in lockstep (pool-mode cleanup enumerates the store; the GUI backup prune step names it explicitly)                                                                 |
 | `propmanifest_prune_files <manifest-ds>`                             | Delete manifest files whose generation snapshot no longer exists on the store (a file outliving its snapshot is dead weight — replay's fallback only ever wants the newest file); runs under the caller's write lock, mounted/unmounted via the lib's bookkeeping. Dry-run aware; WARN-only |
 | `propmanifest_capture <fs> <destfs> <snapname>`                      | The whole capture under a write lock on the manifest dataset: ensure → clear an inherited `readonly` guard → mount → write (tmp+rename, sha256 header, WARN names the reason on failure) → lockstep snapshot. Dry-run aware; every failure WARNs and returns 0     |
-| `propmanifest_finish`                                                | Unmount the manifest dataset when this library mounted it (EXIT trap covers abnormal ends)                                                                                                 |
+| `propmanifest_finish [nowait]`                                       | Put away the store this library mounted, under the store's write lock (a refused lock leaves the mount for the EXIT trap); `nowait` is that trap's form — it asks for the lock once and never waits |
 | `propmanifest_store_of <backup-copy-fs>`                             | Derive `<manifest-ds> <lookup-key>` from a backup copy's first two components (the mirrored-chain shape); rc 1 when the name has fewer than two components                               |
 | `propmanifest_store_candidates <backup-copy-fs>`                     | Same derivation as a candidate list, deepest backup-root depth first: the offsite-hop shape (`<offsite>/<root>/<pool>/...`) before the direct backup root; rc 1 when the name has fewer than two components |
 | `propmanifest_newest_file <prefix@>`                                 | Newest manifest file for one dataset by byte order (UTC-canonical generation names sort chronologically); empty when none                                                                 |
 | `propmanifest_parse <file> <expected-ds-or-empty>`                   | Pure parse + verify: header version, dataset field, body sha256. Prints the verified body; rc 0 ok / 1 unreadable / 2 unknown version / 3 dataset mismatch / 4 checksum mismatch          |
 | `propmanifest_apply_body <body> <dest>`                              | `zfs set` per property with per-property skip+WARN; `keylocation=file://…` additionally triggers a best-effort non-interactive `zfs load-key` (other locations are never loaded). `$propmanifest_skip_keylocation='Y'` (set by the GUI restore payload when receiving as encrypted) skips the captured `keylocation` with a WARN — those datasets wear the restore key |
 | `propmanifest_apply_file <file> <dest>`                              | Verify + apply a directly-given manifest file (`.props` siblings) under a write lock on the destination; WARN-only                                        |
-| `propmanifest_switch_mount <manifest-ds>`                            | Replay-side mount helper: unmount a different store this library mounted before mounting the new one (multi-store restores)                                                               |
-| `propmanifest_replay <backup-copy-fs> <dest-fs>`                     | The whole replay under a write lock on the destination: store candidates (deepest existing first) → exact-generation lookup (backup copy's newest snapshot) with newest-available fallback → verify → apply. Dry-run aware; every failure WARNs and returns 0 |
+| `propmanifest_release_other_store <manifest-ds>`                     | Put away the store an earlier use mounted when it is not `<manifest-ds>` (one store stays mounted per process); runs before the new store is locked, so no process holds two store locks   |
+| `propmanifest_replay_from_store <backup-copy-fs> <dest-fs> <manifest-ds> <key>` | One store's lookup and verify under the store's write lock (released before the properties are applied); when that lock could not be had, the lock manager's own code: 1 (the wait was aborted on a conflict) or 2 (the operator chose to skip) |
+| `propmanifest_replay <backup-copy-fs> <dest-fs>`                     | The whole replay under a write lock on the destination: store candidates (deepest existing first) → exact-generation lookup (backup copy's newest snapshot) with newest-available fallback → verify → apply, each store read under the store's own write lock. Dry-run aware; every failure WARNs and returns 0 |
 
 **Globals:** reads the caller's `$dryrun` (dry-run logs and touches
 nothing) and `$zfslock_id` set by the lock manager; latches run state in
@@ -1653,7 +1663,10 @@ zfshold <hold-tag> <dataset> <snapshot-suffix>
 | `$2`     | Dataset (or subtree root)                     |
 | `$3`     | Snapshot suffix to match (the part after `@`) |
 
-**Globals:** none.
+**Globals:** `ZFSHOLD_RESOLVE_AFTER_SECONDS` (optional) — seconds one hold
+may take before the helper handles it like a lock conflict; 60 when unset.
+`ZFSLOCK_WAIT_INTERVAL` and `ZFSLOCK_HEADLESS_WAIT_SECONDS` apply as they do
+to the lock manager (see [Slow holds](../developer-guide/lock-manager.md#slow-holds)).
 
 Holds every matching snapshot in the subtree individually. A tag already
 present on a snapshot is logged at VERB and treated as success — nested
@@ -1661,6 +1674,19 @@ datasets are matched by both their own call and their parent subtree
 call, so duplicates are a designed outcome (the GUI offsite payload calls
 this helper from a strict shell). Any other hold failure is logged at
 WARN and fails the call; a match set with no snapshots returns 0.
+
+A hold can wait for minutes inside the kernel, where no signal reaches
+it. A fast hold costs no extra time. When one hold has not completed after
+`ZFSHOLD_RESOLVE_AFTER_SECONDS`, the helper names what is loading the pool
+and resolves the wait by the lock manager's own rules
+([Slow holds](../developer-guide/lock-manager.md#slow-holds)):
+
+- Interactive: a `STALL:` prompt offers wait, skip this hold, or abort.
+- Non-interactive: the helper waits up to `ZFSLOCK_HEADLESS_WAIT_SECONDS`
+  and then aborts the call.
+
+No lock is involved: the subtree's write lock is acquired, by the usual
+wait-or-resolve path, before the first hold runs.
 
 **Called modules:** none.
 
@@ -1705,11 +1731,15 @@ zfslock_conflict_holder                           # describe the conflicting loc
 | `zfslock_release_all`      | —                                | Release all locks for the current PID     |
 | `zfslock_check`            | `<dataset> <type>`               | Report whether a lock would conflict      |
 | `zfslock_wait_or_resolve`  | `<dataset> <type> [description]` | Acquire a lock or prompt to abort/skip    |
-| `zfslock_conflict_holder`  | —                                | Print the holder of the conflicting lock as `<script> (pid <pid>, since <acquired>)`, or `unknown holder`; reads `$zfslock_conflict_info` |
+| `zfslock_conflict_holder`  | —                                | Print the holder of the conflicting lock as `<name> (pid <pid>, since <acquired>)`, or `unknown holder`; `<name>` is the lock's caller when it records one and its script otherwise; reads `$zfslock_conflict_info` |
 
 A script that refuses on a conflict without prompting calls
 `zfslock_acquire` and, on a `1` return, carries `zfslock_conflict_holder`
 in its `WARN` so the message names the holder.
+
+A lock's `caller` names the job the lock was taken for, supplied by the
+launcher in `ZFSLOCK_CALLER`. See
+[Lock Caller](../developer-guide/lock-manager.md#lock-caller).
 
 Lock types: `r` (shared read), `w` (exclusive write), `x` (exclusive destroy).
 
@@ -1740,7 +1770,7 @@ invoked by the compute node's `zfslockmanager` over SSH. Not intended for direct
 interactive use.
 
 ```text
-zfslockmanager-remote hold <dataset> <type> [description]
+zfslockmanager-remote hold <dataset> <type> [description] [caller]
 zfslockmanager-remote check <dataset> <type>
 zfslockmanager-remote list
 zfslockmanager-remote release <lockfile>
@@ -1749,9 +1779,11 @@ zfslockmanager-remote convert <lockfile> <type> [description]
 ```
 
 - `hold` acquires the lock, prints `LOCKED <lockfile>`, then holds the lock
-  until stdin closes or the process is terminated.
+  until stdin closes or the process is terminated. The optional `[caller]`
+  names the job the lock is taken for, and the lock file records it.
 - `check` returns JSON indicating whether the lock is available.
-- `list` returns a JSON array of active (non-stale) locks.
+- `list` returns a JSON array of active (non-stale) locks. Each object
+  carries `caller` when the lock records one.
 - `release` force-removes a lock file.
 - `cleanup` removes stale locks.
 - `convert` rewrites a lock held by a live agent process to a strictly

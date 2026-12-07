@@ -365,6 +365,17 @@ status only to explain it — the SMART Details warning names the set
 bits ("error-log entries (rc=32)") instead of hiding the report behind
 the nonzero code.
 
+
+## Feeder
+
+A small side process on the compute node that holds the writing end of
+the pipe behind a [hold session](#hold-session). Nothing is ever written
+into that pipe; it only stays open. When the process that took the lock
+ends, for whatever reason, its feeder ends with it, the pipe closes, and
+the storage node's agent releases the lock. Until 0.145.3 the hold ran
+with `ssh -n`, which closed the pipe at once, so a forwarded lock was
+released the moment it was taken.
+
 ## fence
 
 In the iSCSI two-node setup, the fence is the systemd service and timer
@@ -391,6 +402,18 @@ status. A test-harness bug is not a finding: it is fixed directly in
 through a [repair plan](#repair-plan); a UX gap it revealed moves to
 the [requirements register](#requirements-register). **Triage** is the
 act of deciding which state each open finding ends in.
+
+## floor
+
+The lowest version a requirement accepts. `pytest>=7.4` in
+`requirements-dev.txt` has the floor 7.4: pip may install 7.4 or anything
+newer, and on a fresh install it takes the newest release available. A
+raised floor therefore changes nothing on a fresh install. It changes one
+thing on a machine that already holds an older copy — pip must replace
+it, and a distro package sets a trap there (see
+[RECORD file](#record-file)). In this repository Dependabot's pip pull
+requests raise floors (`versioning-strategy: increase` in
+`.github/dependabot.yml`); they do not pin versions.
 
 ## full gate
 
@@ -545,6 +568,15 @@ whether the actions together left the system intact — cross-item
 damage is what it exists to catch. It runs in every world variant and
 its findings fail the run. Related: world variant, function survey.
 
+
+## Hold session
+
+The SSH connection through which the compute node keeps a dataset lock
+on the storage node. The lock agent there holds the lock until the
+connection's input closes, so the connection is the lock's lifetime: a
+release ends the session, and so does the end of the process that took
+the lock. See [Feeder](#feeder) for what keeps it open.
+
 ## IQN
 
 iSCSI Qualified Name — the unique permanent name every iSCSI
@@ -582,6 +614,16 @@ while pending (the read stalls for hours against the dead target), and
 the upgrade path must not write iSCSI state — the pool map stays the
 recovery authority until the key ceremony. j25 exercises the whole
 posture.
+
+
+## Keepalive
+
+A short line (a single dot) that the storage node's lock agent writes at
+a fixed interval, 30 seconds by default, while it holds a lock for the
+compute node through a [hold session](#hold-session). Nothing reads the
+line for content. It proves the session is still there: once the write
+fails, the session is gone, and the agent ends the hold instead of
+waiting forever. `ZFSLOCK_REMOTE_HOLD_KEEPALIVE` sets the interval.
 
 ## Lane
 
@@ -639,6 +681,16 @@ teardown deletes records only together with their guests), "the
 distinction is load-bearing" (ACL entry: mapped-LUN grants vs TPG
 mappings). Spotting one is a wrap-up finding in itself.
 
+## lock caller
+
+The job a [dataset lock](#dataset-lock) was taken for: a profile run, a
+GUI job, or nothing. Every lock file names the code that holds it in its
+`script` field. That name is often the same helper for every job — the
+backups all run `zfs-send-receive` — so a lock also records a `caller`
+when the program that started the holder names the job. The Dashboard's
+**Held by** column shows the caller, and shows the script when the lock
+has none. A script run on its own records its script alone.
+
 ## loginctl
 
 The `loginctl` command queries systemd-logind, the part of the system
@@ -661,6 +713,15 @@ served over iSCSI. **Unmount** on the volume row unmounts every
 partition by device (an exact-layer `umount`, so a foreign mount stacked
 on a partition's mountpoint is never touched) and then detaches the
 loop device.
+
+
+## Lock authority
+
+The node that holds the lock for a dataset. In a two-node install it is
+the storage node for every pool in the [pool map](#pool-map); every
+other dataset, and every dataset on a single-node host, is locked on the
+local host. A job on the compute node asks the lock authority instead of
+taking the lock locally, so a job on either node meets the other's lock.
 
 ## LUN
 
@@ -907,6 +968,29 @@ behaviors the backup engine's design rests on; `probes.tsv` in the run
 report is the recorded outcome. Unrelated to the GUI's guest-filesystem
 probe (the Alignment view's validator, journey j06).
 
+
+## Pool map
+
+The `POOL_TARGET` table in `node.conf`: which pools of a two-node install
+live on the storage node, and under which iSCSI target each appears.
+More than the iSCSI side reads it: the [dataset lock](#dataset-lock)
+manager uses the same table to decide that a dataset of a mapped pool is
+locked on the [lock authority](#lock-authority), the storage node. The
+installer writes the table as a `declare -A` block; a legacy
+one-line-per-pool form is still read. Until 0.145.3 the lock manager
+could not read the block form, so no lock taken on a compute node was
+ever forwarded.
+
+## Process group
+
+A set of processes the kernel treats as one for signalling: a signal sent
+to the group reaches every member. Each GUI step shell starts in a session
+of its own, so the shell and every process it starts — a `zfs send`, pacer,
+`zfs receive` pipeline included — share one group. That is what lets Cancel
+stop a whole transfer with one signal; before steps had their own group, a
+cancel reached the shell alone and the pipeline ran on with no owner. The
+headless profile runner's step works the same way.
+
 ## Product
 
 ZFSutilities itself — the scripts, libraries, and GUI that make up a
@@ -1000,6 +1084,19 @@ the userland and kernel-module versions, because `zfs receive` runs in
 userland while the effect lands in the kernel module — a split stack
 (one half old, one half new) must clear the bar on both sides. See
 `RECEIVE_FAMILY` in `python/zfs_capabilities.py`.
+
+## RECORD file
+
+The list pip writes into a package's `.dist-info` directory, naming every
+file it installed. pip needs it to uninstall or upgrade a package.
+Debian's packaged Python modules ship without one, so pip cannot replace
+them: when a requirement demands a newer version than the distro copy,
+pip reports "RECORD file not found — installed by debian" and aborts the
+whole install. `share/dev/install-test-deps.sh` therefore never asks pip
+to uninstall a distro package: it first reads pip's dry-run report of what
+the manifest would install, lays in pip's own copy of exactly those that
+sit on disk as distro copies, and then installs the manifest. A distro
+copy that already satisfies the manifest stays in use.
 
 ## recurrence fence
 

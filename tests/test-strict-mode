@@ -272,11 +272,98 @@ test_env_knob_reads_are_defaulted() {
     test_pass
 }
 
+test_read_a_fields_are_defaulted() {
+    test_start "fields of an array filled by read -a are read in defaulting form"
+    # `read -a` drops a trailing empty field, so a record whose last column
+    # is empty arrives one field short, and a bare ${arr[N]} of that column
+    # aborts a strict script "unbound variable". Found live: the two-node
+    # report of list-vm-disks could not finish for a LUN with no clone
+    # relationship, on every LUN of the production pools. Fence: in a file
+    # that fills an array with read -a, every indexed read of that array
+    # carries a default. Comment lines are skipped.
+    # Regex: ${<array>[<index>]} whose closing bracket meets the brace
+    #        directly, and $<array>[<digits>]
+    # Purpose: catch a bare indexed read of an array the file fills with
+    #          read -a; an operator between "]" and "}" clears it.
+    # Example: x="${fields[2]}" -> match; x="${fields[2]:-}" -> no match
+    local -a files=()
+    local f violations
+    for f in "$old_mydir"/bin/* "$old_mydir"/lib/*.sh; do
+        [[ -f "$f" ]] || continue
+        [[ $(head -n 1 "$f") == '#!'*python* ]] && continue
+        files+=("$f")
+    done
+    violations=$(
+        for f in "${files[@]}"; do
+            awk '
+                {
+                    text[NR] = $0
+                    if ($0 ~ /^[ \t]*#/) next
+                    if ($0 ~ /[ \t]read[ \t]/) {
+                        n = split($0, tok, /[ \t]+/)
+                        for (i = 1; i < n; i++) {
+                            if (tok[i] ~ /^-[A-Za-z]*a[A-Za-z]*$/) {
+                                name = tok[i + 1]
+                                sub(/[^A-Za-z0-9_].*$/, "", name)
+                                if (name ~ /^[A-Za-z_][A-Za-z0-9_]*$/) arrays[name] = 1
+                                break
+                            }
+                        }
+                    }
+                }
+                END {
+                    for (nr = 1; nr <= NR; nr++) {
+                        s = text[nr]
+                        if (s ~ /^[ \t]*#/) continue
+                        for (name in arrays) {
+                            pat = "${" name "["
+                            rest = s
+                            off = 0
+                            while ((pos = index(rest, pat)) > 0) {
+                                start = off + pos + length(pat)
+                                after = substr(s, start, 1)
+                                if (after != "@" && after != "*") {
+                                    depth = 0
+                                    for (j = start; j <= length(s); j++) {
+                                        ch = substr(s, j, 1)
+                                        if (ch == "[") depth++
+                                        else if (ch == "]") {
+                                            if (depth == 0) break
+                                            depth--
+                                        }
+                                    }
+                                    if (j <= length(s) && substr(s, j + 1, 1) == "}") {
+                                        print FILENAME ":" nr ": " s
+                                        break
+                                    }
+                                }
+                                off += pos
+                                rest = substr(rest, pos + 1)
+                            }
+                            if (s ~ ("\\$" name "\\[[0-9]+\\]")) {
+                                print FILENAME ":" nr ": " s
+                                break
+                            }
+                        }
+                    }
+                }
+            ' "$f"
+        done
+    )
+    if [[ -n "$violations" ]]; then
+        echo "$violations"
+        test_fail "indexed read of a read -a array without a default"
+        return
+    fi
+    test_pass
+}
+
 test_migrated_scripts_keep_strict_mode
 test_user_templates_carry_no_strict_mode
 test_sourced_lib_arrays_survive_strict_callers
 test_find_script_before_bashinit_under_set_u
 test_final_statement_is_exit_safe
 test_env_knob_reads_are_defaulted
+test_read_a_fields_are_defaulted
 
 test_summary

@@ -39,19 +39,57 @@ apt-get install -y --no-install-recommends \
     xauth \
     zfsutils-linux
 
-# The GitHub runner (and Ubuntu-family hosts) may ship distro-installed
-# Python packages without pip metadata; when a requirement resolves a
-# newer version, pip cannot uninstall the distro copy ("RECORD file not
-# found — installed by debian") and aborts the whole install. Known
-# victims: Pygments (mkdocs-material resolves a newer one) and requests
-# (the Ubuntu 26 runner image ships debian requests 2.32.5 while
-# mkdocs-material >= 9.8 demands >= 2.33). Install pip's own copies
-# first, ignoring the distro ones, so the main install finds the
-# requirements already satisfied.
-python3 -m pip install --break-system-packages --ignore-installed pygments requests
-
+# A distro-installed Python package carries no RECORD file, so pip can
+# neither uninstall nor upgrade one: a requirement that resolves a newer
+# version aborts the whole install ("RECORD file not found — installed by
+# debian") — Pygments and requests on the GitHub runner, pluggy and pytest
+# on any host that carries the distro's pytest. pip is asked first what it
+# intends to install; for exactly those packages that sit on the disk as a
+# distro copy, pip's own copy is laid in beforehand. It lands in pip's site
+# directory, which precedes the distro's on sys.path, so it is the one
+# imported, and the manifest install then finds nothing to uninstall. A
+# distro copy that already satisfies the manifest stays in use — a distro
+# NumPy built for any x86-64 keeps serving where the newest wheel's
+# x86-64-v2 baseline would not run.
+#
 # --break-system-packages is required on Ubuntu 24.04's externally-managed
 # Python; it is accepted harmlessly where not required.
+#
+# pip 23.0 is the floor: that flag arrived with 23.0, and the dry-run report
+# (--report) with 22.2. An older pip is named here, instead of failing
+# further down on an unknown option.
+pip_version="$(python3 -m pip --version)"
+pip_release="${pip_version#pip }"
+pip_release="${pip_release%% *}"
+if ! dpkg --compare-versions "$pip_release" ge 23.0; then
+    echo "install-test-deps: pip 23.0 or newer is needed; found ${pip_version}" >&2
+    exit 1
+fi
+report="$(mktemp)"
+trap 'rm -f "$report"' EXIT
+python3 -m pip install --break-system-packages --dry-run --quiet --report="$report" \
+    -r "$repo_root/requirements-dev.txt"
+distro_copies="$(python3 - "$report" <<'PY'
+import importlib.metadata as md
+import json
+import sys
+
+with open(sys.argv[1]) as fh:
+    planned = json.load(fh)["install"]
+for item in planned:
+    name = item["metadata"]["name"]
+    try:
+        dist = md.distribution(name)
+    except md.PackageNotFoundError:
+        continue
+    if dist.read_text("RECORD") is None:
+        print(name)
+PY
+)"
+if [[ -n "$distro_copies" ]]; then
+    # shellcheck disable=SC2086  # one package name per line is one argument
+    python3 -m pip install --break-system-packages --ignore-installed $distro_copies
+fi
 python3 -m pip install --break-system-packages -r "$repo_root/requirements-dev.txt"
 
 # A container runs as root against a repo volume owned by the host user;

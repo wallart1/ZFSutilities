@@ -1,6 +1,11 @@
 #!/usr/bin/bash
 # shellcheck disable=SC1090,SC2034,SC2154
 # test-zfslockmanager-remote — Verify the remote lock agent subcommands.
+# test-budget: 20s
+# The budget is stated because every test runs the real agent as a child
+# process, and the transport tests start a compute-side holder as well;
+# each of them pays the start-up of a process that sources the shell
+# libraries. The waits themselves are polled and short.
 
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/test-lib.sh"
 setup_test_env
@@ -13,55 +18,98 @@ AGENT_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../bin/zfslockmanage
 REMOTE_LOCK_DIR="$_mock_zfs_state_dir/remote_locks"
 mkdir -p "$REMOTE_LOCK_DIR/.locks" "$REMOTE_LOCK_DIR/.pids"
 
-_run_agent() {
+# The agent's environment: the suite's lock directories, the remote
+# machinery off (this IS the storage side), and no root requirement.
+_agent_env() {
     ZFSUTILITIES_SESSION_LOG_DIR="$_mock_zfs_state_dir/logs" \
     ZFSLOCK_DIR="$REMOTE_LOCK_DIR" \
     zfslock_locks_dir="$REMOTE_LOCK_DIR/.locks" \
     zfslock_pids_dir="$REMOTE_LOCK_DIR/.pids" \
     ZFSLOCK_REMOTE_DISABLED=1 \
     ZFSLOCK_REMOTE_TEST_NO_ROOT=1 \
-    bash "$AGENT_SCRIPT" "$@" 2>&1
+    "$@"
+}
+
+_run_agent() {
+    _agent_env bash "$AGENT_SCRIPT" "$@" 2>&1
 }
 
 _cleanup_remote_locks() {
     rm -rf "$REMOTE_LOCK_DIR/.locks"/* "$REMOTE_LOCK_DIR/.pids"/* 2>/dev/null
 }
 
+# True once no live process holds <pid> any more. A zombie (exited, not yet
+# reaped by its parent) counts as gone: kill -0 alone keeps seeing it.
+_process_gone() {
+    local stat
+    stat=$(ps -o stat= -p "$1" 2>/dev/null) || return 0
+    [[ -z "$stat" || "$stat" == Z* ]]
+}
+
+# Poll up to five seconds for <pid> to be gone. Returns 0 when it is.
+_wait_for_exit() {
+    local tries=0
+    while ! _process_gone "$1" && (( tries < 50 )); do
+        sleep 0.1
+        tries=$((tries + 1))
+    done
+    _process_gone "$1"
+}
+
 # Start the agent's "hold" subcommand in the background and keep it alive
-# using a FIFO.  The agent reads from stdin until EOF; a FIFO with a sleeping
-# writer keeps stdin open without spawning busy "cat" processes.
+# using a FIFO.  The agent reads from stdin until EOF; a FIFO with a
+# sleeping writer keeps stdin open without spawning busy "cat" processes.
+# The writer is one process, never a subshell around a sleep: its PID is
+# the one _stop_holder signals, and a subshell's death would leave its
+# sleep behind still holding the descriptor (and the agent with it).
+# Globals read: _HOLDER_STDOUT (the agent's stdout; /dev/null when unset),
+#               _HOLDER_ENV (extra NAME=VALUE words for its environment)
 # Globals set: _HOLDER_AGENT_PID, _HOLDER_WRITER_PID
 _start_holder() {
     local dataset="$1" type="$2" description="$3"
+    local caller="${4:-}"
     _HOLDER_FIFO="$_mock_zfs_state_dir/holder_$$_${RANDOM}.fifo"
     mkfifo "$_HOLDER_FIFO" || return 1
 
-    # Hold the write end open with a sleeping subshell.
-    (
-        exec 3>"$_HOLDER_FIFO"
-        sleep infinity
-    ) &
+    # Hold the write end open with a sleeping process.
+    sleep infinity 3>"$_HOLDER_FIFO" &
     _HOLDER_WRITER_PID=$!
 
-    ZFSUTILITIES_SESSION_LOG_DIR="$_mock_zfs_state_dir/logs" \
-    ZFSLOCK_DIR="$REMOTE_LOCK_DIR" \
-    zfslock_locks_dir="$REMOTE_LOCK_DIR/.locks" \
-    zfslock_pids_dir="$REMOTE_LOCK_DIR/.pids" \
-    ZFSLOCK_REMOTE_DISABLED=1 \
-    ZFSLOCK_REMOTE_TEST_NO_ROOT=1 \
-    bash "$AGENT_SCRIPT" hold "$dataset" "$type" "$description" < "$_HOLDER_FIFO" >/dev/null 2>&1 &
+    # The caller argument is sent only when there is one, as the compute
+    # side does.
+    local -a hold_args=(hold "$dataset" "$type" "$description")
+    [[ -n "$caller" ]] && hold_args+=("$caller")
+
+    _agent_env env ${_HOLDER_ENV[@]+"${_HOLDER_ENV[@]}"} \
+        bash "$AGENT_SCRIPT" "${hold_args[@]}" \
+        < "$_HOLDER_FIFO" > "${_HOLDER_STDOUT:-/dev/null}" 2>/dev/null &
     _HOLDER_AGENT_PID=$!
 }
 
 _stop_holder() {
-    [[ -n "${_HOLDER_WRITER_PID:-}" ]] && kill "$_HOLDER_WRITER_PID" 2>/dev/null
-    [[ -n "${_HOLDER_AGENT_PID:-}" ]] && kill "$_HOLDER_AGENT_PID" 2>/dev/null
+    # The writer goes first: a closed stdin is the session's end-of-hold
+    # signal, and the agent then releases through its EXIT trap. Only a
+    # holder still alive past the wait is signalled too.
+    _stop_process "${_HOLDER_WRITER_PID:-}"
+    _stop_process "${_HOLDER_AGENT_PID:-}"
     [[ -n "${_HOLDER_AGENT_PID:-}" ]] && wait "$_HOLDER_AGENT_PID" 2>/dev/null
     [[ -n "${_HOLDER_WRITER_PID:-}" ]] && wait "$_HOLDER_WRITER_PID" 2>/dev/null
     [[ -n "${_HOLDER_FIFO:-}" ]] && rm -f "$_HOLDER_FIFO"
     _HOLDER_AGENT_PID=""
     _HOLDER_WRITER_PID=""
     _HOLDER_FIFO=""
+    _HOLDER_STDOUT=""
+    _HOLDER_ENV=()
+}
+
+# Signal <pid> and wait a bounded time for it to go, escalating to SIGKILL.
+_stop_process() {
+    [[ -n "$1" ]] || return 0
+    _process_gone "$1" && return 0
+    kill "$1" 2>/dev/null
+    _wait_for_exit "$1" && return 0
+    kill -KILL "$1" 2>/dev/null
+    _wait_for_exit "$1"
 }
 
 _wait_for_lock() {
@@ -73,6 +121,9 @@ _wait_for_lock() {
     done
 }
 
+# A test that fails midway must not leave its holder behind for good.
+append_exit_trap '_stop_holder'
+
 test_hold_acquires_lock() {
     test_start "hold acquires lock and prints LOCKED"
     _cleanup_remote_locks
@@ -80,6 +131,36 @@ test_hold_acquires_lock() {
     output=$(_run_agent hold "threeamigos/pve" "w" "holder") && rc=0 || rc=$?
     assert_rc 0 "$rc"
     assert_contains "$output" "LOCKED"
+}
+
+test_hold_records_caller() {
+    test_start "hold records the job named as the fourth argument"
+    _cleanup_remote_locks
+    _start_holder "threeamigos/caller" "w" "holder" "root-backup-dailybackup"
+    local lockfile="$REMOTE_LOCK_DIR/.locks/threeamigos%2Fcaller.lock"
+    _wait_for_lock "$lockfile"
+    local content
+    content=$(cat "$lockfile" 2>/dev/null || echo "")
+    _stop_holder
+    assert_contains "$content" '"caller":"root-backup-dailybackup"'
+    _cleanup_remote_locks
+}
+
+test_hold_without_caller_records_none() {
+    test_start "hold without a caller records no caller field"
+    _cleanup_remote_locks
+    _start_holder "threeamigos/nocaller" "w" "holder"
+    local lockfile="$REMOTE_LOCK_DIR/.locks/threeamigos%2Fnocaller.lock"
+    _wait_for_lock "$lockfile"
+    local content
+    content=$(cat "$lockfile" 2>/dev/null || echo "")
+    _stop_holder
+    if [[ "$content" != *'"caller"'* ]]; then
+        test_pass
+    else
+        test_fail "Lock file carries a caller field: $content"
+    fi
+    _cleanup_remote_locks
 }
 
 test_hold_conflict() {
@@ -93,6 +174,42 @@ test_hold_conflict() {
     _stop_holder
     assert_rc 1 "$rc"
     assert_contains "$output" "CONFLICT"
+}
+
+test_hold_conflict_names_caller_last() {
+    test_start "CONFLICT ends with the holder's caller; spaces stay in the value"
+    _cleanup_remote_locks
+    _start_holder "threeamigos/conflictc" "w" "holder" "Offsite backup"
+    _wait_for_lock "$REMOTE_LOCK_DIR/.locks/threeamigos%2Fconflictc.lock"
+
+    local output rc
+    output=$(_run_agent hold "threeamigos/conflictc" "w" "contender") && rc=0 || rc=$?
+    _stop_holder
+    assert_rc 1 "$rc"
+    assert_contains "$output" " script=zfslockmanager-remote caller=Offsite backup"
+    # The compute side takes everything after the key as the value, so the
+    # caller must be the last field.
+    assert_equals "Offsite backup" "${output##* caller=}"
+    _cleanup_remote_locks
+}
+
+test_hold_conflict_without_caller_sends_none() {
+    test_start "CONFLICT omits the caller key when the holder records none"
+    _cleanup_remote_locks
+    _start_holder "threeamigos/conflictn" "w" "holder"
+    _wait_for_lock "$REMOTE_LOCK_DIR/.locks/threeamigos%2Fconflictn.lock"
+
+    local output rc
+    output=$(_run_agent hold "threeamigos/conflictn" "w" "contender") && rc=0 || rc=$?
+    _stop_holder
+    assert_rc 1 "$rc"
+    assert_contains "$output" " script=zfslockmanager-remote"
+    if [[ "$output" != *" caller="* ]]; then
+        test_pass
+    else
+        test_fail "CONFLICT line carries a caller key without a caller: $output"
+    fi
+    _cleanup_remote_locks
 }
 
 test_check_available() {
@@ -117,6 +234,20 @@ test_check_locked() {
     assert_contains "$output" '"available": false'
 }
 
+test_check_reports_caller() {
+    test_start "check names the blocking holder's caller"
+    _cleanup_remote_locks
+    _start_holder "threeamigos/lockedc" "w" "holder" "nightly-profile"
+    _wait_for_lock "$REMOTE_LOCK_DIR/.locks/threeamigos%2Flockedc.lock"
+
+    local output rc
+    output=$(_run_agent check "threeamigos/lockedc" "w") && rc=0 || rc=$?
+    _stop_holder
+    assert_rc 0 "$rc"
+    assert_contains "$output" '"caller":"nightly-profile"'
+    _cleanup_remote_locks
+}
+
 test_list_locks() {
     test_start "list returns active locks"
     _cleanup_remote_locks
@@ -129,6 +260,30 @@ test_list_locks() {
     assert_rc 0 "$rc"
     assert_contains "$output" '"dataset":"threeamigos/list"'
     assert_contains "$output" '"type":"w"'
+}
+
+test_list_includes_caller_as_one_json_object_per_line() {
+    test_start "list reports a recorded caller; each line stays one JSON object"
+    _cleanup_remote_locks
+    _start_holder "threeamigos/listc" "w" "holder" "Offsite backup"
+    _wait_for_lock "$REMOTE_LOCK_DIR/.locks/threeamigos%2Flistc.lock"
+
+    local output rc
+    output=$(_run_agent list) && rc=0 || rc=$?
+    _stop_holder
+    assert_rc 0 "$rc"
+    assert_contains "$output" '"caller":"Offsite backup"'
+    # The Dashboard's client parses the list line by line.
+    local json_rc
+    printf '%s\n' "$output" | python3 -c '
+import json, sys
+for line in sys.stdin:
+    line = line.rstrip(",").strip()
+    if "\"dataset\"" in line:
+        json.loads(line)
+' && json_rc=0 || json_rc=$?
+    assert_rc 0 "$json_rc"
+    _cleanup_remote_locks
 }
 
 test_release_removes_lock() {
@@ -184,6 +339,27 @@ test_convert_strengthens_held_lock() {
     _cleanup_remote_locks
 }
 
+test_convert_keeps_caller() {
+    test_start "convert keeps the held lock's caller"
+    _cleanup_remote_locks
+    _start_holder "threeamigos/convc" "w" "holder" "root-backup-dailybackup"
+    local lockfile="$REMOTE_LOCK_DIR/.locks/threeamigos%2Fconvc.lock"
+    _wait_for_lock "$lockfile"
+
+    local output rc
+    output=$(_run_agent convert "$lockfile" x "destroy upgrade") && rc=0 || rc=$?
+    # Snapshot the file before stopping the holder — its EXIT trap releases
+    # (removes) the lock.
+    local content
+    content=$(cat "$lockfile" 2>/dev/null || echo "")
+    _stop_holder
+    assert_rc 0 "$rc"
+    assert_contains "$output" "CONVERTED"
+    assert_contains "$content" '"type":"x"'
+    assert_contains "$content" '"caller":"root-backup-dailybackup"'
+    _cleanup_remote_locks
+}
+
 test_convert_refuses_weakening() {
     test_start "convert refuses to weaken a held lock"
     _cleanup_remote_locks
@@ -225,14 +401,384 @@ test_convert_refuses_outside_lock_dir() {
     _cleanup_remote_locks
 }
 
+# ---------------------------------------------------------------------------
+# The hold's lifetime: the session's stdin, its output, and the lock
+# ---------------------------------------------------------------------------
+
+test_hold_releases_through_its_exit_trap_when_stdin_closes() {
+    test_start "a closed stdin ends the hold and the exit trap releases the lock"
+    _cleanup_remote_locks
+    _start_holder "threeamigos/stdinclose" "w" "holder"
+    local lockfile="$REMOTE_LOCK_DIR/.locks/threeamigos%2Fstdinclose.lock"
+    _wait_for_lock "$lockfile"
+    local holder_pid="$_HOLDER_AGENT_PID"
+    # Stop the writer alone: the agent must let go by itself.
+    _stop_process "$_HOLDER_WRITER_PID"
+    _HOLDER_WRITER_PID=""
+    if _wait_for_exit "$holder_pid" && [[ ! -e "$lockfile" ]]; then
+        test_pass
+    else
+        local agent_state lock_state
+        agent_state=$(_process_gone "$holder_pid" && echo exited || echo alive)
+        lock_state=$([[ -e "$lockfile" ]] && echo still-present || echo released)
+        test_fail "after stdin closed: agent $agent_state, lock $lock_state"
+    fi
+    _stop_holder
+    _cleanup_remote_locks
+}
+
+test_hold_outlives_its_keepalive_rounds() {
+    test_start "keepalive rounds leave the hold in place while the session is writable"
+    _cleanup_remote_locks
+    local lockfile="$REMOTE_LOCK_DIR/.locks/threeamigos%2Fkeepalive.lock"
+    local out="$_mock_zfs_state_dir/keepalive.out"
+    : > "$out"
+    _HOLDER_STDOUT="$out"
+    _HOLDER_ENV=("ZFSLOCK_REMOTE_HOLD_KEEPALIVE=0.1")
+    _start_holder "threeamigos/keepalive" "w" "holder"
+    _wait_for_lock "$lockfile"
+    # Three rounds at a tenth of a second each. A round is a line holding
+    # a dot alone; the LOCKED line's path has dots of its own.
+    local tries=0 keepalives=0
+    while (( keepalives < 3 && tries < 50 )); do
+        sleep 0.1
+        tries=$((tries + 1))
+        keepalives=$(grep -cxF '.' "$out" || true)
+    done
+    if [[ -e "$lockfile" ]] && (( keepalives >= 3 )); then
+        test_pass
+    else
+        local lock_state
+        lock_state=$([[ -e "$lockfile" ]] && echo present || echo gone)
+        test_fail "lock $lock_state after $keepalives keepalive(s)"
+    fi
+    _stop_holder
+    _cleanup_remote_locks
+}
+
+test_hold_with_an_invalid_keepalive_falls_back_to_the_default() {
+    test_start "an invalid keepalive interval leaves the hold on the default interval"
+    _cleanup_remote_locks
+    local lockfile="$REMOTE_LOCK_DIR/.locks/threeamigos%2Fkeepalivebad.lock"
+    local out="$_mock_zfs_state_dir/keepalive_bad.out"
+    : > "$out"
+    _HOLDER_STDOUT="$out"
+    _HOLDER_ENV=("ZFSLOCK_REMOTE_HOLD_KEEPALIVE=abc")
+    _start_holder "threeamigos/keepalivebad" "w" "holder"
+    _wait_for_lock "$lockfile"
+    # Longer than the rounds of the test above took, far shorter than the
+    # default interval: the hold stays, and no round has come round yet. An
+    # interval read as zero would have written a stream of rounds by now.
+    sleep 0.6
+    local keepalives
+    keepalives=$(grep -cxF '.' "$out" || true)
+    if [[ -e "$lockfile" ]] && kill -0 "$_HOLDER_AGENT_PID" 2>/dev/null \
+            && (( keepalives == 0 )); then
+        test_pass
+    else
+        local lock_state
+        lock_state=$([[ -e "$lockfile" ]] && echo present || echo gone)
+        test_fail "lock $lock_state, $keepalives keepalive(s) in 0.6s"
+    fi
+    _stop_holder
+    _cleanup_remote_locks
+}
+
+test_hold_ends_when_the_session_output_is_gone() {
+    test_start "a session that can no longer be written to ends the hold"
+    _cleanup_remote_locks
+    local lockfile="$REMOTE_LOCK_DIR/.locks/threeamigos%2Fgoneout.lock"
+    _HOLDER_FIFO="$_mock_zfs_state_dir/holder_$$_${RANDOM}.fifo"
+    mkfifo "$_HOLDER_FIFO"
+    sleep infinity 3>"$_HOLDER_FIFO" &
+    _HOLDER_WRITER_PID=$!
+    # The reader of the agent's output quits after the LOCKED line, the way
+    # a storage-side sshd is gone once its client vanished.
+    ( _agent_env env ZFSLOCK_REMOTE_HOLD_KEEPALIVE=0.1 \
+        bash "$AGENT_SCRIPT" hold threeamigos/goneout w holder \
+        < "$_HOLDER_FIFO" 2>/dev/null | head -n 1 > "$_mock_zfs_state_dir/goneout.out" ) &
+    local pipeline=$!
+    _wait_for_lock "$lockfile"
+    # The agent is a grandchild here; its own lock record names it.
+    # Regex (grep -o): "pid":[0-9]*
+    # Purpose: Read the agent's pid out of the lock record it wrote.
+    # Example: {"dataset":"threeamigos/goneout",...,"pid":4242,...}
+    #          -> "pid":4242, and cut leaves 4242
+    _HOLDER_AGENT_PID=$(grep -o '"pid":[0-9]*' "$lockfile" 2>/dev/null | cut -d: -f2)
+    if [[ -n "$_HOLDER_AGENT_PID" ]] && _wait_for_exit "$_HOLDER_AGENT_PID" \
+        && [[ ! -e "$lockfile" ]]; then
+        test_pass
+    else
+        local agent_state lock_state
+        agent_state=$(_process_gone "${_HOLDER_AGENT_PID:-0}" \
+            && echo exited || echo alive)
+        lock_state=$([[ -e "$lockfile" ]] && echo still-present || echo released)
+        test_fail "session output closed: agent $agent_state, lock $lock_state"
+    fi
+    _stop_process "$pipeline"
+    _stop_holder
+    _cleanup_remote_locks
+}
+
+# ---------------------------------------------------------------------------
+# The forwarded hold through the lock manager's own transport
+# ---------------------------------------------------------------------------
+# The tests above hand the agent a FIFO. These run the lock manager's
+# transport (_zfslock_remote_exec, unmodified) against a stand-in for the
+# OpenSSH client that reproduces what the hold depends on: `ssh -n` gives
+# the remote command a null stdin at once, a session without -n forwards
+# its own stdin, and the remote command runs in a login environment that
+# inherits none of the caller's ZFSLOCK_* settings. Every invocation is
+# logged. The compute side is a child script, so this shell stays as it is.
+
+_setup_ssh_stand_in() {
+    local stub_bin="$_mock_zfs_state_dir/stub_bin"
+    mkdir -p "$stub_bin"
+    _SSH_STUB_LOG="$_mock_zfs_state_dir/ssh-stub.log"
+    : > "$_SSH_STUB_LOG"
+    _SSH_STUB_ENV="$_mock_zfs_state_dir/ssh-stub.env"
+    cat > "$_SSH_STUB_ENV" <<EOF
+ZFSLOCK_DIR=$REMOTE_LOCK_DIR
+zfslock_locks_dir=$REMOTE_LOCK_DIR/.locks
+zfslock_pids_dir=$REMOTE_LOCK_DIR/.pids
+ZFSLOCK_REMOTE_DISABLED=1
+ZFSLOCK_REMOTE_TEST_NO_ROOT=1
+EOF
+    cat > "$stub_bin/ssh" <<'EOF'
+#!/usr/bin/bash
+# Stand-in for the OpenSSH client. Models what the lock manager's hold
+# depends on: -n gives the remote command a null stdin at once; without it
+# the remote command reads this process's stdin. The remote command runs
+# in a login environment: only PATH, HOME, LANG and the lines of
+# $STUB_SSH_ENV travel. Each invocation is appended to $STUB_SSH_LOG.
+stdin_null=0
+while (( $# )); do
+    case "$1" in
+        -n) stdin_null=1; shift ;;
+        -T|-t) shift ;;
+        -o|-i|-p) shift 2 ;;
+        -*) shift ;;
+        *) break ;;
+    esac
+done
+shift
+remote_env=(env -i "PATH=$PATH" "HOME=$HOME" "LANG=${LANG:-C}")
+while IFS= read -r line; do
+    [[ "$line" == *=* && "$line" != \#* ]] && remote_env+=("$line")
+done < "$STUB_SSH_ENV"
+printf 'n=%s %s\n' "$stdin_null" "$*" >> "$STUB_SSH_LOG"
+if (( stdin_null )); then
+    exec "${remote_env[@]}" bash -c "$*" </dev/null
+fi
+exec "${remote_env[@]}" bash -c "$*"
+EOF
+    chmod +x "$stub_bin/ssh"
+    _SSH_STUB_BIN="$stub_bin"
+}
+
+# Write the compute-side holder script: it takes a forwarded lock through
+# the real transport, reports in the state file, then either waits for the
+# go file and releases ("release") or just lives on ("die").
+_write_transport_holder() {
+    _transport_holder="$_mock_zfs_state_dir/transport_holder.sh"
+    _transport_state="$_mock_zfs_state_dir/transport.state"
+    _transport_go="$_mock_zfs_state_dir/transport.go"
+    cat > "$_transport_holder" <<EOF
+#!/usr/bin/bash
+source "\$mydir/bin/bashinit"
+export ZFSUTILITIES_SESSION_LOG_DIR="$_mock_zfs_state_dir/logs"
+bashinit
+source "\$mydir/bin/zfslockmanager"
+export PATH="$_SSH_STUB_BIN:\$PATH"
+export STUB_SSH_ENV="$_SSH_STUB_ENV" STUB_SSH_LOG="$_SSH_STUB_LOG"
+export ZFSLOCK_DIR="$_mock_zfs_state_dir/compute_locks"
+export ZFSLOCK_REMOTE_POLL_INTERVAL=0.02
+export ZFSLOCK_REMOTE_DISABLED=0 ZFSLOCK_REMOTE_HOST="storage"
+export ZFSLOCK_REMOTE_POOLS="remotepool" ZFSLOCK_THIS_HOST="compute"
+export ZFSLOCK_REMOTE_BIN="\$mydir/bin"
+zfslock_init
+zfslock_acquire remotepool/transport w "transport test" > "$_transport_state" 2>&1
+echo "acquire_rc=\$? feed=\$_zfslock_remote_feed_pid session=\$_zfslock_remote_ssh_pid" \\
+    >> "$_transport_state"
+if [[ "\$1" == release ]]; then
+    # Bounded wait for the suite's go file.
+    tries=0
+    while [[ ! -e "$_transport_go" && \$tries -lt 600 ]]; do
+        sleep 0.05
+        tries=\$((tries + 1))
+    done
+    zfslock_release "\$zfslock_id" >> "$_transport_state" 2>&1
+    echo "release_rc=\$?" >> "$_transport_state"
+else
+    sleep 60
+fi
+EOF
+    chmod +x "$_transport_holder"
+    rm -f "$_transport_state" "$_transport_go"
+}
+
+# Start the compute-side holder and wait for its state line. Sets
+# _transport_holder_pid.
+_start_transport_holder() {
+    bash "$_transport_holder" "$1" >/dev/null 2>&1 &
+    _transport_holder_pid=$!
+    local tries=0 line
+    while (( tries < 100 )); do
+        line=$(grep '^acquire_rc=' "$_transport_state" 2>/dev/null) && break
+        sleep 0.1
+        tries=$((tries + 1))
+    done
+    [[ -n "${line:-}" ]] || return 1
+    # Regex: ^acquire_rc=([0-9]+) feed=([0-9]+) session=([0-9]+)$
+    # Purpose: accept the holder's report only in its three-number form.
+    # Example: "acquire_rc=0 feed=12345 session=12346" -> acquire_rc, feed,
+    #          session; a truncated or decorated line is not a report.
+    [[ "$line" =~ ^acquire_rc=([0-9]+)\ feed=([0-9]+)\ session=([0-9]+)$ ]] || return 1
+    acquire_rc="${BASH_REMATCH[1]}"
+    feed="${BASH_REMATCH[2]}"
+    session="${BASH_REMATCH[3]}"
+}
+
+# Whatever a transport test reached must be gone when the suite ends.
+_transport_cleanup() {
+    [[ -n "${_transport_holder_pid:-}" ]] && _stop_process "$_transport_holder_pid"
+    _stop_process "${session:-}"
+    _stop_process "${feed:-}"
+}
+append_exit_trap '_transport_cleanup'
+
+# The storage side's answer for the test dataset.
+_storage_check() {
+    _agent_env bash "$AGENT_SCRIPT" check remotepool/transport w </dev/null
+}
+
+test_transport_hold_stays_held_until_released() {
+    test_start "a forwarded lock stays held until the holder releases it"
+    _cleanup_remote_locks
+    _setup_ssh_stand_in
+    _write_transport_holder
+    local lockfile="$REMOTE_LOCK_DIR/.locks/remotepool%2Ftransport.lock"
+    local failed=0
+    if ! _start_transport_holder release; then
+        test_fail "the holder never reported acquiring the lock"
+        _transport_cleanup
+        _cleanup_remote_locks
+        return
+    fi
+    [[ "$acquire_rc" -eq 0 ]] || { failed=1; echo "    acquire rc=$acquire_rc"; }
+    # The defect this pins: under a transport that closes the remote stdin
+    # at once the lock was gone the moment acquire returned.
+    [[ -e "$lockfile" ]] || { failed=1; echo "    lock not held after acquire"; }
+    local check
+    check=$(_storage_check)
+    [[ "$check" == *'"available": false'* ]] \
+        || { failed=1; echo "    storage side does not see the lock: $check"; }
+    sleep 0.3
+    [[ -e "$lockfile" ]] || { failed=1; echo "    lock did not stay held"; }
+    _process_gone "$session" && { failed=1; echo "    session ended early"; }
+    # One-shot commands never read the caller's stdin; the hold must.
+    # Regex: ^n=0 .*hold remotepool/transport
+    # Purpose: The hold's entry in the stand-in's log: an attached stdin
+    #          (n=0) and the hold command for the test dataset.
+    # Example: "n=0 /bin/zfslockmanager-remote hold remotepool/transport w ..."
+    #          -> match; the same command under "n=1 ..." -> no match
+    local hold_shape="^n=0 .*hold remotepool/transport"
+    if ! grep -q "$hold_shape" "$_SSH_STUB_LOG"; then
+        failed=1
+        echo "    the hold did not run on an attached stdin: $(tr '\n' '|' < "$_SSH_STUB_LOG")"
+    fi
+    : > "$_transport_go"
+    local tries=0
+    while ! grep -q '^release_rc=' "$_transport_state" 2>/dev/null && (( tries < 100 )); do
+        sleep 0.1
+        tries=$((tries + 1))
+    done
+    [[ "$(grep '^release_rc=' "$_transport_state" 2>/dev/null)" == "release_rc=0" ]] \
+        || { failed=1; echo "    release: $(tr '\n' '|' < "$_transport_state")"; }
+    check=$(_storage_check)
+    [[ "$check" == *'"available": true'* ]] \
+        || { failed=1; echo "    storage side still sees the lock after release: $check"; }
+    # Regex: ^n=1 .*release 
+    # Purpose: The force-release's entry: a null stdin (n=1), as every
+    #          one-shot command runs.
+    # Example: "n=1 /bin/zfslockmanager-remote release /dir/x.lock" -> match
+    local release_shape="^n=1 .*release "
+    grep -q "$release_shape" "$_SSH_STUB_LOG" \
+        || { failed=1; echo "    the force-release did not run under a null stdin"; }
+    wait "$_transport_holder_pid" 2>/dev/null
+    if ! _process_gone "$feed" || ! _process_gone "$session"; then
+        local feed_state session_state
+        feed_state=$(_process_gone "$feed" && echo stopped || echo alive)
+        session_state=$(_process_gone "$session" && echo stopped || echo alive)
+        failed=1
+        echo "    feeder $feed_state, session $session_state"
+    fi
+    if (( failed )); then
+        test_fail "forwarded hold through the transport"
+    else
+        test_pass
+    fi
+    _transport_cleanup
+    _cleanup_remote_locks
+}
+
+test_transport_hold_ends_with_a_dead_holder() {
+    test_start "a forwarded lock ends with a holder that dies without releasing"
+    _cleanup_remote_locks
+    _setup_ssh_stand_in
+    _write_transport_holder
+    local lockfile="$REMOTE_LOCK_DIR/.locks/remotepool%2Ftransport.lock"
+    local failed=0
+    if ! _start_transport_holder die; then
+        test_fail "the holder never reported acquiring the lock"
+        _transport_cleanup
+        _cleanup_remote_locks
+        return
+    fi
+    local lock_state="missing"
+    [[ -e "$lockfile" ]] && lock_state="held"
+    [[ "$acquire_rc" -eq 0 && -e "$lockfile" ]] \
+        || { failed=1; echo "    acquire rc=$acquire_rc, lock $lock_state"; }
+    kill -KILL "$_transport_holder_pid" 2>/dev/null
+    wait "$_transport_holder_pid" 2>/dev/null
+    local tries=0
+    while [[ -e "$lockfile" ]] && (( tries < 50 )); do
+        sleep 0.1
+        tries=$((tries + 1))
+    done
+    [[ ! -e "$lockfile" ]] || { failed=1; echo "    lock outlived its holder"; }
+    _process_gone "$feed" || { failed=1; echo "    feeder outlived its holder"; }
+    _process_gone "$session" || { failed=1; echo "    session outlived its holder"; }
+    if (( failed )); then
+        test_fail "forwarded hold after the holder died"
+    else
+        test_pass
+    fi
+    _transport_cleanup
+    _cleanup_remote_locks
+}
+
 test_hold_acquires_lock
+test_hold_records_caller
+test_hold_without_caller_records_none
 test_hold_conflict
+test_hold_conflict_names_caller_last
+test_hold_conflict_without_caller_sends_none
+test_hold_releases_through_its_exit_trap_when_stdin_closes
+test_hold_outlives_its_keepalive_rounds
+test_hold_with_an_invalid_keepalive_falls_back_to_the_default
+test_hold_ends_when_the_session_output_is_gone
+test_transport_hold_stays_held_until_released
+test_transport_hold_ends_with_a_dead_holder
 test_check_available
 test_check_locked
+test_check_reports_caller
 test_list_locks
+test_list_includes_caller_as_one_json_object_per_line
 test_release_removes_lock
 test_cleanup_removes_stale_locks
 test_convert_strengthens_held_lock
+test_convert_keeps_caller
 test_convert_refuses_weakening
 test_convert_refuses_stale_lock
 test_convert_refuses_outside_lock_dir

@@ -261,7 +261,7 @@ Top-level keys:
 | `msg_level`                                                           | string                    | Deprecated. Kept for backward compatibility.                                           |
 | `history_retention_days`                                              | integer                   | How many days of backup log history entries to keep (default `90`)                                                   |
 | `ui_state`                                                            | object                    | Saved GUI window geometry, pop-out state, TreeView column widths, and paned divider positions (see below)            |
-| `archive_rate_limit`                                                  | string                    | Default transfer rate limit for archive-vm/unarchive-vm (rate value, e.g. `100M`; empty = unlimited; prompt-saved, seeded by migration v28) |
+| `archive_rate_limit`                                                  | string                    | Default transfer rate limit for archive-vm/unarchive-vm (rate value, e.g. `100M`; empty or absent = unlimited; every prompt answer is saved here and answering `none` removes the key; seeded by migration v28) |
 | `transfer_rate_limit` (variables)                                     | string                    | GUI profile/backup-offsite-restore rate-limit variable (renamed from `pv_rate_limit` by migration v29; enforced by `lib/pace_stream.py` — directly on send/receive transfers, and through `lib/rsync-paced-rsh` inside rsync's connection on the backup's rsync pull steps and ZFS keys copy) |
 | `enclosures`                                                          | object                    | Per-enclosure settings keyed by discovery id (see below; seeded empty by migration v30)                                                                                |
 | `notifications`                                                       | object                    | Desktop/email run-completion notification settings (see below; absent until first configured — both channels default off)              |
@@ -1237,16 +1237,22 @@ Written by [`zfslockmanager`](../commands-and-modules/modules.md#zfslockmanager)
 under `/run/lock/zfsutilities/.locks/`:
 
 ```
-<path-encoded-dataset>.<type>.<pid>.<lock-id>
+<url-encoded-dataset>.lock
 ```
+
+Each file holds one JSON object. It names the dataset, the lock type, the
+holder's pid and script, the job the lock was taken for (`caller`, when the
+launcher named one), the acquired timestamp, and a description. See
+[Lock File Structure](lock-manager.md#lock-file-structure).
 
 Cleared automatically at reboot (tmpfs). Path separators and special
 characters in dataset names are URL-encoded (`%2F` for `/`, `%40` for `@`).
 
 A same-process acquire of a stronger lock type converts the held lock in
 place (`r` → `w` → `x`): the lock file is rewritten atomically with the new
-type, description, and acquired timestamp (the holder's pid and script are
-kept), after the normal conflict check runs against every other holder. A
+type, description, and acquired timestamp (the holder's pid, script, and
+caller are kept), after the normal conflict check runs against every other
+holder. A
 weaker same-process request keeps the stronger held type. This is what lets
 `zfs-send-receive` hold its destination lock through `zfsdelfs`'s destroy
 acquisition with no release/re-acquire window.

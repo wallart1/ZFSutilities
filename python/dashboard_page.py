@@ -1674,11 +1674,14 @@ def create_dashboard_page(app):
     app.dashboard_locks_view.get_selection().set_mode(Gtk.SelectionMode.SINGLE)
     enable_ctrl_click_deselect(app.dashboard_locks_view)
 
+    # Column 3 names the holder: the lock's caller (the profile run or GUI
+    # job that started it) when the lock file records one, and otherwise the
+    # script. Its width fits a profile name at a glance.
     for col_idx, title_text, width, header_tip in [
         (0, "Dataset", 180, "The dataset the lock protects."),
         (1, "Type", 60, "The lock type: read, write, or destroy."),
         (2, "PID", 70, "Process ID of the lock holder."),
-        (3, "Script", 120, "The script or section that took the lock."),
+        (3, "Held by", 170, "The profile, GUI job, or script that holds the lock."),
         (4, "Host", 100, "The host the lock holder runs on."),
         (5, "Acquired", 150, "When the lock was taken."),
         (6, "Description", 200, "Why the lock is held."),
@@ -2790,7 +2793,11 @@ def _collect_running_tasks(app):
 
 
 def _refresh_active_locks_section(app, locks):
-    """Clear and repopulate the Active Locks list."""
+    """Clear and repopulate the Active Locks list.
+
+    ``Held by`` shows each lock's caller (the profile run or GUI job it was
+    taken for) and falls back to the script for a lock that records none.
+    """
     app.dashboard_locks_store.clear()
 
     if not locks:
@@ -2803,7 +2810,7 @@ def _refresh_active_locks_section(app, locks):
                 lock.get("dataset", ""),
                 lock.get("type", ""),
                 str(lock.get("pid", "")),
-                lock.get("script", ""),
+                lock.get("caller") or lock.get("script", ""),
                 lock.get("host", ""),
                 lock.get("acquired", ""),
                 lock.get("description", ""),

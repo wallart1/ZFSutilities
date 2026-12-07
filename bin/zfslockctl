@@ -54,7 +54,7 @@ _zfslockctl_print_remote_lock_line() {
     local line="$1"
     local filter="$2"
     local host="$3"
-    local dataset type pid script acquired
+    local dataset type pid script caller acquired
 
     [[ "$line" == *'"dataset"'* ]] || return 0
 
@@ -62,6 +62,7 @@ _zfslockctl_print_remote_lock_line() {
     type=$(_zfslock_json_str_field "$line" "type") || type=""
     pid=$(_zfslock_json_str_field "$line" "pid") || pid=""
     script=$(_zfslock_json_str_field "$line" "script") || script=""
+    caller=$(_zfslock_json_str_field "$line" "caller") || caller=""
     acquired=$(_zfslock_json_str_field "$line" "acquired") || acquired=""
 
     [[ -z "$dataset" ]] && return 0
@@ -80,8 +81,8 @@ _zfslockctl_print_remote_lock_line() {
     local display_time
     display_time=$(date -d "$acquired" "+%Y-%m-%d %H:%M" 2>/dev/null) || display_time="$acquired"
 
-    printf "%-40s %-6s %-8s %-20s %-20s %s\n" \
-        "$dataset" "$type_name" "$pid" "$script" "$host" "$display_time"
+    printf "%-40s %-6s %-8s %-20s %-20s %-20s %s\n" \
+        "$dataset" "$type_name" "$pid" "$script" "$caller" "$host" "$display_time"
 }
 
 # ==============================================================================
@@ -99,14 +100,16 @@ cmd_list() {
         zfslock_cleanup_stale 2>/dev/null
     fi
 
-    printf "%-40s %-6s %-8s %-20s %-20s %s\n" "DATASET" "TYPE" "PID" "SCRIPT" "HOST" "ACQUIRED"
-    printf "%-40s %-6s %-8s %-20s %-20s %s\n" "-------" "----" "---" "------" "----" "--------"
+    printf "%-40s %-6s %-8s %-20s %-20s %-20s %s\n" \
+        "DATASET" "TYPE" "PID" "SCRIPT" "CALLER" "HOST" "ACQUIRED"
+    printf "%-40s %-6s %-8s %-20s %-20s %-20s %s\n" \
+        "-------" "----" "---" "------" "------" "----" "--------"
 
     # In two-node mode, list locks from the storage node when running on compute.
     if _zfslockctl_is_compute_node; then
         local storage_host remote_agent output
         storage_host=$(_zfslockctl_storage_host)
-        remote_agent=$(_zfslock_remote_agent "$storage_host")
+        remote_agent=$(_zfslock_remote_agent_cmd "$storage_host")
         output=$(_zfslock_remote_exec "$storage_host" "$remote_agent list" 2>/dev/null) || output=""
         local line
         while IFS= read -r line; do
@@ -121,12 +124,13 @@ cmd_list() {
         for lockfile in "$zfslock_locks_dir"/*.lock ; do
             [[ -f "$lockfile" ]] || continue
 
-            local dataset type pid script acquired
+            local dataset type pid script caller acquired
 
             dataset=$(_zfslock_read_field "$lockfile" "dataset") || dataset=""
             type=$(_zfslock_read_field "$lockfile" "type") || type=""
             pid=$(_zfslock_read_field "$lockfile" "pid") || pid=""
             script=$(_zfslock_read_field "$lockfile" "script") || script=""
+            caller=$(_zfslock_read_field "$lockfile" "caller") || caller=""
             acquired=$(_zfslock_read_field "$lockfile" "acquired") || acquired=""
 
             # Skip remote-conflict markers.
@@ -150,8 +154,9 @@ cmd_list() {
             display_time=$(date -d "$acquired" "+%Y-%m-%d %H:%M" 2>/dev/null) ||
                 display_time="$acquired"
 
-            printf "%-40s %-6s %-8s %-20s %-20s %s\n" \
-                "$dataset" "$type_name" "$pid" "$script" "$_zfslock_this_host" "$display_time"
+            printf "%-40s %-6s %-8s %-20s %-20s %-20s %s\n" \
+                "$dataset" "$type_name" "$pid" "$script" "$caller" \
+                "$_zfslock_this_host" "$display_time"
             ((found++)) || true
         done
     fi
@@ -179,7 +184,7 @@ cmd_status() {
     remote_host=$(_zfslockctl_remote_host_for_dataset "$dataset")
     if [[ -n "$remote_host" ]]; then
         local remote_agent output
-        remote_agent=$(_zfslock_remote_agent "$remote_host")
+        remote_agent=$(_zfslock_remote_agent_cmd "$remote_host")
         output=$(_zfslock_remote_exec "$remote_host" \
             "$remote_agent check $(printf '%q' "$dataset") w" 2>/dev/null) \
             || output=""
@@ -188,17 +193,21 @@ cmd_status() {
             return 0
         fi
         log_msg "INFO: Dataset '$dataset' is LOCKED on $remote_host"
-        local c_dataset c_type c_pid c_script c_desc
+        local c_dataset c_type c_pid c_script c_caller c_desc
         c_dataset=$(_zfslock_json_str_field "$output" "dataset") || c_dataset=""
         c_type=$(_zfslock_json_str_field "$output" "type") || c_type=""
         c_pid=$(_zfslock_json_str_field "$output" "pid") || c_pid=""
         c_script=$(_zfslock_json_str_field "$output" "script") || c_script=""
+        c_caller=$(_zfslock_json_str_field "$output" "caller") || c_caller=""
         c_desc=$(_zfslock_json_str_field "$output" "description") || c_desc=""
         if [[ -n "$c_dataset" ]]; then
             log_msg "INFO:   Locked dataset: $c_dataset"
             log_msg "INFO:   Type: $c_type"
             log_msg "INFO:   PID: $c_pid"
             log_msg "INFO:   Script: $c_script"
+            if [[ -n "$c_caller" ]]; then
+                log_msg "INFO:   Caller: $c_caller"
+            fi
             [[ -n "$c_desc" ]] && log_msg "INFO:   Description: $c_desc"
         fi
         return 1
@@ -211,12 +220,13 @@ cmd_status() {
     lockfile=$(_zfslock_file "$dataset")
 
     if [[ -f "$lockfile" ]]; then
-        local type pid script acquired description
+        local type pid script caller acquired description
         local relative_time
 
         type=$(_zfslock_read_field "$lockfile" "type") || type=""
         pid=$(_zfslock_read_field "$lockfile" "pid") || pid=""
         script=$(_zfslock_read_field "$lockfile" "script") || script=""
+        caller=$(_zfslock_read_field "$lockfile" "caller") || caller=""
         acquired=$(_zfslock_read_field "$lockfile" "acquired") || acquired=""
         description=$(_zfslock_read_field "$lockfile" "description") || description=""
         relative_time=$(_zfslock_relative_time "$acquired")
@@ -233,6 +243,9 @@ cmd_status() {
         log_msg "INFO:   Type: $type_name"
         log_msg "INFO:   PID: $pid"
         log_msg "INFO:   Script: $script"
+        if [[ -n "$caller" ]]; then
+            log_msg "INFO:   Caller: $caller"
+        fi
         log_msg "INFO:   Acquired: $acquired ($relative_time)"
         if [[ -n "$description" ]]; then
             log_msg "INFO:   Description: $description"
@@ -321,7 +334,7 @@ cmd_release() {
         remote_host=$(_zfslockctl_remote_host_for_dataset "$target")
         if [[ -n "$remote_host" ]]; then
             local remote_agent
-            remote_agent=$(_zfslock_remote_agent "$remote_host")
+            remote_agent=$(_zfslock_remote_agent_cmd "$remote_host")
             local encoded_lock
             encoded_lock="$zfslock_locks_dir/$(_zfslock_encode "$target").lock"
             _zfslock_remote_exec "$remote_host" \
@@ -406,7 +419,7 @@ cmd_cleanup() {
     if _zfslockctl_is_compute_node; then
         local storage_host remote_agent
         storage_host=$(_zfslockctl_storage_host)
-        remote_agent=$(_zfslock_remote_agent "$storage_host")
+        remote_agent=$(_zfslock_remote_agent_cmd "$storage_host")
         _zfslock_remote_exec "$storage_host" "$remote_agent cleanup" >/dev/null 2>&1 || true
         log_msg "INFO: Requested stale-lock cleanup on $storage_host"
     fi

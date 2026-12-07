@@ -37,7 +37,7 @@ BACKUP_SCENARIOS = [
 NO_POOL_SCENARIOS = [
     pytest.param(name, fn, level, engine, id=name)
     for name, fn, level, engine in e2e.scenarios_matching(
-        ("backup-", "prune-", "restore-", "rsync-", "orch-", "holds-", "migrate-")
+        ("backup-", "prune-", "restore-", "rsync-", "orch-", "holds-", "migrate-", "runner-")
     )
     if level == "none"
 ]

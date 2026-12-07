@@ -569,8 +569,9 @@ test_print_once_markers_live_under_run_dir() {
     if [[ -f "$marker" ]]; then
         test_pass
     else
-        test_fail "marker not under the run dir: expected $marker" \
-            "(run dir listing: $(ls -R "$run_dir" 2>&1))"
+        local listing
+        listing=$(ls -R "$run_dir" 2>&1)
+        test_fail "marker not under the run dir: expected $marker (run dir listing: $listing)"
     fi
     if [[ -e "/tmp/canoentryprinted.$PPID" ]]; then
         rm -f "/tmp/canoentryprinted.$PPID"
@@ -596,6 +597,70 @@ test_planted_tmp_marker_cannot_silence_notes() {
     assert_rc 5 "$rc"
     assert_contains "$out" "WARN: No eligible entries in the checkagainst array"
     assert_contains "$out" "Source root"
+}
+
+test_no_marker_dir_reports_every_pass_without_error() {
+    test_start "Without a marker directory every pass reports, with no shell error"
+    reset_mocks
+    _zfscheckagainst_checkagainst_lines=("poolB/data <offsite>/poolB/data offsite")
+    set_online_pools z22tb
+    # The condition the lab met (2026-12-05): the paths library in effect
+    # defines no marker directory, and nothing else does. bashinit derives
+    # the variable from that library on every call, so unsetting it alone
+    # would only send a root run to the real run directory instead.
+    local stub_paths="$mock_base/paths-without-markers.sh"
+    : > "$stub_paths"
+    local rc=0 out1 out2 combined
+    out1=$(
+        export PATHS_LIB="$stub_paths"
+        unset ZFSUTILITIES_CHECKAGAINST_MARKER_DIR
+        checkagainst "poolA/data@offsite-2025-01-01T10:00-05:00-s" 2>&1
+    ) || rc=$?
+    assert_rc 5 "$rc"
+    out2=$(
+        export PATHS_LIB="$stub_paths"
+        unset ZFSUTILITIES_CHECKAGAINST_MARKER_DIR
+        checkagainst "poolA/data@offsite-2025-01-02T10:00-05:00-s" 2>&1
+    ) || rc=$?
+    assert_rc 5 "$rc"
+    combined="$out1
+$out2"
+    # Nothing remembers the first pass, so the WARN and the table print on
+    # both - the fallback _ca_marker documents.
+    assert_equals 2 "$(grep -c "WARN: No eligible entries" <<< "$combined")"
+    assert_equals 2 "$(grep -c "Source root" <<< "$combined")"
+    # A log line reads "<script>:<line>: LEVEL: ..."; only the shell itself
+    # prints "<script>: line <n>: ...".
+    if grep -qE ': line [0-9]+: ' <<< "$combined"; then
+        test_fail "the shell reported a failed marker redirect; out='$combined'"
+    fi
+}
+
+test_unwritable_marker_dir_reports_every_pass_without_error() {
+    test_start "A marker directory that cannot be written behaves like none"
+    reset_mocks
+    _zfscheckagainst_checkagainst_lines=("poolB/data <offsite>/poolB/data offsite")
+    set_online_pools z22tb
+    # A regular file where the directory should be: mkdir -p fails for root
+    # and non-root alike, unlike a permission bit.
+    local blocked rc=0 out1 out2 combined
+    blocked=$(mktemp)
+    out1=$(ZFSUTILITIES_CHECKAGAINST_MARKER_DIR="$blocked" \
+        checkagainst "poolA/data@offsite-2025-01-01T10:00-05:00-s" 2>&1) || rc=$?
+    assert_rc 5 "$rc"
+    out2=$(ZFSUTILITIES_CHECKAGAINST_MARKER_DIR="$blocked" \
+        checkagainst "poolA/data@offsite-2025-01-02T10:00-05:00-s" 2>&1) || rc=$?
+    assert_rc 5 "$rc"
+    rm -f "$blocked"
+    combined="$out1
+$out2"
+    assert_equals 2 "$(grep -c "WARN: No eligible entries" <<< "$combined")"
+    assert_equals 2 "$(grep -c "Source root" <<< "$combined")"
+    # A log line reads "<script>:<line>: LEVEL: ..."; only the shell itself
+    # prints "<script>: line <n>: ...".
+    if grep -qE ': line [0-9]+: ' <<< "$combined"; then
+        test_fail "the shell reported a failed marker redirect; out='$combined'"
+    fi
 }
 
 test_manifest_store_row_absent_returns_4() {
@@ -917,6 +982,8 @@ test_noentry_warn_once_per_dataset_then_verb
 test_noentry_warn_new_dataset_rewarns
 test_print_once_markers_live_under_run_dir
 test_planted_tmp_marker_cannot_silence_notes
+test_no_marker_dir_reports_every_pass_without_error
+test_unwritable_marker_dir_reports_every_pass_without_error
 test_manifest_store_row_absent_returns_4
 test_absent_counterpart_with_offline_pool_blocks
 test_legacy_conf_fallback

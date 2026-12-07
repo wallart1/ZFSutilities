@@ -76,6 +76,7 @@ EXPECTED_PIP_PACKAGES = (
     "pyyaml",
     "mkdocs",
     "mkdocs-material",
+    "ruff",
 )
 
 # A pip manifest line is a name and an optional version specifier, nothing
@@ -543,24 +544,21 @@ class TestRepositoryContracts(unittest.TestCase):
         )
 
     def test_install_script_installs_pip_packages_only_through_the_manifest(self):
-        # A package named on a pip command line is invisible to the graph.
+        # A package named on a pip command line is invisible to the graph, so
+        # every pip install in the script reads the manifest — except the one
+        # that replaces distro copies pip could not uninstall (no RECORD
+        # file); its names come from pip's own dry-run report, held in a
+        # variable, never spelled out.
         commands = pip_install_commands(self.read(INSTALL_SCRIPT_PATH))
         self.assertTrue(commands, "no pip install line found in install-test-deps.sh")
         for argv in commands:
             options = [arg for arg in argv if arg.startswith("-")]
+            names = [arg for arg in argv if not arg.startswith("-")]
             if "--ignore-installed" in options:
-                # The runner workaround for distro-installed copies; these are
-                # transitive dependencies of the manifest, not declarations.
-                self.assertEqual(
-                    [arg for arg in argv if not arg.startswith("-")], ["pygments", "requests"]
-                )
+                self.assertEqual(names, ["$distro_copies"], argv)
                 continue
             self.assertIn("-r", options, argv)
-            self.assertEqual(
-                [arg for arg in argv if not arg.startswith("-")],
-                ["$repo_root/requirements-dev.txt"],
-                argv,
-            )
+            self.assertEqual(names, ["$repo_root/requirements-dev.txt"], argv)
 
     def workflow_config(self):
         check_pyyaml()

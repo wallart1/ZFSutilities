@@ -2,9 +2,12 @@
 
 import os
 import shutil
+import signal
+import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -15,7 +18,13 @@ PYTHON_SRC = os.path.join(REPO_ROOT, "python")
 if PYTHON_SRC not in sys.path:
     sys.path.insert(0, PYTHON_SRC)
 
-from test_support import import_or_skip_gi, mock_subprocess, requires_gi
+from test_support import (
+    capture_logs,
+    import_or_skip_gi,
+    mock_subprocess,
+    reaped_pid,
+    requires_gi,
+)
 
 pytestmark = requires_gi
 
@@ -920,14 +929,18 @@ class TestTerminateConfirmation(unittest.TestCase):
         """Closing with a running GUI runner shows the task in the dialog."""
         window, gui = self._make_window()
         dialog_class = self._set_dialog_response(gui, gui.Gtk.ResponseType.YES)
-        with patch.object(
-            gui,
-            "_collect_running_tasks",
-            return_value=[
-                {"name": "Backup", "type": "GUI", "status": "Running"},
-            ],
+        with (
+            patch.object(
+                gui,
+                "_collect_running_tasks",
+                return_value=[
+                    {"name": "Backup", "type": "GUI", "status": "Running"},
+                ],
+            ),
+            patch.object(window, "_stop_abortable_tasks") as stop,
         ):
             result = window._on_delete_event(None, None)
+        stop.assert_called_once_with()
 
         dialog_class.assert_called_once()
         dialog = dialog_class.return_value
@@ -957,12 +970,15 @@ class TestTerminateConfirmation(unittest.TestCase):
         window.dataset_runner = MagicMock()
         window.dataset_runner.running = True
         window.dataset_runner.label = "Dataset action"
-        with patch.object(
-            gui,
-            "_collect_running_tasks",
-            return_value=[
-                {"name": "Migrate Pool: tank", "type": "GUI", "status": "Step 1/4"},
-            ],
+        with (
+            patch.object(
+                gui,
+                "_collect_running_tasks",
+                return_value=[
+                    {"name": "Migrate Pool: tank", "type": "GUI", "status": "Step 1/4"},
+                ],
+            ),
+            patch.object(window, "_stop_abortable_tasks"),
         ):
             window._on_delete_event(None, None)
 
@@ -1133,9 +1149,229 @@ class TestTerminateConfirmation(unittest.TestCase):
         window, _gui = self._make_window()
         app = MagicMock()
         window.get_application = MagicMock(return_value=app)
-        with patch.object(window, "_confirm_terminate", return_value=True):
+        with (
+            patch.object(window, "_confirm_terminate", return_value=True),
+            patch.object(window, "_stop_abortable_tasks") as stop,
+        ):
             window.on_quit(None)
+        stop.assert_called_once_with()
         app.quit.assert_called_once()
+
+
+class TestQuitStopsTasks(unittest.TestCase):
+    """A confirmed quit stops the tasks it says it aborts.
+
+    Regression (2026-12-04): the quit dialog promised "Running tasks
+    will be aborted", but quitting only closed the window.  The offsite
+    transfer ran on for hours with the GUI gone and the dataset lock swept.
+    """
+
+    def _make_window(self):
+        gui = _gui_module()
+        with patch.object(gui.ZFSUtilitiesWindow, "__init__", lambda self, **kwargs: None):
+            window = gui.ZFSUtilitiesWindow()
+        window.get_application = MagicMock(return_value=MagicMock())
+        return window, gui
+
+    def _runner(self, **attrs):
+        """A GUI runner as the collectors see it: running until cancelled."""
+        runner = MagicMock()
+        runner.running = True
+        runner.label = "Offsite Backup"
+        runner.operation_detail = None
+        runner.steps = []
+        runner._finally_step = None
+        runner._in_lock_wait = False
+        runner._stop_pgid = None
+        runner.process = None
+        for name, value in attrs.items():
+            setattr(runner, name, value)
+        return runner
+
+    def _tasks(self, *runners):
+        """Collector results: one task per runner while it runs, then none."""
+        listed = list(runners)
+
+        def collect(_app):
+            tasks = [
+                {"name": r.label, "type": "GUI", "status": "Running", "task_key": f"runner:{i}"}
+                for i, r in enumerate(listed)
+                if r.running
+            ]
+            listed[:] = [r for r in listed if r.running or r._stop_pgid is not None]
+            return tasks
+
+        return collect
+
+    def test_quit_cancels_each_running_task_through_the_dashboard_path(self):
+        """Every abortable task takes the Dashboard's cancel; the quit follows."""
+        window, gui = self._make_window()
+        window.offsite_runner = self._runner()
+
+        def cancel(_app, task_key):
+            window.offsite_runner.running = False
+
+        confirm = MagicMock()
+        confirm.run.return_value = gui.Gtk.ResponseType.YES
+        with (
+            patch.object(gui.Gtk, "MessageDialog", return_value=confirm),
+            patch.object(
+                gui, "_collect_running_tasks", side_effect=self._tasks(window.offsite_runner)
+            ),
+            patch.object(gui, "_cancel_task", side_effect=cancel) as cancel_task,
+            capture_logs() as logs,
+        ):
+            window.on_quit(None)
+        cancel_task.assert_called_once_with(window, "runner:0")
+        window.get_application.return_value.quit.assert_called_once()
+        self.assertIn("Stopping running tasks before quit", "|".join(logs))
+
+    def test_quit_waits_while_a_cancelled_step_is_still_stopping(self):
+        """A runner whose processes are still ending holds the quit, bounded."""
+        window, gui = self._make_window()
+        window.offsite_runner = self._runner()  # already cancelled: not running
+        window.offsite_runner.running = False
+        window.offsite_runner._stop_pgid = 4321
+        main = import_or_skip_gi("main")
+
+        def pump(_duration):
+            window.offsite_runner._stop_pgid = None
+
+        with (
+            patch.object(gui, "_collect_running_tasks", side_effect=self._tasks()),
+            patch.object(main, "_show_wait_dialog") as show,
+            patch.object(main, "_pump_events_for", side_effect=pump) as pump_events,
+        ):
+            window._stop_abortable_tasks()
+        show.assert_called_once()
+        self.assertIn("stopping running tasks", show.call_args.args[0])
+        pump_events.assert_called_once()
+        show.return_value.destroy.assert_called_once_with()
+
+    def test_quit_wait_ends_at_the_bound(self):
+        """A step that never ends holds the quit for the bound, no longer."""
+        window, gui = self._make_window()
+        window.offsite_runner = self._runner()
+        window.offsite_runner.running = False
+        window.offsite_runner._stop_pgid = 4321
+        main = import_or_skip_gi("main")
+
+        # The deadline and the first collect slot are taken at 0; the first
+        # pass reads 0 and pumps; every later reading is past the bound.
+        # gui.time is the stdlib time module, repointed only while patched.
+        clock = iter([0.0, 0.0, 0.0])
+        with (
+            patch.object(gui, "_collect_running_tasks", side_effect=self._tasks()),
+            patch.object(main, "_show_wait_dialog"),
+            patch.object(main, "_pump_events_for") as pump_events,
+            patch.object(gui.time, "monotonic", side_effect=lambda: next(clock, 16.0)),
+            patch.object(window, "_force_stop_leftovers"),
+        ):
+            window._stop_abortable_tasks()
+        pump_events.assert_called_once_with(0.05)
+
+    def test_quit_wait_lists_the_tasks_once_a_second_at_most(self):
+        """Waiting on a GUI runner does not read the process table each pass."""
+        window, gui = self._make_window()
+        window.offsite_runner = self._runner(running=False, _stop_pgid=4321)
+        main = import_or_skip_gi("main")
+
+        # Deadline 0+16 and the first collect slot at 1; the passes read
+        # 0.0, 0.5 and 1.2 (one pass, one pass, then a second listing), and
+        # the next reading is past the bound.
+        clock = iter([0.0, 0.0, 0.0, 0.5, 1.2])
+        with (
+            patch.object(gui, "_collect_running_tasks", side_effect=self._tasks()) as collect,
+            patch.object(main, "_show_wait_dialog"),
+            patch.object(main, "_pump_events_for") as pump_events,
+            patch.object(gui.time, "monotonic", side_effect=lambda: next(clock, 16.0)),
+            patch.object(window, "_force_stop_leftovers"),
+        ):
+            window._wait_for_tasks_to_stop()
+        self.assertEqual(collect.call_count, 2)
+        self.assertEqual(pump_events.call_count, 3)
+
+    def test_quit_wait_dialog_dims_the_other_windows(self):
+        """The wait dialog is a modal shown without run(): dimmed by hand."""
+        window, gui = self._make_window()
+        main = import_or_skip_gi("main")
+        with (
+            patch.object(gui, "_collect_running_tasks", side_effect=self._tasks()),
+            patch.object(main, "_show_wait_dialog") as show,
+            patch.object(gui, "dimmed_modal") as dimmed,
+        ):
+            window._wait_for_tasks_to_stop()
+        dimmed.assert_called_once_with(show.return_value)
+        dimmed.return_value.__exit__.assert_called_once()
+
+    def test_quit_kills_by_force_what_outlived_the_wait(self):
+        """A runner still holding a step group after the wait loses it hard."""
+        window, _gui = self._make_window()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        blocker = os.path.join(tmp.name, "blocker")
+        Path(blocker).touch()
+        held = subprocess.Popen(["bash", "-c", f"exec tail -f {blocker}"], start_new_session=True)
+        try:
+            runner = self._runner(process=held, running=False, _stop_pgid=None)
+            with capture_logs() as logs:
+                window._force_stop_leftovers([runner])
+            held.wait(timeout=10)  # returns once SIGKILL ended it
+            self.assertEqual(held.returncode, -signal.SIGKILL)
+            self.assertIn("ended by force on quit", "|".join(logs))
+        finally:
+            if held.poll() is None:
+                held.kill()
+            held.wait()
+
+    def test_quit_force_kills_a_step_without_a_group_by_its_pid(self):
+        window, _gui = self._make_window()
+        process = MagicMock()
+        process.pid = reaped_pid()
+        process.poll.return_value = None
+        window._force_stop_leftovers([self._runner(process=process)])
+        process.kill.assert_called_once_with()
+
+    def test_quit_names_a_step_it_could_not_end_and_goes_on_to_the_next(self):
+        """A kill the kernel refuses is a WARN naming the runner; the next
+        runner is still dealt with."""
+        window, _gui = self._make_window()
+        first = self._runner(label="Offsite Backup")
+        first.process = MagicMock()
+        first.process.pid = reaped_pid()
+        first.process.poll.return_value = None
+        first.process.kill.side_effect = PermissionError(13, "Operation not permitted")
+        second = self._runner(label="Restore")
+        second.process = MagicMock()
+        second.process.pid = reaped_pid()
+        second.process.poll.return_value = None
+        with capture_logs() as logs:
+            window._force_stop_leftovers([first, second])
+        self.assertIn(
+            "WARN: Could not end Offsite Backup on quit: [Errno 13] Operation not permitted",
+            "|".join(logs),
+        )
+        second.process.kill.assert_called_once_with()
+        self.assertNotIn("Offsite Backup ended by force", "|".join(logs))
+
+    def test_quit_stops_the_dataset_actions_that_still_hold_a_step(self):
+        """A dataset action's runner counts at quit like a page runner's."""
+        window, gui = self._make_window()
+        process = MagicMock()
+        process.pid = reaped_pid()
+        process.poll.return_value = None
+        action_runner = self._runner(label="Dataset action", process=process)
+        action_runner.running = False
+        action_runner._stop_pgid = 4321
+        window.dataset_actions = SimpleNamespace(running_entries=lambda: [(3, action_runner)])
+        wait = MagicMock()
+        with (
+            patch.object(gui, "_collect_running_tasks", return_value=[]),
+            patch.object(window, "_wait_for_tasks_to_stop", wait),
+        ):
+            window._stop_abortable_tasks()
+        wait.assert_called_once_with()
+        process.kill.assert_called_once_with()
 
 
 class TestDisksTimer(unittest.TestCase):
@@ -1658,12 +1894,18 @@ class TestRedirectRootPycache(unittest.TestCase):
     """_redirect_root_pycache() keeps root bytecode out of the checkout."""
 
     def setUp(self):
-        # sys.pycache_prefix must be restored exactly: a value leaked here
-        # would redirect the rest of the test session's own bytecode.
+        # sys.pycache_prefix must be restored exactly afterwards: a value
+        # leaked here would redirect the rest of the test session's own
+        # bytecode.
         self._saved_prefix = sys.pycache_prefix
         self.addCleanup(self._restore)
         self._tmp = tempfile.mkdtemp(prefix="zfsutilities-pycache-test-")
         self.addCleanup(shutil.rmtree, self._tmp, ignore_errors=True)
+        # Each test starts from a fresh interpreter's state, whatever the
+        # runner: under root, conftest has already redirected this session's
+        # bytecode, and that prefix is what these tests must not find. No
+        # module is imported while it is cleared.
+        sys.pycache_prefix = None
 
     def _restore(self):
         sys.pycache_prefix = self._saved_prefix

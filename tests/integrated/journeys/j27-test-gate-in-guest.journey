@@ -1,0 +1,505 @@
+#!/usr/bin/env bash
+# j27-test-gate-in-guest.journey — the test gate in a real guest, under the
+# dependency floors the tree under test declares.
+#
+# CI's test job (.github/workflows/tests.yml) proves the suites on a fresh
+# runner, where pip takes the newest release a floor allows and the suites
+# that need root or the test pools skip.  This journey replays that job on
+# the storage baseline (Debian 13, real root, the three test pools) in two
+# legs on one clone:
+#
+#   leg U (upgrade path)  a developer machine that had pytest BEFORE the
+#       installer ran.  The packaged python3-pytest goes in first; then
+#       share/dev/install-test-deps.sh must raise it to the staged floor.
+#       A raised floor changes nothing on a fresh install — this is the one
+#       behavior it does change, and the installer's own comment names the
+#       trap: a distro copy has no RECORD file, so pip cannot uninstall it.
+#       The install log and the resolved versions are the evidence either
+#       way; a failure here is recorded, not hidden, and the journey goes on.
+#       The gate runs in leg G; leg U runs it too only when it is the only
+#       leg selected.
+#   rollback              to the pools-created checkpoint: leg G must not
+#       inherit leg U's half-installed state.
+#   leg G (the gate)      CI's job step for step — install-test-deps.sh,
+#       link bashinit, build the docs site, tests/run-tests under xvfb,
+#       the docs-integrity suite — as root with pools, so the suites CI
+#       skips run too.
+#
+# ITF_J27_LEGS selects the legs (a comma list of `upgrade` and `gate`; both
+# by default, upgrade always first).  ITF_J27_LEGS=upgrade is the control
+# shape: the same premise under another tree's floors.  A packaged pytest
+# that already satisfies the staged floor leaves the upgrade itself
+# unexercised — that one claim is a SKIP; the install still runs and must
+# still succeed.
+#
+# Guest state required: the storage post-install template (the baseline
+# with the product and ZFS installed; other profiles are refused by name).
+# Snapshots produced: as-cloned and pools-created (the shared lab stages').
+
+# shellcheck source=common.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
+
+# The legs, and per-step caps so a hung guest command fails its step
+# instead of the journey.  The gate cap is three times CI's job timeout: as
+# root in a 4-vCPU guest the bash layer alone runs for about half an hour,
+# and the root-gated suites CI skips run here too.
+J27_LEGS="${ITF_J27_LEGS:-upgrade,gate}"
+J27_INSTALL_CAP=1200
+J27_DOCS_CAP=600
+J27_GATE_CAP=5400
+J27_TREE=/root/ZFSutilities
+J27_PROBE=/root/j27-probe.py
+
+# _j27_ver_ge <have> <floor> — true when <have> sorts at or above <floor>.
+_j27_ver_ge() {
+    [[ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | tail -n 1)" == "$1" ]]
+}
+
+# _j27_rc_hint <rc> — what a step's non-zero status means when it is not the
+# guest command's own: the step cap, or the ssh connection itself.
+_j27_rc_hint() {
+    case "$1" in
+        124) echo " — the cap expired" ;;
+        255) echo " — the ssh connection failed" ;;
+        *) echo "" ;;
+    esac
+}
+
+# _j27_write_probe — the guest-side probe: the effective version and module
+# location of each floored package.  The location and the RECORD column
+# show which copy wins when the distro package is still present.  --deps
+# walks every requirement of the three packages (transitively) and fails
+# on one the guest does not satisfy; --gtk3agg adds the Performance-page
+# renderer load against the system PyGObject.
+_j27_write_probe() {
+    cat > "$ITF_RUN_DIR/j27-probe.py" <<'PYEOF'
+import importlib.metadata as md
+import importlib.util
+import sys
+
+FLOORED = ("pytest", "pytest-xdist", "matplotlib")
+# The import name behind each distribution (pytest-xdist ships the `xdist`
+# package; older releases shipped `pytest_xdist`).
+MODULES = {
+    "pytest": ("pytest",),
+    "pytest-xdist": ("xdist", "pytest_xdist"),
+    "matplotlib": ("matplotlib",),
+}
+
+for name in FLOORED:
+    try:
+        dist = md.distribution(name)
+        version = dist.version
+        record = "yes" if dist.read_text("RECORD") is not None else "no"
+    except md.PackageNotFoundError:
+        version = "-"
+        record = "-"
+    origin = "-"
+    for module in MODULES[name]:
+        spec = importlib.util.find_spec(module)
+        if spec and spec.origin:
+            origin = spec.origin
+            break
+    print(f"{name} {version} {origin} {record}")
+
+if "--deps" in sys.argv[1:]:
+    from packaging.requirements import Requirement
+
+    problems = []
+    seen = set()
+    stack = list(FLOORED)
+    while stack:
+        name = stack.pop()
+        key = name.lower().replace("_", "-")
+        if key in seen:
+            continue
+        seen.add(key)
+        for requirement in md.requires(key) or []:
+            req = Requirement(requirement)
+            if req.marker and not req.marker.evaluate():
+                continue
+            try:
+                have = md.version(req.name)
+            except md.PackageNotFoundError:
+                problems.append(f"{name} requires {requirement}: not installed")
+                continue
+            if req.specifier and not req.specifier.contains(have, prereleases=True):
+                problems.append(f"{name} requires {requirement}: {have} installed")
+            stack.append(req.name)
+    for problem in problems:
+        print(problem)
+    sys.exit(1 if problems else 0)
+
+if "--gtk3agg" in sys.argv[1:]:
+    import gi  # noqa: F401  (the system PyGObject the wheel's backend binds)
+    import matplotlib
+    matplotlib.use("GTK3Agg")
+    import matplotlib.pyplot  # noqa: F401
+    print("gtk3agg ok")
+PYEOF
+}
+
+# _j27_push_probe <guest-ip>
+_j27_push_probe() {
+    if ! itf_guest_put "$1" "$ITF_RUN_DIR/j27-probe.py" "$J27_PROBE" \
+            > "$ITF_RUN_DIR/j27-probe-put.log" 2>&1; then
+        itf_step fail "probe staged" "push to $1 failed — see j27-probe-put.log"
+        return 1
+    fi
+}
+
+# _j27_floors <guest-ip> — "<name> <floor>" for every floored requirement in
+# the STAGED manifest: the file under test, read where the installer reads it.
+_j27_floors() {
+    # itf_guest_exec passes ONE command string: a remote command is built
+    # in a variable, never split across arguments.
+    # Regex (awk): ^(pytest|pytest-xdist|matplotlib)>=
+    # Purpose: Pick the manifest's floored requirements, each written as
+    #          "<name>>=<version>", and no other line.
+    # Example: "pytest>=8.0" -> match; "mkdocs<2" -> no match
+    # shellcheck disable=SC2016  # the awk fields expand on the guest
+    local cmd="awk -F'>=' '/^(pytest|pytest-xdist|matplotlib)>=/ { print \$1, \$2 }'"
+    itf_guest_exec "$1" "$cmd $J27_TREE/requirements-dev.txt"
+}
+
+# _j27_install <leg> <guest-ip> <detail> — share/dev/install-test-deps.sh
+# from the staged tree, the way CI's first step runs it.  The log is an
+# artifact whichever way it goes.
+_j27_install() {
+    local leg="$1" ip="$2" detail="$3" log rc=0
+    log="$ITF_RUN_DIR/leg$leg-install.log"
+    itf_step_start "leg $leg: install-test-deps" "$detail; cap ${J27_INSTALL_CAP}s"
+    itf_guest_exec "$ip" \
+        "cd $J27_TREE && timeout $J27_INSTALL_CAP bash share/dev/install-test-deps.sh" \
+        > "$log" 2>&1 || rc=$?
+    itf_artifact "leg$leg-install" "$log"
+    if (( rc != 0 )); then
+        itf_step fail "leg $leg: install-test-deps" \
+            "rc $rc$(_j27_rc_hint "$rc") — see leg$leg-install.log"
+        return 1
+    fi
+    itf_step pass "leg $leg: install-test-deps" "rc 0"
+}
+
+# _j27_assert_resolved <leg> <guest-ip> — every floored requirement resolves
+# in the guest to at least its staged floor, the three floored packages'
+# requirement graphs are consistent, and the GTK3-Agg backend loads.  Which
+# pytest copy is in use is REPORTED, not judged: pip leaves a distro copy in
+# place whenever it already satisfies the floor.  One PASS or FAIL per
+# claim; returns 1 when any failed.
+_j27_assert_resolved() {
+    local leg="$1" ip="$2" out name floor have where record bad=0 log floors
+    if ! out="$(itf_guest_exec "$ip" "python3 $J27_PROBE 2>&1")"; then
+        itf_step fail "leg $leg: resolved versions" "the probe failed: $out"
+        return 1
+    fi
+    # The floors come from the staged manifest. A listing with none in it
+    # (a reshaped manifest, a listing that failed) would pass below without
+    # checking anything, so it is named instead.
+    if ! floors="$(_j27_floors "$ip")" || [[ -z "${floors//[[:space:]]/}" ]]; then
+        itf_step fail "leg $leg: resolved versions" \
+            "no floored requirement was read from the staged manifest: '${floors:-}'"
+        return 1
+    fi
+    while read -r name floor; do
+        have="$(awk -v n="$name" '$1 == n { print $2 }' <<< "$out")"
+        where="$(awk -v n="$name" '$1 == n { print $3 }' <<< "$out")"
+        record="$(awk -v n="$name" '$1 == n { print $4 }' <<< "$out")"
+        if [[ "$have" != "-" && -n "$have" ]] && _j27_ver_ge "$have" "$floor"; then
+            itf_step pass "leg $leg: $name resolves" "$have >= $floor"
+        else
+            itf_step fail "leg $leg: $name resolves" "$have against the staged floor >= $floor"
+            bad=1
+        fi
+        if [[ "$name" == pytest ]]; then
+            if [[ "$record" == yes ]]; then
+                itf_step info "leg $leg: pytest copy in use" "pip's — $where"
+            else
+                itf_step info "leg $leg: pytest copy in use" \
+                    "the distro's — $where (no RECORD file)"
+            fi
+        fi
+    done <<< "$floors"
+
+    # The probe walks the floored packages' own requirements.  A system-wide
+    # pip check would also judge distro packages (apt-listchanges wants
+    # debconf on the storage baseline) — not this journey's question.
+    log="$ITF_RUN_DIR/leg$leg-deps.log"
+    if itf_guest_exec "$ip" "python3 $J27_PROBE --deps" > "$log" 2>&1; then
+        itf_step pass "leg $leg: requirements of the floored packages" \
+            "every dependency satisfied"
+    else
+        itf_step fail "leg $leg: requirements of the floored packages" \
+            "see leg$leg-deps.log"
+        itf_artifact "leg$leg-deps" "$log"
+        bad=1
+    fi
+
+    log="$ITF_RUN_DIR/leg$leg-gtk3agg.log"
+    if itf_guest_exec "$ip" "timeout 120 xvfb-run -a python3 $J27_PROBE --gtk3agg" \
+            > "$log" 2>&1; then
+        itf_step pass "leg $leg: GTK3-Agg backend loads" \
+            "matplotlib renderer against the system PyGObject"
+    else
+        itf_step fail "leg $leg: GTK3-Agg backend loads" "see leg$leg-gtk3agg.log"
+        itf_artifact "leg$leg-gtk3agg" "$log"
+        bad=1
+    fi
+    return "$bad"
+}
+
+# _j27_run_gate <leg> <guest-ip> — CI's test job after its install step,
+# step for step.  Returns 1 when the gate failed.
+_j27_run_gate() {
+    local leg="$1" ip="$2" log rc=0 hits
+    local gate_out="/root/j27-gate-$leg.log"
+    if itf_guest_exec "$ip" "ln -sfn $J27_TREE/bin/bashinit /root/bashinit"; then
+        itf_step pass "leg $leg: bashinit linked" \
+            "/root/bashinit (the development-machine convention)"
+    else
+        itf_step fail "leg $leg: bashinit linked"
+        return 1
+    fi
+
+    log="$ITF_RUN_DIR/leg$leg-mkdocs.log"
+    itf_step_start "leg $leg: documentation site build" "mkdocs build; cap ${J27_DOCS_CAP}s"
+    if itf_guest_exec "$ip" \
+            "cd $J27_TREE && timeout $J27_DOCS_CAP mkdocs build -f docs/mkdocs.yml" \
+            > "$log" 2>&1; then
+        itf_step pass "leg $leg: documentation site built" \
+            "docs/site (the dev tarball carries none)"
+    else
+        itf_step fail "leg $leg: documentation site built" "see leg$leg-mkdocs.log"
+        itf_artifact "leg$leg-mkdocs" "$log"
+        return 1
+    fi
+
+    log="$ITF_RUN_DIR/leg$leg-gate.log"
+    itf_step_start "leg $leg: tests/run-tests" \
+        "under xvfb, as root with the test pools; cap ${J27_GATE_CAP}s"
+    # PYTEST_ADDOPTS reaches the harness's pytest: a test running past five
+    # minutes dumps its stacks into the gate log, so a stall names itself.
+    local gate_cmd="cd $J27_TREE && PYTEST_ADDOPTS='-o faulthandler_timeout=300'"
+    gate_cmd+=" timeout $J27_GATE_CAP xvfb-run -a bash tests/run-tests --log $gate_out"
+    itf_guest_exec "$ip" "$gate_cmd" \
+        > "$ITF_RUN_DIR/leg$leg-gate-stdout.log" 2>&1 || rc=$?
+    if ! itf_guest_get "$ip" "$gate_out" "$log" > "$ITF_RUN_DIR/leg$leg-gate-fetch.log" 2>&1; then
+        itf_step fail "leg $leg: gate log fetched" \
+            "rc $rc$(_j27_rc_hint "$rc"); no log to read — see leg$leg-gate-fetch.log"
+        return 1
+    fi
+    itf_artifact "leg$leg-gate" "$log"
+    if (( rc != 0 )); then
+        itf_step fail "leg $leg: tests/run-tests" \
+            "rc $rc$(_j27_rc_hint "$rc") — see leg$leg-gate.log"
+        return 1
+    fi
+    # The harness's exit status is the verdict; a suite-failed line under
+    # rc 0 would be the harness contradicting itself.
+    if grep -q 'SUITE FAILED' "$log"; then
+        itf_step fail "leg $leg: tests/run-tests" \
+            "rc 0 but the log names a failed suite — see leg$leg-gate.log"
+        return 1
+    fi
+    itf_step pass "leg $leg: tests/run-tests" "rc 0, no failed suite"
+
+    # Regex: PytestRemovedIn[0-9A-Za-z]*
+    # Purpose: Name each pytest deprecation class the gate log mentions,
+    #          with a count per distinct name.
+    # Example: "PytestRemovedIn9Warning" -> match; "PytestWarning" -> no match
+    hits="$(grep -o 'PytestRemovedIn[0-9A-Za-z]*' "$log" \
+        | sort | uniq -c | tr -s ' ' | tr '\n' ';')"
+    if [[ -n "$hits" ]]; then
+        itf_step info "leg $leg: pytest removal warnings" "$hits (scheduled for a future pytest)"
+    else
+        itf_step info "leg $leg: pytest removal warnings" "none"
+    fi
+
+    log="$ITF_RUN_DIR/leg$leg-docs-integrity.log"
+    local docs_integrity="cd $J27_TREE && timeout $J27_DOCS_CAP"
+    docs_integrity+=" python3 -m pytest tests/python/test_docs_integrity.py -q"
+    if itf_guest_exec "$ip" "$docs_integrity" > "$log" 2>&1; then
+        itf_step pass "leg $leg: documentation integrity" "rc 0"
+    else
+        itf_step fail "leg $leg: documentation integrity" "see leg$leg-docs-integrity.log"
+        itf_artifact "leg$leg-docs-integrity" "$log"
+        return 1
+    fi
+
+    # The payload scenarios create and destroy only test-e2e-* datasets; the
+    # gate must leave nothing behind in the pools it borrowed. The listing
+    # is read on its own first: a pool that cannot be listed is not a clean
+    # one.
+    local listing="" residue_rc=0
+    listing="$(itf_guest_exec "$ip" \
+        'zfs list -H -o name -r zfstest1 zfstest2 zfstest3')" || residue_rc=$?
+    if (( residue_rc != 0 )); then
+        itf_step fail "leg $leg: pool residue check" \
+            "the pools could not be listed (rc $residue_rc): $(tr '\n' '|' <<< "$listing")"
+        return 1
+    fi
+    if grep -qF "test-e2e-" <<< "$listing"; then
+        itf_step fail "leg $leg: pool residue check" "test-e2e-* datasets left behind"
+        return 1
+    fi
+    itf_step pass "leg $leg: pool residue check" "no test-e2e-* datasets remain"
+}
+
+# _j27_leg_upgrade <guest-ip> <gate:0|1> — leg U on the pristine clone; the
+# gate runs here too only when leg G is not selected (the two environments
+# are the same once the install has passed, and the gate is the expensive
+# part).  Returns 1 when the leg failed.
+_j27_leg_upgrade() {
+    local ip="$1" gate="$2" log packaged floor floors premise
+    # Capped like every other step: a held dpkg lock must fail this step,
+    # not hang the journey.
+    premise="timeout $J27_INSTALL_CAP bash -c 'apt-get update -qq && "
+    premise+="DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-pytest'"
+    log="$ITF_RUN_DIR/legU-premise.log"
+    itf_step_start "leg U: premise" \
+        "the packaged python3-pytest, as a developer machine had it; cap ${J27_INSTALL_CAP}s"
+    if itf_guest_exec "$ip" "$premise" > "$log" 2>&1; then
+        itf_step pass "leg U: premise" "packaged python3-pytest installed"
+    else
+        itf_step fail "leg U: premise" "see legU-premise.log"
+        itf_artifact "legU-premise" "$log"
+        return 1
+    fi
+
+    floors="$(_j27_floors "$ip")"
+    floor="$(awk '$1 == "pytest" { print $2 }' <<< "$floors")"
+    if [[ -z "$floor" ]]; then
+        itf_step fail "leg U: staged floor" "no 'pytest>=' line in the staged requirements-dev.txt"
+        return 1
+    fi
+    packaged="$(itf_guest_exec "$ip" "python3 $J27_PROBE 2>/dev/null" \
+        | awk '$1 == "pytest" { print $2 }')"
+    if [[ -z "$packaged" || "$packaged" == "-" ]]; then
+        itf_step fail "leg U: premise" "the packaged pytest does not import — see the probe"
+        return 1
+    fi
+    if _j27_ver_ge "$packaged" "$floor"; then
+        itf_step skip "leg U: upgrade exercised" \
+            "packaged pytest $packaged already satisfies >= $floor; the install still runs"
+    else
+        itf_step info "leg U: upgrade exercised" \
+            "packaged pytest $packaged is below the staged floor >= $floor —" \
+            "the installer must raise it"
+    fi
+
+    _j27_install U "$ip" "over the packaged pytest $packaged" || return 1
+    _j27_assert_resolved U "$ip" || return 1
+    if (( gate )); then
+        _j27_run_gate U "$ip"
+    fi
+}
+
+# _j27_leg_gate <guest-ip> — leg G on the pristine clone.  Returns 1 when
+# the leg failed.
+_j27_leg_gate() {
+    local ip="$1"
+    _j27_install G "$ip" "on the fresh clone" || return 1
+    _j27_assert_resolved G "$ip" || return 1
+    _j27_run_gate G "$ip"
+}
+
+# _j27_rollback_pristine <base> — back to the pools-created checkpoint (the
+# clone as it was before leg U), restarted and re-discovered; the guest
+# record and J_GUEST_IP follow, the way the --rerun path does it.
+_j27_rollback_pristine() {
+    local base="$1" vmid="$J_VMID" ip qname
+    itf_step_start "rollback to pools-created" "vmid $vmid — leg G starts from the pristine clone"
+    if itf_guest_rollback "$base" "$vmid" pools-created --start \
+            > "$ITF_RUN_DIR/guest-rollback-j27.log" 2>&1; then
+        itf_step pass "guest rolled back to pools-created" "vmid $vmid"
+    else
+        itf_step fail "guest rolled back to pools-created" "see guest-rollback-j27.log"
+        return 1
+    fi
+    ip="$(itf_guest_ip "$base" "$vmid" 600)"
+    if [[ -z "$ip" ]]; then
+        itf_step fail "guest IP discovered" "the guest agent reported nothing in 600s"
+        return 1
+    fi
+    if itf_wait_ssh "$ip" 300; then
+        itf_step pass "guest ssh reachable after rollback" "root@$ip"
+    else
+        itf_step fail "guest ssh reachable after rollback" "root@$ip"
+        return 1
+    fi
+    qname="$(itf_qm_name "$base" "$vmid")"
+    echo "$base $vmid $ip${qname:+ $qname}" > "$ITF_RUN_DIR/guest.txt"
+    J_GUEST_IP="$ip"
+}
+
+journey_main() {
+    local gname="j27" failed=0
+    local -a legs=()
+    local leg run_upgrade=0 run_gate=0
+    IFS=',' read -r -a legs <<< "$J27_LEGS"
+    for leg in "${legs[@]}"; do
+        leg="${leg//[[:space:]]/}"
+        case "$leg" in
+            upgrade) run_upgrade=1 ;;
+            gate) run_gate=1 ;;
+            *) itf_step fail "ITF_J27_LEGS" "unknown leg '$leg' (upgrade, gate)"; return 1 ;;
+        esac
+    done
+    if (( ! run_upgrade && ! run_gate )); then
+        itf_step fail "ITF_J27_LEGS" "names no leg: '$J27_LEGS'"
+        return 1
+    fi
+
+    # The gate's pool suites and the install wiring both need the storage
+    # baseline; a product-less profile cannot carry this journey.
+    local profile="${ITF_JOURNEY_TEMPLATE:-storage}"
+    local template base product
+    if [[ "$profile" != storage ]]; then
+        itf_step fail "baseline for the test gate" \
+            "j27 runs on the storage baseline, not '$profile'"
+        return 1
+    fi
+    itf_journey_profile_placement storage > /dev/null || return 1
+    read -r template base product <<< "$ITF_PROFILE_PLACEMENT"
+    if [[ "$product" != installed ]]; then
+        itf_step fail "baseline for the test gate" \
+            "template $template carries no ZFSutilities install —" \
+            "j27 runs on the storage baseline"
+        return 1
+    fi
+
+    itf_step info "journey start" \
+        "j27 test gate in guest; legs=$J27_LEGS template=$template base=$base;" \
+        "sw-source=$ITF_SW_SOURCE repo=$ITF_GITHUB_REPO"
+    _j27_write_probe
+
+    # Stages T + D: the single-node lab (clone, installed-state verify,
+    # test pools — the shared builder), then TODAY's tree in the guest.
+    itf_single_node_lab_main "$gname" --template "$template" --base "$base" \
+        || return 1
+    local guest_ip="$J_GUEST_IP"
+    itf_journey_stage_download "$guest_ip" || return 1
+    _j27_push_probe "$guest_ip" || return 1
+
+    if (( run_upgrade )); then
+        _j27_leg_upgrade "$guest_ip" "$(( ! run_gate ))" || failed=1
+    fi
+
+    if (( run_upgrade && run_gate )); then
+        _j27_rollback_pristine "$base" || return 1
+        guest_ip="$J_GUEST_IP"
+        itf_journey_stage_download "$guest_ip" || return 1
+        _j27_push_probe "$guest_ip" || return 1
+    fi
+
+    if (( run_gate )); then
+        _j27_leg_gate "$guest_ip" || failed=1
+    fi
+
+    if (( failed )); then
+        itf_step info "journey verdict" "at least one leg failed — the FAIL steps above say which"
+    else
+        itf_step info "journey stage reached" "every selected leg green: $J27_LEGS"
+    fi
+    return "$failed"
+}

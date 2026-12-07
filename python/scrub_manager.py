@@ -26,6 +26,7 @@ import session_log
 from backup_config import log_msg as _base_log_msg
 from config_core import get_paths_config, load_config
 from file_locking import file_lock, scrub_state_lock_write
+from logging_config import parse_msg_level
 from zfs_repository import get_default_repository
 
 # ---------------------------------------------------------------------------
@@ -59,12 +60,20 @@ def _get_event_log_path() -> str:
 def _append_scrub_event_log(message: str) -> None:
     """Append a scrub-engine message to the persistent event log.
 
+    Only INFO and above are kept.  DEBUG and VERB lines reach the session
+    log that produced them, but every backup step emits a few ("scrub on
+    'tank' is finished; not pausing"), and each one re-dated the event log
+    on the Logs page while the viewer, at its default level, showed none of
+    them: a scrub log stamped today with nothing in it.
+
     Best effort: when the log directory cannot be created, a WARN is issued
     once per process and the message is dropped from the event log (the
     active sink still received it). Write errors inside ``write_raw_line``
     are swallowed there.
     """
     global _scrub_event_log_warned
+    if parse_msg_level(message) in ("DEBUG", "VERB"):
+        return
     path = _get_event_log_path()
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)

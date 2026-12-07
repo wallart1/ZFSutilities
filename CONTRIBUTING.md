@@ -32,10 +32,15 @@ change that cannot be accepted in its proposed shape.
      skips suites whose requirements (root, ZFS test pools, GUI
      libraries) are unavailable and reports them as skipped, so a run on
      a plain Linux box is still meaningful.
-   - `ruff check .` — if you touched Python (configuration lives in
-     `pyproject.toml`).
+   - `ruff check .` and `ruff format --check .` — if you touched Python
+     (configuration lives in `pyproject.toml`).
+   - The ShellCheck command under *Linting* in
+     [coding-policies.md](docs/docs/developer-guide/coding-policies.md#linting)
+     — if you touched a bash script, library, test or journey.
    - `mkdocs build -f docs/mkdocs.yml` — if you touched the
      documentation.
+   CI (`.github/workflows/tests.yml`) runs both ruff checks and the
+   ShellCheck command on every push and pull request.
 4. Read [AGENTS.md](AGENTS.md) — it is the project's coding contract. The
    short version: no hard-coded installation-specific data in mainline
    code; no deprecated constructs; tests accompany behavior changes;

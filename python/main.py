@@ -7,7 +7,6 @@ root privilege escalation via pkexec, and global CSS styling.
 
 import os
 import re
-import signal
 import subprocess
 import sys
 import time
@@ -16,6 +15,7 @@ import gi
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
+import process_control
 from backup_config import log_msg
 from gi.repository import Gdk, Gio, Gtk
 from paths import get_pid_file_path
@@ -187,33 +187,9 @@ def _pid_file_status(pid):
 
 def _terminate_process(pid, timeout=5.0, sleep_fn=None):
     """Send SIGTERM, wait, then SIGKILL if necessary. Return True if gone."""
-    if sleep_fn is None:
-        sleep_fn = time.sleep
-    if not _is_pid_alive(pid):
-        return True
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except ProcessLookupError:
-        return True
-    except OSError:
-        pass
-
-    waited = 0.0
-    interval = 0.1
-    while _is_pid_alive(pid) and waited < timeout:
-        sleep_fn(interval)
-        waited += interval
-
-    if _is_pid_alive(pid):
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            return True
-        except OSError:
-            pass
-        sleep_fn(0.1)
-
-    return not _is_pid_alive(pid)
+    return process_control.terminate_pid(
+        pid, timeout=timeout, sleep_fn=sleep_fn, is_alive=_is_pid_alive
+    )
 
 
 def _show_wait_dialog(text):

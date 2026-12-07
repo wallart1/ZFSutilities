@@ -2,7 +2,9 @@
 # shellcheck disable=SC1090,SC2034
 # test-archive-engine — Unit tests for the shared archive/unarchive
 # transfer engine's progress display stage (archive_pv_args): mode
-# selection, flag construction, size arming, and fail-open behavior.
+# selection, flag construction, size arming, and fail-open behavior; and
+# its transfer rate prompt (archive_ask_rate): the Enter rule, the
+# unlimited keyword, and the saved default.
 
 builtin source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/test-lib.sh"
 setup_test_env
@@ -23,6 +25,65 @@ reset_state() {
 
 joined_pv_args() {
     printf '%s ' "${archive_pv_args[@]}"
+}
+
+# Stubs for the prompt helper's collaborators. ask_line records the prompt
+# and delivers _ask_answer (or fails with _ask_read_rc); the two node-lib
+# JSON helpers answer _ask_saved_rate (or fail with _ask_get_rc) and record
+# every save. A test sets the knobs, then calls archive_ask_rate the way the
+# scripts do (in a || list).
+_ask_answer=""
+_ask_read_rc=0
+_ask_prompt=""
+_ask_saved_rate=""
+_ask_get_rc=0
+_ask_save_rc=0
+_ask_saves=""
+
+ask_line() {
+    _ask_prompt="$1"
+    [[ "$_ask_read_rc" -eq 0 ]] || return "$_ask_read_rc"
+    printf -v "$2" '%s' "$_ask_answer"
+}
+
+get_json_archive_rate_limit() {
+    [[ "$_ask_get_rc" -eq 0 ]] || return "$_ask_get_rc"
+    printf '%s' "$_ask_saved_rate"
+}
+
+save_json_config_key() {
+    _ask_saves+="${1}=${2}"$'\n'
+    return "$_ask_save_rc"
+}
+
+reset_ask_rate() {
+    clear_test_log_file
+    _ask_answer=""
+    _ask_read_rc=0
+    _ask_prompt=""
+    _ask_saved_rate=""
+    _ask_get_rc=0
+    _ask_save_rc=0
+    _ask_saves=""
+    # A value no answer can produce, so a test can prove the helper left
+    # transfer_rate_limit alone.
+    transfer_rate_limit="sentinel"
+}
+
+# Fail the current test unless the harness log holds $1.
+ask_log_has() {
+    if ! grep -qF -- "$1" "$(get_test_log_file)"; then
+        test_fail "Log lacks '$1'; log:\n$(cat "$(get_test_log_file)")"
+        return 1
+    fi
+}
+
+# Fail the current test when the harness log holds $1.
+ask_log_lacks() {
+    if grep -qF -- "$1" "$(get_test_log_file)"; then
+        test_fail "Log has '$1'; log:\n$(cat "$(get_test_log_file)")"
+        return 1
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -115,6 +176,295 @@ test_pv_args_off_mode_value() {
 }
 
 # ---------------------------------------------------------------------------
+# archive_ask_rate
+# ---------------------------------------------------------------------------
+
+test_ask_rate_prompt_without_saved_rate() {
+    test_start "archive_ask_rate: Enter = unlimited when nothing is saved"
+    reset_ask_rate
+    _ask_answer=""
+
+    local rc=0
+    archive_ask_rate || rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+        test_fail "Unexpected rc $rc"
+        return
+    fi
+    if [[ "$_ask_prompt" != "Transfer rate limit (e.g. 100M; Enter = unlimited): " ]]
+    then
+        test_fail "Prompt reads '$_ask_prompt'"
+        return
+    fi
+    if [[ -n "$transfer_rate_limit" ]]; then
+        test_fail "Enter is not unlimited: '$transfer_rate_limit'"
+        return
+    fi
+    if [[ -n "$_ask_saves" ]]; then
+        test_fail "Enter saved something: '$_ask_saves'"
+        return
+    fi
+    ask_log_lacks "Saved" || return
+
+    test_pass
+}
+
+test_ask_rate_prompt_with_saved_rate() {
+    test_start "archive_ask_rate: Enter = the saved rate, and none is offered"
+    reset_ask_rate
+    _ask_saved_rate="50M"
+    _ask_answer=""
+
+    local rc=0
+    archive_ask_rate || rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+        test_fail "Unexpected rc $rc"
+        return
+    fi
+    local want="Transfer rate limit (e.g. 100M; Enter = 50M, none = unlimited): "
+    if [[ "$_ask_prompt" != "$want" ]]; then
+        test_fail "Prompt reads '$_ask_prompt'"
+        return
+    fi
+    if [[ "$transfer_rate_limit" != "50M" ]]; then
+        test_fail "Enter did not apply the saved rate: '$transfer_rate_limit'"
+        return
+    fi
+    if [[ -n "$_ask_saves" ]]; then
+        test_fail "Enter saved something: '$_ask_saves'"
+        return
+    fi
+    ask_log_lacks "Saved" || return
+
+    test_pass
+}
+
+test_ask_rate_none_clears_saved_rate() {
+    test_start "archive_ask_rate: none runs unlimited and clears the saved rate"
+    reset_ask_rate
+    _ask_saved_rate="50M"
+    _ask_answer="none"
+
+    local rc=0
+    archive_ask_rate || rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+        test_fail "Unexpected rc $rc"
+        return
+    fi
+    if [[ -n "$transfer_rate_limit" ]]; then
+        test_fail "none is not unlimited: '$transfer_rate_limit'"
+        return
+    fi
+    # An empty value is how save_json_config_key removes a key.
+    if [[ "$_ask_saves" != "archive_rate_limit="$'\n' ]]; then
+        test_fail "Saved rate not cleared; saves: '$_ask_saves'"
+        return
+    fi
+    ask_log_has "Saved unlimited transfer rate to JSON config" || return
+    ask_log_lacks "Saved transfer rate limit to JSON config" || return
+
+    test_pass
+}
+
+test_ask_rate_unlimited_keyword_any_case() {
+    test_start "archive_ask_rate: unlimited and none match in any case"
+    local keyword rc failures=""
+    for keyword in Unlimited NONE unlimited; do
+        reset_ask_rate
+        _ask_saved_rate="50M"
+        _ask_answer="$keyword"
+        rc=0
+        archive_ask_rate || rc=$?
+        if [[ "$rc" -ne 0 || -n "$transfer_rate_limit" \
+            || "$_ask_saves" != "archive_rate_limit="$'\n' ]]; then
+            failures+="'${keyword}': rc=${rc} limit='${transfer_rate_limit}'"
+            failures+=" saves='${_ask_saves}'; "
+        fi
+    done
+    # With nothing saved the keyword changes nothing, so nothing is saved.
+    reset_ask_rate
+    _ask_answer="Unlimited"
+    rc=0
+    archive_ask_rate || rc=$?
+    if [[ "$rc" -ne 0 || -n "$transfer_rate_limit" || -n "$_ask_saves" ]]; then
+        failures+="unsaved 'Unlimited': rc=${rc} saves='${_ask_saves}'"
+    fi
+    if [[ -n "$failures" ]]; then
+        test_fail "Keyword mishandled: ${failures}"
+        return
+    fi
+
+    test_pass
+}
+
+test_ask_rate_none_unsaved_saves_nothing() {
+    test_start "archive_ask_rate: none with nothing saved announces no save"
+    reset_ask_rate
+    _ask_answer="none"
+
+    local rc=0
+    archive_ask_rate || rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+        test_fail "Unexpected rc $rc"
+        return
+    fi
+    if [[ -n "$transfer_rate_limit" ]]; then
+        test_fail "none is not unlimited: '$transfer_rate_limit'"
+        return
+    fi
+    if [[ -n "$_ask_saves" ]]; then
+        test_fail "A no-change answer saved something: '$_ask_saves'"
+        return
+    fi
+    ask_log_lacks "Saved" || return
+
+    test_pass
+}
+
+test_ask_rate_typed_rate_saved_as_typed() {
+    test_start "archive_ask_rate: a typed rate runs now and is saved as typed"
+    reset_ask_rate
+    _ask_answer="100M"
+
+    local rc=0
+    archive_ask_rate || rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+        test_fail "Unexpected rc $rc"
+        return
+    fi
+    if [[ "$transfer_rate_limit" != "100M" ]]; then
+        test_fail "Typed rate not applied: '$transfer_rate_limit'"
+        return
+    fi
+    if [[ "$_ask_saves" != "archive_rate_limit=100M"$'\n' ]]; then
+        test_fail "Typed rate not saved as typed; saves: '$_ask_saves'"
+        return
+    fi
+    ask_log_has "Saved transfer rate limit to JSON config" || return
+    ask_log_lacks "Saved unlimited transfer rate to JSON config" || return
+
+    test_pass
+}
+
+test_ask_rate_case_change_is_not_a_save() {
+    test_start "archive_ask_rate: a retyped saved rate in another case saves nothing"
+    reset_ask_rate
+    _ask_saved_rate="50m"
+    _ask_answer="50M"
+
+    local rc=0
+    archive_ask_rate || rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+        test_fail "Unexpected rc $rc"
+        return
+    fi
+    if [[ "$transfer_rate_limit" != "50M" ]]; then
+        test_fail "Typed rate not applied: '$transfer_rate_limit'"
+        return
+    fi
+    if [[ -n "$_ask_saves" ]]; then
+        test_fail "Case-only difference saved; saves: '$_ask_saves'"
+        return
+    fi
+    ask_log_lacks "Saved" || return
+
+    test_pass
+}
+
+test_ask_rate_invalid_answer_returns_1() {
+    test_start "archive_ask_rate: an invalid answer fails and names the keyword"
+    reset_ask_rate
+    _ask_saved_rate="50M"
+    _ask_answer="wat"
+
+    local rc=0
+    archive_ask_rate || rc=$?
+    if [[ "$rc" -eq 0 ]]; then
+        test_fail "Invalid answer reported success"
+        return
+    fi
+    if [[ "$transfer_rate_limit" != "sentinel" ]]; then
+        test_fail "Invalid answer set the limit: '$transfer_rate_limit'"
+        return
+    fi
+    if [[ -n "$_ask_saves" ]]; then
+        test_fail "Invalid answer saved something: '$_ask_saves'"
+        return
+    fi
+    ask_log_has "Invalid rate limit 'wat'" || return
+    # With a saved rate an empty answer is the saved rate, so the guidance
+    # must name the keyword and must not tell the operator to leave it empty.
+    ask_log_has "greater than zero, or none" || return
+    ask_log_lacks "empty for unlimited" || return
+
+    test_pass
+}
+
+test_ask_rate_read_failure_returns_1() {
+    test_start "archive_ask_rate: a failed read returns 1 and saves nothing"
+    reset_ask_rate
+    _ask_saved_rate="50M"
+    _ask_read_rc=1
+
+    local rc=0
+    archive_ask_rate || rc=$?
+    if [[ "$rc" -eq 0 ]]; then
+        test_fail "Failed read reported success"
+        return
+    fi
+    if [[ "$transfer_rate_limit" != "sentinel" ]]; then
+        test_fail "Failed read set the limit: '$transfer_rate_limit'"
+        return
+    fi
+    if [[ -n "$_ask_saves" ]]; then
+        test_fail "Failed read saved something: '$_ask_saves'"
+        return
+    fi
+
+    test_pass
+}
+
+test_ask_rate_saved_rate_read_failure_returns_1() {
+    test_start "archive_ask_rate: a saved rate that cannot be read returns 1, asks nothing"
+    reset_ask_rate
+    _ask_get_rc=1
+
+    local rc=0
+    archive_ask_rate || rc=$?
+    if [[ "$rc" -eq 0 ]]; then
+        test_fail "Unreadable saved rate reported success"
+        return
+    fi
+    if [[ -n "$_ask_prompt" ]]; then
+        test_fail "Asked for a rate with the saved one unreadable: '$_ask_prompt'"
+        return
+    fi
+    if [[ "$transfer_rate_limit" != "sentinel" || -n "$_ask_saves" ]]; then
+        test_fail "An unreadable saved rate set '$_ask_saves' or '$transfer_rate_limit'"
+        return
+    fi
+    ask_log_has "FATAL: Could not read the saved archive rate limit" || return
+
+    test_pass
+}
+
+test_ask_rate_save_failure_returns_1() {
+    test_start "archive_ask_rate: a failed save returns 1 without the saved line"
+    reset_ask_rate
+    _ask_answer="100M"
+    _ask_save_rc=1
+
+    local rc=0
+    archive_ask_rate || rc=$?
+    if [[ "$rc" -eq 0 ]]; then
+        test_fail "Failed save reported success"
+        return
+    fi
+    ask_log_lacks "Saved transfer rate limit to JSON config" || return
+
+    test_pass
+}
+
+# ---------------------------------------------------------------------------
 # Run
 # ---------------------------------------------------------------------------
 
@@ -127,6 +477,17 @@ test_pv_args_tty_with_size
 test_pv_args_empty_size_disarms_s
 test_pv_args_missing_pv_fails_open
 test_pv_args_never_rate_limits
+test_ask_rate_prompt_without_saved_rate
+test_ask_rate_prompt_with_saved_rate
+test_ask_rate_none_clears_saved_rate
+test_ask_rate_unlimited_keyword_any_case
+test_ask_rate_none_unsaved_saves_nothing
+test_ask_rate_typed_rate_saved_as_typed
+test_ask_rate_case_change_is_not_a_save
+test_ask_rate_invalid_answer_returns_1
+test_ask_rate_read_failure_returns_1
+test_ask_rate_saved_rate_read_failure_returns_1
+test_ask_rate_save_failure_returns_1
 
 test_summary
 teardown_test_env

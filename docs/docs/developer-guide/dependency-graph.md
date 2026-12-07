@@ -42,8 +42,9 @@ names are the same on Ubuntu, Linux Mint, and Proxmox VE.
 
 `requirements-dev.txt` is the complete list of Python packages the project
 installs with pip. It names the test runner, the chart renderer the CI suites
-exercise, and the documentation tooling. `share/dev/install-test-deps.sh`
-installs pip packages from that file and from nowhere else.
+exercise, the documentation tooling, and the linter the CI lint job runs.
+`share/dev/install-test-deps.sh` installs pip packages from that file and
+from nowhere else.
 
 A package named on a command line inside a script is invisible to GitHub. The
 tests refuse such a line for that reason.
@@ -65,6 +66,10 @@ workflow, and nothing merges without review.
 - **MkDocs stays below 2** — MkDocs 2.x is incompatible with this project. The
   manifest pins `mkdocs<2`, and the `ignore` rule in `dependabot.yml` keeps
   Dependabot from proposing any 2.x release.
+- **ruff is pinned exactly** — its format rules move between minor versions,
+  and CI's `ruff format --check` must judge a change by the rules of the
+  machine that wrote it. Dependabot's proposal to move the pin is where a
+  newer ruff, and any reformat it asks for, is reviewed.
 
 ## What the graph does not cover
 
@@ -76,8 +81,10 @@ workflow, and nothing merges without review.
 - **Test-environment-only packages.** `share/dev/install-test-deps.sh` also
   installs `shellcheck`, `xvfb`, and `xauth` for the test suites. The
   installers do not require them, so they are not listed.
-- **Maintainer tools.** `ruff`, `pyright`, and `PyGObject-stubs` are described
-  in `python/Prerequisites.md`. They belong to no manifest.
+- **Maintainer tools.** `pyright` and `PyGObject-stubs` are described in
+  `python/Prerequisites.md`. They belong to no manifest. (`ruff` belonged
+  here until the CI lint job needed its version pinned; the pip manifest
+  now declares it.)
 
 ## Adding or changing a dependency
 

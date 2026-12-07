@@ -66,6 +66,7 @@ DEBUG:  VERB:  INFO:  WARN:  FATAL:  [none]
 | `FATAL: Unable to roll back to snapshot .....` | `zfs rollback -r` itself failed | Script aborts (exit 8) |
 | `FATAL: Failed to determine common snapshot for .....` | Common-snapshot handling returned an unexpected result (rollback failure or an unhandled `zfscommsnap` return code — see also the `WARN: Unhandled return code=... from zfscommsnap` line just above) | Script aborts (exit 8) |
 | `INFO: Found resume token for .... Preparing to resume transfer.` | The destination has a live receive resume token; an interrupted transfer resumes instead of restarting | Informational; the token is validated next |
+| `INFO: zfs send -t <token>` / `INFO: zfs receive -u -s ....` | The resumed transfer's exact commands. The resumed receive always carries `-s`, so an interrupted resume keeps its partial dataset instead of losing it | Informational |
 | `WARN: Resume token is invalid or stale. Aborting resume token.` | The token probe matched a known stale pattern | The token is discarded (`zfs receive -A`) and the dataset is retried fresh |
 | `WARN: Resume token validation failed with unexpected error: ...` | The token probe failed with an unrecognized error | autoproceed aborts the token and retries; non-interactive runs skip the dataset; interactive runs get the [A]/[S]/[Q] menu |
 | `INFO: Options: [A] Abort resume token and retry (may trigger full copy) [S] Skip this dataset [Q] Quit` | Interactive menu for the resume-token error | A aborts the token and retries, S skips the dataset, Q exits 8 |
@@ -124,7 +125,7 @@ DEBUG:  VERB:  INFO:  WARN:  FATAL:  [none]
 | `WARN: Property manifest ... records a different dataset than ... — replay skipped for .....` | The manifest's dataset header does not match the dataset being restored (wrong or renamed file) | The restore itself is unaffected |
 | `WARN: Property manifest ... failed its sha256 check — replay skipped for .....` | The manifest body does not match its recorded checksum (corrupt or hand-edited) | The restore itself is unaffected |
 | `WARN: Cannot derive a property-manifest store from ... — replay skipped for .....` | The backup-copy name has fewer than two components, so no manifest store can be derived | Informational; restores always pass multi-component names |
-| `WARN: Property replay for ... skipped (lock manager not loaded).` / `WARN: Property replay for ... skipped (lock conflict on ...).` | The replay could not take its write lock on the destination dataset | The restore itself is unaffected; re-run `zfsreplayprops` when the lock is free |
+| `WARN: Property replay for ... skipped (lock manager not loaded).` / `WARN: Property replay for ... skipped (lock conflict on ...).` / `WARN: Property replay for ... skipped (lock conflict on store ...).` / `WARN: Property replay for ... skipped (operator skipped the store lock on ...).` | The replay could not take a write lock — on the destination dataset, or on the manifest store it reads (`store ...`; the store's mount is shared between jobs, so every read and every unmount of it waits for that lock). The last form is the operator's own `S` at the lock prompt, not a conflict left standing | The restore itself is unaffected; re-run `zfsreplayprops` when the lock is free |
 | `WARN: No property-manifest store ... — ... keeps its inherited defaults (backup predates property manifests).` | The backup root has no manifest dataset at all — it predates the feature | Informational; the next backup of that root creates the store |
 | `WARN: No snapshots on ... — property replay skipped for .....` | The backup copy has no snapshots, so there is no generation to look up | Informational; nothing was restored for it either |
 | `WARN: No property manifest for ... in ... — ... keeps its inherited defaults.` | The store exists but holds no manifest for that dataset | Informational; the dataset's first post-feature backup records one |
@@ -338,9 +339,14 @@ Executes a built step list (backup, offsite, restore, prune) in the GUI. Message
 | Message prefix | Meaning | Response |
 | -------------- | ------- | -------- |
 | `INFO: Starting ...: ... step(s)` | Run start record (label plus step count) after session-log creation and rsync-log truncation | First step spawns |
+| `WARN: Rsync log not cleared today on ...: ... stayed in use for ...s` | The once-a-day rsync-log truncate gave up waiting for its exclusive lock: an rsync log handle (this host's path is named) was still held open — a run still appending, or one that never closed it | The backup starts anyway and the day's rsync output joins yesterday's; if no run is appending, look for the process holding the lock file |
 | `INFO: Interrupting lock wait` | Cancel requested while the child is waiting for a dataset lock | SIGINT sent to the child to break the wait |
+| `INFO: Replacing a queued start that had not begun` | Two starts arrived while the previous run's step was still stopping; one run begins when it has ended, and the newer start is the one that describes it | The earlier start is dropped; one run begins once the stop has ended |
+| `INFO: Stopping ...` | A cancel sent SIGTERM to the step's whole process group: the step shell and every process it started (a `zfs send`/pacer/`zfs receive` pipeline included) | The regular process check watches the group; the run ends as cancelled once it is gone, or at the 15 s bound. SIGKILL and the survivor WARNs come from [process_control](#process_control) |
+| `WARN: Could not signal the step processes on ...: ...` | The group exists but the signal to it failed; the host and the error are named | The stop is still watched to its bound |
+| `WARN: Unexpected error while stopping step: ...` | An exception in the stop check | The run ends as cancelled; what is still running is not waited for |
 | `WARN: Post-step callback failed during cancel: ...` | A step post-callback raised during cancellation | Cancel path continues |
-| `INFO: ... cancelled` | Cancel completed, or a step rc=9 user abort ended the run | Trailer written with cancelled status; history entry recorded as cancelled, so the run stays in the Dashboard **Tasks** list; completion callback fires with cancelled=True |
+| `INFO: ... cancelled` | The cancelled step's processes have ended (or the stop's bound was reached), or a step rc=9 user abort ended the run | Trailer written with cancelled status; history entry recorded as cancelled, so the run stays in the Dashboard **Tasks** list; completion callback fires with cancelled=True |
 | `WARN: Error launching: ...` | Spawning a step failed (OSError/FileNotFoundError) | Paired with the FATAL below. |
 | `FATAL: Could not launch step: ...` | A main-list step could not be spawned; the step is treated as failed (its post-callback stays unrun) | Run finishes rc=1 (the post-backup/finally step, if any, still runs first) |
 | `WARN: Pre-step callback failed: ...` | Step pre-callback raised before spawn | Step still runs |
@@ -362,6 +368,16 @@ Executes a built step list (backup, offsite, restore, prune) in the GUI. Message
 | `WARN: Could not restore previous session log: ...` | Restoring the pre-run session-log target failed | Session-log target may still point at the finished run's file |
 | `WARN: on_complete callback failed: ...` | Page-level completion callback raised | Runner already finished; error logged only |
 | `DEBUG: Could not remove stdout source: ...` / `Could not remove stderr source: ...` / `Could not access main context for cleanup: ...` | GLib source cleanup failures during I/O teardown | Teardown continues |
+
+### [process_control](../commands-and-modules/python-modules.md#process_controlpy)
+
+Stops a step's process group with a bound on every wait. Both runners issue these lines: `backup_runner` from its 250 ms check, `profile_runner` from its timed read loop.
+
+| Message prefix | Meaning | Response |
+| -------------- | ------- | -------- |
+| `WARN: Step processes did not stop on ... after 10s; sending SIGKILL` | A cancelled step's process group outlived its SIGTERM: a process is ignoring the signal or waiting in the kernel | SIGKILL is sent to the group; the run ends once the group is gone |
+| `WARN: Step processes still stopping on ... after 15s: <pid> <name>, ...` | The stop's bound was reached with processes alive; the host and each pid and name are listed | The run ends (recorded as cancelled); the processes are left to exit on their own |
+| `WARN: ...: pid <n> (<name>) state <S>, wait <channel>` | One line per process still alive at the bound: its scheduler state (`D` is an uninterruptible kernel wait) and the kernel function it waits in | Diagnostic; the state is a recorded fact for a later investigation |
 
 ### [command_builders](../commands-and-modules/python-modules.md#command_builderspy)
 
@@ -704,6 +720,13 @@ Releases holds matching tag patterns (used by the offsite release pipeline), or 
 | `WARN: Could not acquire write lock on ...; aborting.` | The subtree's write lock is unavailable | Aborts (return 1); resolve the lock |
 | `VERB: Hold <tag> already present on <snap>` | The tag is already held on that snapshot — normal when nested datasets are matched by both their own call and their parent subtree call | Treated as success; visible in the GUI log viewers when the level filter is `VERB` or `DEBUG` |
 | `WARN: Could not apply hold <tag> to <snap>` | A hold failed for a reason other than the tag already being present | Return 1; check the pool and dataset state |
+| `STALL: A hold on '<snapshot>' has not completed after <n>s.` ... `Choice [W/S/A]:` | Interactive only. One `zfs hold` has not completed after `ZFSHOLD_RESOLVE_AFTER_SECONDS` (60 by default). The block names the tag and what is loading the pool: a running `zfs send` or `zfs receive` with its PID, a scrub or resilver, or else the hold process's state and kernel wait. The dataset's write lock is already held by this call, so no lock conflict is possible here | `W` (or Enter) keeps waiting and asks again after `ZFSLOCK_WAIT_INTERVAL`; `S` leaves this snapshot unheld and goes on (the call then returns 1); `A` ends the operation. Any other answer prints `Invalid choice. Please enter W, S or A.` and asks again |
+| `INFO: Hold on '<snapshot>' is waiting: <finding>` | Non-interactive, and `ZFSLOCK_HEADLESS_WAIT_SECONDS` is above zero. A slow hold is being waited for; one line per finding, logged once when the wait starts | Nothing to do; the run continues when the hold completes |
+| `WARN: Hold on '<snapshot>' is waiting: <finding>` | Non-interactive. The wait for a slow hold is over; the findings are logged again because they may have changed since the wait started | The run aborts with the FATAL line below; address the named transfer, scan, or stuck process |
+| `FATAL: Hold on '<snapshot>' did not complete in non-interactive mode; waited <n>s. Aborting.` | A slow hold outlived `ZFSLOCK_HEADLESS_WAIT_SECONDS` (zero by default, which aborts at once) | Return 1; the operation ends |
+| `WARN: Stopped waiting for hold <tag> on <snap> after <n>s` | Interactive. The operator chose `S`; this snapshot stays unheld | The call returns 1; add the hold later or rerun |
+| `WARN: Abort chosen while waiting for hold <tag> on <snap>` | Interactive. The operator chose `A` | The operation ends with `FATAL: Aborting hold operation on <dataset>` |
+| `FATAL: Aborting hold operation on <dataset>` | A slow hold ended the call by abort | Return 1; the lock is released |
 
 ### [zfsholds](../commands-and-modules/commands.md#zfsholds)
 
@@ -859,7 +882,9 @@ Never stops a running VM itself; the stopped-VM gate aborts instead.
 | `INFO: ✓ Archived: ...` | The zvol's archive completed | Informational |
 | `FATAL: Failed to archive ...` | The per-zvol transfer failed (details above) | Script aborts |
 | `INFO: ✓ Saved transfer rate limit to JSON config` | The entered rate limit differs from the saved default (compared case-insensitively) and was persisted as typed | Informational |
-| `FATAL: Invalid rate limit '...' — use a rate value ...` | The entered rate limit is not a digits-plus-suffix rate value (and not empty) | Script aborts; re-run with e.g. 100M or leave empty |
+| `INFO: ✓ Saved unlimited transfer rate to JSON config` | The operator answered `none` (or `unlimited`) while a rate was saved; the saved key was removed, so the next prompt offers Enter = unlimited | Informational |
+| `FATAL: Invalid rate limit '...' — use a rate value ...` | The entered rate limit is not a digits-plus-suffix rate value, the keyword `none`/`unlimited`, or an empty answer | Script aborts; re-run with e.g. 100M or `none` |
+| `FATAL: Could not read the saved archive rate limit` / `FATAL: Could not read the transfer rate limit answer` / `FATAL: Could not save the transfer rate limit to JSON config` | The rate prompt could not do its job: the saved default did not read, the answer did not read (no input to read), or the new default did not save; the config reader's or saver's own error line precedes | Script aborts; fix the config file or run from a terminal |
 | `WARN: Incomplete archive dataset from an interrupted run:` / `WARN: ... removing and re-archiving ...` | The dataset exists without its post-verification @archive snapshot — unverified leftover | Informational; it is destroyed and re-made automatically |
 | `INFO: ✓ Already archived (verified) — skipping: ...` | Re-run skip: the dataset carries @archive, a METHOD= sidecar, and the volblocksize its method implies | Informational |
 | `INFO: --- Step 3: Verifying archive ---` | Phase milestone; the verification gate begins | Informational |
@@ -902,7 +927,7 @@ Never stops a running VM itself; the stopped-VM gate aborts instead.
 | `FATAL: Missing .disk_info sidecar file(s):` | The `.disk_info` sidecar is absent (list printed); it is load-bearing for config/iSCSI rebuild | Script aborts; the archive is incomplete |
 | `FATAL: Every disk in an archive must carry a .disk_info sidecar. An archive without them predates the sidecar format — ...` | Continuation of the missing-sidecar FATAL: an archive with no sidecars anywhere predates the sidecar format, so there is no recorded disk key, config text, or iSCSI layout to rebuild from | Script aborts; pre-sidecar archives need the manual restore procedure (see the unarchive-vm documentation) |
 | `WARN: Missing volblocksize sidecar (informational): ...` | No `.original_volblocksize` sidecar; harmless for raw-method restores (the stream carries volblocksize) | Informational unless the archive's method is copy |
-| `INFO: ✓ Saved transfer rate limit to JSON config` / `FATAL: Invalid rate limit '...'` | Restore-side rate prompt (shared JSON default with archive-vm) | Informational / re-run with a rate value or empty |
+| `INFO: ✓ Saved transfer rate limit to JSON config` / `INFO: ✓ Saved unlimited transfer rate to JSON config` / `FATAL: Invalid rate limit '...'` / `FATAL: Could not read the saved archive rate limit` / `FATAL: Could not read the transfer rate limit answer` / `FATAL: Could not save the transfer rate limit to JSON config` | Restore-side rate prompt, the same prompt as archive-vm (shared JSON default); the second line follows an answer of `none` while a rate was saved | Informational / re-run with a rate value or `none` / script aborts on the FATAL lines |
 | `FATAL: Rate limit set but pace_stream.py not found` | An effective rate (prompted limit or enclosure cap) is active but the pacer helper cannot be resolved beside the library (broken or partial deployment) | Script aborts before any bytes move — restore `lib/pace_stream.py` |
 | `INFO: Enclosure rate cap applied: ...` | Per-enclosure rate governance: the shared resolver tightened this restore run below its own rate limit (or imposed one where none was set); the printed rate is what the pacer enforces | Informational |
 | `WARN: Enclosure rate resolution failed; ignoring enclosure caps for this transfer` | The shared resolver (`lib/enclosure_rate.py`) exited nonzero (its own error line precedes); the fail-open policy runs the restore run at its own rate limit only (or unlimited) rather than blocking | Informational; investigate the resolver error above when enclosure caps are configured |
@@ -1562,7 +1587,7 @@ online pool (two-node only; silently no-ops in single-node mode).
 | `INFO: Targets: ..., backstores: ...` | Live-topology summary before rendering the map | Informational |
 | `INFO: Pool ... is offline — state map not written there` | A configured pool is not imported; the map is still written to every online pool | Informational; expected for deliberately offline pools |
 | `INFO: ✓ Created dataset ... (first use)` / `WARN: Could not create dataset ... (...) — pool ... skipped` | The `<pool>/zfsutilities` dataset was created, or creation failed (the message carries the `zfs` error text) | On failure, check pool health/permissions and rerun |
-| `WARN: ... is locked by <script> (pid <pid>, since <acquired>) — pool ... skipped` / `WARN: Could not verify the lock on ... — pool ... skipped` | The state dataset's write lock is held by another operation, or the lock manager could not answer. The pool is left untouched for this run | Let the holder finish (the Dashboard's Active Locks list shows it), then rerun |
+| `WARN: ... is locked by <holder> (pid <pid>, since <acquired>) — pool ... skipped` / `WARN: Could not verify the lock on ... — pool ... skipped` | The state dataset's write lock is held by another operation, or the lock manager could not answer. `<holder>` is the lock's caller (the job it was taken for) when it records one, and its script otherwise. The pool is left untouched for this run | Let the holder finish (the Dashboard's Active Locks list shows it), then rerun |
 | `WARN: Pool ... skipped — the lock manager is not loaded (source_helper zfslockmanager)` | The calling script did not load the lock manager; the helper refuses every pool rather than write without a lock | Installation defect: report it |
 | `FATAL: Lock manager unavailable — no pool dataset can be opened` | The lock manager could not start, so no pool dataset may be opened | Check that `/run/lock/zfsutilities` can be created, then rerun |
 | `INFO: ✓ Mounted ... temporarily — it was not mounted; unmounted again at the end` / `VERB: Unmounted ... (temporary mount from this run)` | The state dataset was not mounted when the run started: it was mounted for this run only and returned to unmounted | Informational; the pool keeps its unmounted state |
@@ -1772,7 +1797,7 @@ Sourced library providing lock acquire/check/release. On conflict, interactive c
 | `WARN: Failed to create lock file ...` / `WARN: Failed to install lock file ...` | The lock file could not be written | Check the locks directory |
 | `WARN: Cannot release lock owned by PID ... (we are ...)` | Ownership gate: another process holds the lock id | Release from the owning process or use force |
 | `FATAL: Lock conflict on '...' in non-interactive mode[; waited ...s]. Aborting.` | Headless gate: a conflict persists and no interactive resolution is possible | The operation aborts; resolve the lock and rerun |
-| `INFO`/`WARN: Lock conflict on '...': held by dataset='...' type=... pid=... script='...' acquired='...' description='...' [host='...']` | Holder details for the lock(s) blocking a headless acquisition — logged once at INFO when the headless wait starts, and again at WARN immediately before the abort | Diagnostic: identifies the blocking holder(s) in the session log; remote conflicts carry `host=` and may omit `acquired`/`description` |
+| `INFO`/`WARN: Lock conflict on '...': held by dataset='...' type=... pid=... script='...' [caller='...'] acquired='...' description='...' [host='...']` | Holder details for the lock(s) blocking a headless acquisition — logged once at INFO when the headless wait starts, and again at WARN immediately before the abort. `caller=` names the job the blocking lock was taken for; it appears when the lock records one | Diagnostic: identifies the blocking holder(s) in the session log; remote conflicts carry `host=` and may omit `acquired`/`description` |
 | `INFO: Removed stale lock on ...; retrying acquisition.` | The conflicting lock's holder is dead; removed without asking | Informational |
 | `WARN: Force-released [remote ]lock on ... (was held by ... PID ...[ on ...])` | The operator force-released a lock via the F menu choice | Audit note; the acquisition retries |
 | `VERB: Converted lock on ... from '...' to '...'` | Same-PID conversion: the process asked for a stronger lock type on a dataset it already holds, and the lock file was rewritten in place | Informational; the fence stayed continuous (no release/re-acquire window) |
@@ -2804,6 +2829,9 @@ The GUI application shell: startup config checks, close confirmation, docs ancho
 | -------------- | ------- | -------- |
 | `WARN: No pools registered — add pools in the Pools tab` / `No backup steps configured — configure in the Backup tab` / `No offsite steps configured — configure in the Offsite tab` / `Checkagainst table is empty — configure in the Checkagainst tab` | Startup config checks found an empty area | Configure the named tab |
 | `WARN: Could not collect running tasks: ...` | Exception while building the close-confirmation task list | Close dialog proceeds with an empty list |
+| `INFO: Stopping running tasks before quit` | A confirmed quit is stopping every task the dialog listed, each through its own cancel | A **Please wait: stopping running tasks...** dialog covers the window for up to 15 s, then the GUI quits |
+| `WARN: ... ended by force on quit; its log has no ending` | A runner still held a step when the quit's wait ended; the step's process group was killed | The GUI quits; that run's session log has no `# END` trailer |
+| `WARN: Could not end ... on quit: ...` | Killing that leftover step failed; the error is named | The GUI quits; check for the process by hand |
 | `INFO: Documentation editor set to: ...` | The editor-choice dialog was confirmed and the command persisted | Future edit links use this editor |
 | `WARN: No documentation anchor for page '...'` | Help-with-page has no docs anchor mapping for the current page | Docs viewer not opened |
 | `VERB: Action: ...` | An action button was clicked but no handler exists for that page+label (dispatch miss) | Nothing executed |
@@ -2992,6 +3020,7 @@ Headless runner for scheduled profiles (cron): loads a profile JSON, builds its 
 | `WARN: Pre-step callback failed: ...` / `WARN: Post-step callback failed: ...` | The scrub-pause/resume callback raised | The step still runs |
 | `WARN: Step exited with rc=...` | A step returned non-zero | Fatal steps abort the run; non-fatal continue |
 | `WARN: Step terminated by cancellation (rc=...)` | The operator cancelled the run and the in-flight step's process group was terminated | No further steps start |
+| `WARN: Step cancelled with processes still running; moving on` | A cancelled step's processes outlived the stop's bound; the lines from [process_control](#process_control) above name them | The step counts as cancelled (rc=125); no further steps start |
 | `FATAL: Profile cancelled by operator — aborting before next step` | Cancellation was observed at a step boundary | Remaining steps skipped; run recorded as cancelled with rc=125 |
 | `FATAL: Aborting run because step failed` | A fatal step failed; the remaining steps are skipped | The run aborts with the step's rc |
 | `WARN: ... failed: ...` | Rsync failure diagnosis appended to the step | Informational; run continues per fatality |

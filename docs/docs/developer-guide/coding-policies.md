@@ -43,6 +43,13 @@ Key foundational practices:
   optional: a declare executed in `source_helper`'s function frame
   leaves an element-less array that `set -u` callers cannot length-check
   (`${#name[@]}` aborts with "unbound variable").
+- **Default every field of an array filled by `read -a`.** `read -a` drops a
+  trailing empty field, so a record whose last column is empty arrives one
+  field short, and a bare `${fields[6]}` of that column aborts a strict
+  script "unbound variable". Read each field as `${fields[N]:-}`;
+  `tests/test-strict-mode` enforces it. A suite that sources a strict
+  script and then relaxes strict mode cannot see such an abort: run the
+  function under test in a subshell with `set -euo pipefail` to.
 - **Default every read behind a terminal check.** A branch gated on
   `[[ -t 0 ]]` runs in terminal and GUI sessions only; the test suites
   feed stdin from a pipe, so they never execute it. An unset read there
@@ -542,3 +549,10 @@ When a warning cannot be avoided without changing behavior (for example, a
 global set intentionally for a sourced helper, or intentional word splitting of
 a shell option string), suppress it with a per-line
 `# shellcheck disable=SCXXXX` comment that explains why.
+
+Continuous integration runs the two ruff checks and this ShellCheck command
+on every push and pull request (`.github/workflows/tests.yml`, the `lint`
+job). It installs ruff from `requirements-dev.txt`, which pins the version
+exactly, so CI judges a change by the same format rules as the machine that
+wrote it; a newer ruff is a reviewed change to that pin. ShellCheck is the
+runner image's own package, 0.9.0.

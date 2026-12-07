@@ -828,6 +828,160 @@ test_replay_switches_between_stores() {
     test_pass
 }
 
+test_replay_reads_under_the_store_lock() {
+    test_start "replay holds the store's write lock for as long as it reads the store"
+
+    reset_state
+    add_store backup/tank/zfsutilities-manifests "$_rmock_store"
+    add_snap backup/tank/src/data daily-20261102T0500Z-d
+    write_manifest "$_rmock_store" tank/src/data daily-20261102T0500Z-d \
+        compression=lz4
+    local rc=0
+    propmanifest_replay backup/tank/src/data tank/src/data || rc=$?
+    assert_rc 0 "$rc"
+
+    # Every step must be recorded, in this order: the destination lock,
+    # the store lock, the mount, the store's release, the properties, the
+    # destination's release. An unmount of the store by another job waits
+    # for the store lock, so the mount cannot leave mid-read.
+    local store="backup/tank/zfsutilities-manifests"
+    local dest="tank/src/data"
+    local step
+    local -a steps=(
+        "zfslock_wait_or_resolve $dest w"
+        "zfslock_wait_or_resolve $store w"
+        "zfs mount $store"
+        "zfslock_release mock-lock-$store"
+        "zfs set compression=lz4 $dest"
+        "zfslock_release mock-lock-$dest"
+    )
+    local previous=0 line
+    for step in "${steps[@]}"; do
+        line=$(grep -n -F -- "$step" "$_zfs_capture_file" | head -n 1 | cut -d: -f1)
+        if [[ -z "$line" ]]; then
+            test_fail "step never recorded: '$step' in $(cat "$_zfs_capture_file")"
+            return
+        fi
+        if (( line <= previous )); then
+            test_fail "steps out of order at '$step' ($line after $previous): \
+$(cat "$_zfs_capture_file")"
+            return
+        fi
+        previous="$line"
+    done
+    test_pass
+}
+
+test_replay_store_lock_conflict_fails_open() {
+    test_start "a store lock conflict WARNs and skips the dataset, releasing the destination"
+
+    reset_state
+    add_store backup/tank/zfsutilities-manifests "$_rmock_store"
+    add_snap backup/tank/src/data daily-20261102T0500Z-d
+    write_manifest "$_rmock_store" tank/src/data daily-20261102T0500Z-d \
+        compression=lz4
+    local saved_wait saved_release
+    saved_wait=$(declare -f zfslock_wait_or_resolve)
+    saved_release=$(declare -f zfslock_release)
+    # The destination lock is granted; the store's wait is aborted, as a
+    # headless conflict or an Abort answer aborts it (lock manager code 1).
+    zfslock_wait_or_resolve() {
+        [[ "$1" == "backup/tank/zfsutilities-manifests" ]] && return 1
+        echo "zfslock_wait_or_resolve $1 $2" >> "$_zfs_capture_file"
+        zfslock_id="mock-lock-$1"
+        return 0
+    }
+    zfslock_release() { echo "zfslock_release $*" >> "$_zfs_capture_file"; }
+    local rc=0
+    propmanifest_replay backup/tank/src/data tank/src/data || rc=$?
+    eval "$saved_wait"
+    eval "$saved_release"
+    assert_rc 0 "$rc"
+    assert_contains "$(get_log)" \
+        "WARN: Property replay for tank/src/data skipped (lock conflict on store \
+backup/tank/zfsutilities-manifests)."
+    if grep -q "zfs set" "$_zfs_capture_file"; then
+        test_fail "no property may be set when the store cannot be locked"
+        return
+    fi
+    if [[ "$(grep -c zfslock_release "$_zfs_capture_file")" != "1" ]]; then
+        test_fail "the destination lock must be released exactly once"
+        return
+    fi
+    test_pass
+}
+
+test_replay_store_lock_skipped_by_the_operator_says_so() {
+    test_start "a store lock the operator chose to skip is named as skipped, not as a conflict"
+
+    reset_state
+    add_store backup/tank/zfsutilities-manifests "$_rmock_store"
+    add_snap backup/tank/src/data daily-20261102T0500Z-d
+    write_manifest "$_rmock_store" tank/src/data daily-20261102T0500Z-d \
+        compression=lz4
+    local saved_wait saved_release
+    saved_wait=$(declare -f zfslock_wait_or_resolve)
+    saved_release=$(declare -f zfslock_release)
+    # The store's wait answers 2: the operator's Skip at the prompt (lock
+    # manager code 2), which is a choice, not a conflict left standing.
+    zfslock_wait_or_resolve() {
+        [[ "$1" == "backup/tank/zfsutilities-manifests" ]] && return 2
+        echo "zfslock_wait_or_resolve $1 $2" >> "$_zfs_capture_file"
+        zfslock_id="mock-lock-$1"
+        return 0
+    }
+    zfslock_release() { echo "zfslock_release $*" >> "$_zfs_capture_file"; }
+    local rc=0 log
+    propmanifest_replay backup/tank/src/data tank/src/data || rc=$?
+    eval "$saved_wait"
+    eval "$saved_release"
+    log=$(get_log)
+    assert_rc 0 "$rc"
+    assert_contains "$log" \
+        "WARN: Property replay for tank/src/data skipped (operator skipped the store lock \
+on backup/tank/zfsutilities-manifests)."
+    if [[ "$log" == *"lock conflict on store"* ]]; then
+        test_fail "an operator's skip was reported as a conflict"
+        return
+    fi
+    if grep -q "zfs set" "$_zfs_capture_file"; then
+        test_fail "no property may be set when the store was skipped"
+        return
+    fi
+    if [[ "$(grep -c zfslock_release "$_zfs_capture_file")" != "1" ]]; then
+        test_fail "the destination lock must be released exactly once"
+        return
+    fi
+    test_pass
+}
+
+test_replay_store_without_a_usable_mountpoint_is_skipped() {
+    test_start "a store with no usable mountpoint is skipped, its lock released once"
+
+    reset_state
+    add_store backup/tank/zfsutilities-manifests legacy
+    add_snap backup/tank/src/data daily-20261102T0500Z-d
+    write_manifest "$_rmock_store" tank/src/data daily-20261102T0500Z-d \
+        compression=lz4
+    local rc=0
+    propmanifest_replay backup/tank/src/data tank/src/data || rc=$?
+    assert_rc 0 "$rc"
+    if grep -q "zfs set" "$_zfs_capture_file"; then
+        test_fail "no property may be set from a store that cannot be mounted"
+        return
+    fi
+    # The store's lock is taken before its mount is tried: it must not stay
+    # behind because the store could not be used.
+    local store_releases
+    store_releases=$(grep -cFx \
+        "zfslock_release mock-lock-backup/tank/zfsutilities-manifests" "$_zfs_capture_file")
+    if [[ "$store_releases" != "1" ]]; then
+        test_fail "the store lock must be released exactly once (got $store_releases)"
+        return
+    fi
+    test_pass
+}
+
 test_replay_corrupt_manifest_fails_open() {
     test_start "a checksum-failed manifest WARNs and sets nothing"
 
@@ -1087,6 +1241,10 @@ test_replay_dryrun
 test_replay_lock_conflict_fails_open
 test_replay_lock_manager_not_loaded
 test_replay_switches_between_stores
+test_replay_reads_under_the_store_lock
+test_replay_store_lock_conflict_fails_open
+test_replay_store_lock_skipped_by_the_operator_says_so
+test_replay_store_without_a_usable_mountpoint_is_skipped
 test_replay_corrupt_manifest_fails_open
 test_store_candidates_derivation
 test_replay_offsite_hop_finds_traveled_store

@@ -7,7 +7,9 @@ import sys
 import tempfile
 import time
 import unittest
+import uuid
 from contextlib import contextmanager
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 
@@ -38,13 +40,24 @@ if PYTHON_SRC not in sys.path:
     sys.path.insert(0, PYTHON_SRC)
 
 # Mock GTK/WebKit so gi.repository imports succeed without a display.
-# Sticky import on purpose (NOT import_gui_fresh): later-collected suites
-# (test_offsite_e2e, test_runner_factory) plain-import backup_runner at
-# collection expecting the real GLib binding — GLib.timeout_add drives the
-# step watcher — and a fresh mock-bound copy cached here would leave their
-# steps hanging on the watchdog.
+# The runner module is imported once per session and never replaced:
+# this suite patches it by object (br.…), and by name (patch("backup_runner.…")
+# resolves it from sys.modules), which agree only while both mean the same
+# module. So nothing evicts it: the suites that drive the real engine
+# (test_offsite_e2e, the ITF guest driver) bind the real GLib for their own
+# runs instead (e2e_support.real_glib_bound), whatever copy is cached here.
 import log_index as li
-from test_support import capture_logs, mock_gtk, temp_config_dir
+import process_control as pc
+from logging_config import get_log_hostname
+from test_support import (
+    capture_logs,
+    kill_marked,
+    marked_names,
+    marked_pids,
+    mock_gtk,
+    reaped_pid,
+    temp_config_dir,
+)
 
 with mock_gtk():
     import backup_runner as br
@@ -506,12 +519,14 @@ class TestAbortHandling(unittest.TestCase):
         self.assertTrue(runner.running)
 
     def test_cancel_terminates_when_not_in_lock_wait(self):
+        """A step that leads no process group is stopped on its own, at once."""
         runner = self._runner()
         on_complete = MagicMock()
         runner._on_complete = on_complete
         runner.running = True
         runner._in_lock_wait = False
         fake_process = MagicMock()
+        fake_process.pid = reaped_pid()
         fake_process.poll.return_value = None
         runner.process = fake_process
         runner.cancel()
@@ -541,6 +556,236 @@ class TestAbortHandling(unittest.TestCase):
             runner._check_process()
 
         mock_log.assert_any_call("FATAL: Aborting backup because step failed")
+
+
+class TestCancelStopsProcessGroup(unittest.TestCase):
+    """Cancel ends the step shell and every process it started.
+
+    Regression (2026-12-04): cancel signalled the step shell alone,
+    so an offsite ``zfs send | pace_stream | zfs receive`` outlived its cancel
+    for hours and kept writing to the pool with the dataset lock gone.
+
+    Each test spawns a real step whose members block without sleeping (a
+    ``tail -f`` on a file nothing appends to) and carry a unique argv marker,
+    so a survivor can be told from every other process on the host.  Every
+    wait on a real process has a deadline; none of them needs a tenth of it.
+    """
+
+    WAIT_SECONDS = 10.0
+
+    # Step scripts.  ``{marker}`` and ``{blocker}`` are filled in per runner.
+    # HOLD blocks until signalled; STUBBORN does too and ignores SIGTERM;
+    # PIPELINE is a transfer's shape (send, pacer, receive) in a subshell.
+    HOLD = "exec -a {marker} tail -f {blocker}"
+    STUBBORN = "trap '' TERM; exec -a {marker} tail -f {blocker}"
+    PIPELINE = (
+        "exec -a {marker}-send tail -f {blocker}"
+        " | exec -a {marker}-pace cat | exec -a {marker}-recv cat"
+    )
+
+    # Survivors as group_members() reports them, for the bounded-stop test.
+    SURVIVORS = ((4101, "zfs", "D", "arc_wait_for_evict"), (4102, "python3", "S", "pipe_read"))
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.blocker = os.path.join(tmp.name, "blocker")
+        Path(self.blocker).touch()
+        log_dirs = _patch_log_dirs(tmp.name)
+        log_dirs.__enter__()
+        self.addCleanup(log_dirs.__exit__, None, None, None)
+        for target in ("add_history_entry", "notify_run_finished"):
+            stopped = patch.object(br, target).start()
+            self.addCleanup(stopped.stop)
+        # One sink for both kinds of output: the step's lines (self.log) and
+        # the runner's own messages (log_msg).
+        self.lines = []
+        self.on_complete = MagicMock()
+        logged = patch.object(
+            br, "log_msg", side_effect=lambda msg, **_where: self.lines.append(msg)
+        )
+        logged.start()
+        self.addCleanup(logged.stop)
+        # The runner whose 250 ms check _until() runs.
+        self._running = None
+
+    def _until(self, condition, what):
+        """Run the runner's own 250 ms check until *condition* holds."""
+        deadline = time.monotonic() + self.WAIT_SECONDS
+        while time.monotonic() < deadline:
+            if self._running is not None:
+                self._running._check_process()
+            if condition():
+                return
+            time.sleep(0.01)
+        self.fail(f"{what}: did not happen within {self.WAIT_SECONDS:g}s")
+
+    def _cancel_and_wait(self, runner):
+        """Cancel *runner* and run its check until the stop has ended."""
+        runner.cancel()
+        self._until(lambda: runner._stop_pgid is None, "the stop to finish")
+
+    def _start(self, template, is_rsync=False, names=("tail",)):
+        """Run *template* as a real step; return (runner, marker, Popen).
+
+        The step gets a marker of its own and is given until the deadline to
+        show exactly the programs in *names*, so no test cancels before the
+        processes it means to stop exist: until bash runs its exec, a marked
+        command line still belongs to bash, without the program's traits.
+        """
+        marker = f"zfsu-cancel-{uuid.uuid4().hex}"
+        self.addCleanup(kill_marked, marker)
+        script = template.format(marker=marker, blocker=self.blocker)
+        runner = br.BackupRunner(self.lines.append, MagicMock())
+        runner.set_steps([BashStep(["bash", "-c", script], "step", is_rsync=is_rsync, fatal=False)])
+        runner.running = True
+        runner._session_start_time = time.time()
+        runner._on_complete = self.on_complete
+        runner.prepare_session_log()
+        step = runner.steps[0]
+        self.assertTrue(runner._spawn_process(step.description, step.command, is_rsync))
+        self._running = runner
+        self._until(
+            lambda: marked_names(marker) == set(names),
+            "the step to start",
+        )
+        return runner, marker, runner.process
+
+    def test_step_leads_its_own_process_group(self):
+        """The step shell's pid names a group of its own, in both step kinds."""
+        for is_rsync in (False, True):
+            with self.subTest(is_rsync=is_rsync):
+                runner, _marker, process = self._start(self.HOLD, is_rsync=is_rsync)
+                self.assertEqual(os.getpgid(process.pid), process.pid)
+                self.assertEqual(os.getsid(process.pid), process.pid)
+                self._cancel_and_wait(runner)
+
+    def test_cancel_ends_the_shell_and_its_whole_pipeline(self):
+        runner, marker, process = self._start(self.PIPELINE, names=("bash", "tail", "cat"))
+        log_path = runner._session_log_file
+        runner.cancel()
+        # The stop is watched, never waited for: the caller gets control back.
+        self.assertFalse(runner.running)
+        self.on_complete.assert_not_called()
+        self._until(lambda: runner._stop_pgid is None, "the stop to finish")
+        self.assertEqual(marked_pids(marker), [])
+        self.assertEqual(pc.group_members(process.pid), [])
+        self.on_complete.assert_called_once_with(cancelled=True)
+        with open(log_path) as fh:
+            self.assertIn("# END: cancelled", fh.read())
+
+    def test_cancel_keeps_the_step_output_not_yet_read(self):
+        runner, _marker, _process = self._start("echo last words; " + self.HOLD)
+        runner.cancel()
+        self._until(lambda: runner._stop_pgid is None, "the stop to finish")
+        self.assertIn("last words", self.lines)
+
+    def test_a_refused_group_signal_is_named_and_the_watch_carries_on(self):
+        """A signal the kernel refuses is a WARN naming the host; the stop
+        is still watched, and ends when the group is really gone."""
+        runner, marker, _process = self._start(self.HOLD)
+        refused = PermissionError(13, "Operation not permitted")
+        with patch.object(pc, "signal_group", side_effect=refused):
+            runner.cancel()
+        self.assertIn(
+            f"WARN: Could not signal the step processes on {get_log_hostname()}: {refused}",
+            self.lines,
+        )
+        self.assertIsNotNone(runner._stop_pgid)
+        self.on_complete.assert_not_called()
+        # Nothing was signalled: the step is whole, and the watch ends it.
+        self.assertEqual(len(marked_pids(marker)), 1)
+        self.assertTrue(pc.signal_group(runner._stop_pgid, signal.SIGTERM))
+        self._until(lambda: runner._stop_pgid is None, "the stop to finish")
+        self.assertEqual(marked_pids(marker), [])
+        self.on_complete.assert_called_once_with(cancelled=True)
+
+    def test_a_group_already_gone_ends_the_cancel_at_once(self):
+        """Nothing left to signal: the cancel finishes now, with no watch."""
+        runner, marker, process = self._start(self.HOLD)
+        with patch.object(pc, "signal_group", return_value=False) as signalled:
+            runner.cancel()
+        signalled.assert_called_once_with(process.pid, signal.SIGTERM)
+        self.assertIsNone(runner._stop_pgid)
+        self.assertFalse(runner.running)
+        self.on_complete.assert_called_once_with(cancelled=True)
+        # The stand-in sent nothing: the step is ended here instead.
+        kill_marked(marker)
+        process.wait(timeout=5)
+
+    def test_member_ignoring_sigterm_is_killed_at_the_kill_bound(self):
+        runner, marker, _process = self._start(self.STUBBORN)
+        runner.cancel()
+        # Before the bound the step only gets the SIGTERM it ignores.
+        self.assertTrue(runner._check_process())
+        self.assertEqual(len(marked_pids(marker)), 1)
+        self.assertFalse(runner._kill_sent)
+        # Ten seconds on, the next tick escalates.
+        runner._stop_started -= pc.KILL_AFTER_SECONDS + 1
+        self._until(lambda: runner._stop_pgid is None, "the forced stop to finish")
+        self.assertTrue(runner._kill_sent)
+        self.assertEqual(marked_pids(marker), [])
+        self.assertIn(pc.kill_warning(get_log_hostname()), self.lines)
+
+    def test_survivors_outliving_the_bound_are_named_and_left(self):
+        runner, _marker, _process = self._start(self.PIPELINE, names=("bash", "tail", "cat"))
+        runner.cancel()
+        with patch.object(pc, "group_members", return_value=self.SURVIVORS):
+            runner._stop_started -= pc.BOUND_SECONDS + 1
+            self.assertFalse(runner._check_process())
+        # The run ends at the bound, and the log says what is still alive.
+        self.assertIsNone(runner._stop_pgid)
+        self.on_complete.assert_called_once_with(cancelled=True)
+        host = get_log_hostname()
+        for line in [pc.kill_warning(host), *pc.survivor_warnings(host, self.SURVIVORS)]:
+            self.assertIn(line, self.lines)
+        self.assertIn(f"WARN: {host}: pid 4101 (zfs) state D, wait arc_wait_for_evict", self.lines)
+
+    def test_start_during_a_stop_runs_after_the_stop_ends(self):
+        runner, marker, first = self._start(self.PIPELINE, names=("bash", "tail", "cat"))
+        runner.cancel()
+        second_marker = f"zfsu-cancel-{uuid.uuid4().hex}"
+        self.addCleanup(kill_marked, second_marker)
+        script = self.HOLD.format(marker=second_marker, blocker=self.blocker)
+        runner.set_steps([BashStep(["bash", "-c", script], "second", is_rsync=False, fatal=False)])
+        runner.start(on_complete=self.on_complete)
+        # Nothing new is spawned while the old step is still stopping.
+        self.assertIs(runner.process, first)
+        self.assertFalse(runner.running)
+        self._until(
+            lambda: runner.running and runner.process is not first,
+            "the queued start to run",
+        )
+        # The old run closed out first, with its own cancelled ending, and
+        # every process of it is gone before the new one starts.
+        self.on_complete.assert_called_once_with(cancelled=True)
+        self.assertEqual(marked_pids(marker), [])
+        self.assertTrue(runner._check_process())
+        runner.cancel()
+        self._until(lambda: runner._stop_pgid is None, "the stop to finish")
+        self.assertEqual(marked_pids(second_marker), [])
+
+    def test_cancel_during_a_stop_withdraws_the_queued_start(self):
+        runner, _marker, first = self._start(self.PIPELINE, names=("bash", "tail", "cat"))
+        runner.cancel()
+        runner.start(on_complete=self.on_complete)
+        runner.cancel()
+        self._until(lambda: runner._stop_pgid is None, "the stop to finish")
+        self.assertFalse(runner.running)
+        self.assertIs(runner.process, first)
+        self.on_complete.assert_called_once_with(cancelled=True)
+
+    def test_a_second_queued_start_replaces_the_first_and_says_so(self):
+        # Two starts inside one stop: one run begins, the newer start's, and
+        # the log names the start that was dropped for it.
+        runner = br.BackupRunner(self.lines.append, MagicMock())
+        runner._stop_pgid = 4242
+        first, second = MagicMock(), MagicMock()
+        runner.start(on_complete=first)
+        self.assertNotIn("Replacing a queued start", " ".join(self.lines))
+        runner.start(on_complete=second)
+        self.assertIs(runner._pending_start, second)
+        self.assertIn("INFO: Replacing a queued start that had not begun", self.lines)
 
 
 class TestFinishProgress(unittest.TestCase):
@@ -1015,7 +1260,10 @@ class TestStepCallbacks(unittest.TestCase):
         runner.steps = [BashStep([], "step", post_callback=post)]
         runner.current_step = 0
         runner.process = MagicMock()
+        runner.process.pid = reaped_pid()
         runner.process.poll.return_value = None
+        # The step at current_step launched and is still running.
+        runner._step_started = True
         runner.cancel()
         post.assert_called_once_with()
 
@@ -1026,10 +1274,42 @@ class TestStepCallbacks(unittest.TestCase):
         runner._finally_step = BashStep([], "finally", post_callback=post)
         runner.current_step = 0
         runner.process = MagicMock()
+        runner.process.pid = reaped_pid()
         runner.process.poll.return_value = None
         runner._is_finally = True
         runner.cancel()
         post.assert_not_called()
+
+    def test_post_callback_skipped_when_cancel_lands_between_steps(self):
+        # The idle moment after one step ended and before the next launched.
+        # The next step's work never began, so its post-step callback, which
+        # undoes that work's side effects, has nothing to undo.
+        runner = self._runner()
+        runner.running = True
+        first_post, second_post = MagicMock(), MagicMock()
+        runner.steps = [
+            BashStep([], "first", post_callback=first_post),
+            BashStep([], "second", post_callback=second_post),
+        ]
+        runner.current_step = 1
+        runner.process = MagicMock()
+        runner.process.poll.return_value = 0
+        runner.cancel()
+        second_post.assert_not_called()
+        first_post.assert_not_called()
+
+    def test_cancel_of_a_groupless_step_does_not_wait_for_its_output(self):
+        # A process that leads no group is only sent SIGTERM; it may ignore
+        # it, and nothing then reads its pipes to the end on this thread.
+        runner = self._runner()
+        runner.running = True
+        runner.process = MagicMock()
+        runner.process.pid = reaped_pid()
+        runner.process.poll.return_value = None
+        with patch.object(runner, "_drain_remaining") as drain:
+            runner.cancel()
+        runner.process.terminate.assert_called_once_with()
+        drain.assert_not_called()
 
 
 class TestStdoutStderrMerging(unittest.TestCase):
@@ -1111,6 +1391,9 @@ class TestStdoutStderrMerging(unittest.TestCase):
         runner = self._runner()
         runner.steps = [BashStep(["rsync"], "rsync step", is_rsync=True)]
         runner.current_step = 0
+        # The spawn opens the real rsync log handle; release its shared lock
+        # whatever this test concludes, or the worker keeps it for good.
+        self.addCleanup(br._close_rsync_log_handle, runner)
 
         result = runner._spawn_process("rsync step", ["rsync"], is_rsync=True)
 
@@ -1302,16 +1585,56 @@ class TestRsyncLogDailyRotation(unittest.TestCase):
     """_truncate_rsync_log rotates the rsync log once per day."""
 
     def _patch_rsync_log(self, tmpdir):
+        # The lock goes into the test's own directory too: the worker's real
+        # lock file is shared with every runner the worker has spawned.
         log_dir = os.path.join(tmpdir, "rsync-logs")
         log_file = os.path.join(log_dir, "rsync-backup.log")
-        return patch("backup_runner.RSYNC_LOG_DIR", log_dir), patch(
-            "backup_runner.RSYNC_LOG_FILE", log_file
+        lock_path = os.path.join(tmpdir, "rsync-log.lock")
+        return (
+            patch("backup_runner.RSYNC_LOG_DIR", log_dir),
+            patch("backup_runner.RSYNC_LOG_FILE", log_file),
+            patch("backup_runner.RSYNC_LOG_LOCK_PATH", lock_path),
         )
+
+    def _write_yesterday_log(self):
+        os.makedirs(br.RSYNC_LOG_DIR, exist_ok=True)
+        with open(br.RSYNC_LOG_FILE, "w") as fh:
+            fh.write("yesterday\n")
+        yesterday = time.time() - 24 * 3600
+        os.utime(br.RSYNC_LOG_FILE, (yesterday, yesterday))
+
+    def test_gives_up_when_lock_stays_held(self):
+        # A handle left open holds the shared lock forever; the truncate must
+        # not wait forever with it — the backup starts instead, and the WARN
+        # names the lock on this host.
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dir_patch, file_patch, lock_patch = self._patch_rsync_log(tmpdir)
+            with dir_patch, file_patch, lock_patch:
+                self._write_yesterday_log()
+                lock_fd = os.open(br.RSYNC_LOG_LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o644)
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_SH)
+                    with patch("backup_runner.log_msg") as mock_log_msg:
+                        started = time.monotonic()
+                        br._truncate_rsync_log()
+                        elapsed = time.monotonic() - started
+                finally:
+                    os.close(lock_fd)
+
+                self.assertLess(elapsed, br.RSYNC_LOG_LOCK_WAIT_SECONDS + 5)
+                with open(br.RSYNC_LOG_FILE, "r") as fh:
+                    self.assertEqual(fh.read(), "yesterday\n")
+                warning = " ".join(str(call.args[0]) for call in mock_log_msg.call_args_list)
+                self.assertIn("WARN", warning)
+                self.assertIn(br.RSYNC_LOG_LOCK_PATH, warning)
+                self.assertIn(br.get_log_hostname(), warning)
 
     def test_noop_when_file_mtime_is_today(self):
         with tempfile.TemporaryDirectory() as tmpdir:
-            dir_patch, file_patch = self._patch_rsync_log(tmpdir)
-            with dir_patch, file_patch:
+            dir_patch, file_patch, lock_patch = self._patch_rsync_log(tmpdir)
+            with dir_patch, file_patch, lock_patch:
                 os.makedirs(br.RSYNC_LOG_DIR, exist_ok=True)
                 with open(br.RSYNC_LOG_FILE, "w") as fh:
                     fh.write("earlier-today\n")
@@ -1325,13 +1648,9 @@ class TestRsyncLogDailyRotation(unittest.TestCase):
 
     def test_truncates_when_file_mtime_is_yesterday(self):
         with tempfile.TemporaryDirectory() as tmpdir:
-            dir_patch, file_patch = self._patch_rsync_log(tmpdir)
-            with dir_patch, file_patch:
-                os.makedirs(br.RSYNC_LOG_DIR, exist_ok=True)
-                with open(br.RSYNC_LOG_FILE, "w") as fh:
-                    fh.write("yesterday\n")
-                yesterday = time.time() - 24 * 3600
-                os.utime(br.RSYNC_LOG_FILE, (yesterday, yesterday))
+            dir_patch, file_patch, lock_patch = self._patch_rsync_log(tmpdir)
+            with dir_patch, file_patch, lock_patch:
+                self._write_yesterday_log()
 
                 br._truncate_rsync_log()
 
@@ -1339,8 +1658,8 @@ class TestRsyncLogDailyRotation(unittest.TestCase):
 
     def test_noop_when_file_missing(self):
         with tempfile.TemporaryDirectory() as tmpdir:
-            dir_patch, file_patch = self._patch_rsync_log(tmpdir)
-            with dir_patch, file_patch:
+            dir_patch, file_patch, lock_patch = self._patch_rsync_log(tmpdir)
+            with dir_patch, file_patch, lock_patch:
                 br._truncate_rsync_log()
 
                 self.assertTrue(os.path.isdir(br.RSYNC_LOG_DIR))
@@ -1354,33 +1673,26 @@ class TestRsyncLogDailyRotation(unittest.TestCase):
         import threading
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            lock_path = os.path.join(tmpdir, "rsync-log.lock")
-            with patch("backup_runner.RSYNC_LOG_LOCK_PATH", lock_path):
-                dir_patch, file_patch = self._patch_rsync_log(tmpdir)
-                with dir_patch, file_patch:
-                    os.makedirs(br.RSYNC_LOG_DIR, exist_ok=True)
-                    with open(br.RSYNC_LOG_FILE, "w") as fh:
-                        fh.write("yesterday\n")
-                    yesterday = time.time() - 24 * 3600
-                    os.utime(br.RSYNC_LOG_FILE, (yesterday, yesterday))
-
-                    lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
-                    try:
-                        fcntl.flock(lock_fd, fcntl.LOCK_SH)
-                        worker = threading.Thread(target=br._truncate_rsync_log)
-                        worker.start()
-                        worker.join(0.5)
-                        self.assertTrue(
-                            worker.is_alive(), "truncate finished while an appender held the lock"
-                        )
-                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            dir_patch, file_patch, lock_patch = self._patch_rsync_log(tmpdir)
+            with dir_patch, file_patch, lock_patch:
+                self._write_yesterday_log()
+                lock_fd = os.open(br.RSYNC_LOG_LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o644)
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_SH)
+                    worker = threading.Thread(target=br._truncate_rsync_log)
+                    worker.start()
+                    worker.join(0.5)
+                    self.assertTrue(
+                        worker.is_alive(), "truncate finished while an appender held the lock"
+                    )
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                    worker.join(5)
+                    self.assertFalse(worker.is_alive())
+                    self.assertEqual(os.path.getsize(br.RSYNC_LOG_FILE), 0)
+                finally:
+                    os.close(lock_fd)
+                    if worker.is_alive():
                         worker.join(5)
-                        self.assertFalse(worker.is_alive())
-                        self.assertEqual(os.path.getsize(br.RSYNC_LOG_FILE), 0)
-                    finally:
-                        os.close(lock_fd)
-                        if worker.is_alive():
-                            worker.join(5)
 
 
 class TestSourceCleanup(unittest.TestCase):
@@ -1431,8 +1743,10 @@ class TestSourceCleanup(unittest.TestCase):
         runner.process.stdout = MagicMock()
         runner.process.stderr = MagicMock()
 
-        # This must not raise AttributeError.
+        # This must not raise AttributeError, and the step's pipes close.
         runner._cleanup_io()
+        runner.process.stdout.close.assert_called_once_with()
+        runner.process.stderr.close.assert_called_once_with()
 
 
 class TestRunnerRobustness(unittest.TestCase):
@@ -1731,6 +2045,41 @@ class TestInputHoldProtocol(unittest.TestCase):
             os.path.realpath(os.path.join(os.path.dirname(br.__file__))),
             [os.path.realpath(p) for p in child_env["PYTHONPATH"].split(os.pathsep)],
         )
+
+    def _spawn_env(self, runner):
+        """Run one trivial non-rsync step and return the env its process got."""
+        captured = {}
+
+        def fake_popen(_cmd, **kwargs):
+            captured.update(kwargs)
+            fake = MagicMock()
+            fake.stdout.fileno.return_value = 3
+            fake.stderr.fileno.return_value = 4
+            return fake
+
+        with (
+            patch("backup_runner.pty.openpty", return_value=(10, 11)),
+            patch("backup_runner.termios.tcgetattr", return_value=[0, 1, 2, 0]),
+            patch("backup_runner.termios.tcsetattr"),
+            patch("backup_runner.subprocess.Popen", side_effect=fake_popen),
+            patch("backup_runner.os.close"),
+            patch("backup_runner.os.set_blocking"),
+        ):
+            self.assertTrue(runner._spawn_process("desc", ["true"], is_rsync=False))
+        return captured["env"]
+
+    def test_spawn_names_the_job_as_the_lock_caller(self):
+        """Steps take their dataset locks in the job's name (Running Tasks name)."""
+        cases = (
+            (None, "Backup"),
+            ("Migrate dataset: tank/fs (copy)", "Migrate dataset: tank/fs (copy)"),
+        )
+        for operation_detail, expected in cases:
+            with self.subTest(operation_detail=operation_detail):
+                runner, _ = self._make_runner()
+                runner.label = "Backup"
+                runner.operation_detail = operation_detail
+                self.assertEqual(self._spawn_env(runner)["ZFSLOCK_CALLER"], expected)
 
     def test_log_input_uses_runner_session_log(self):
         runner, _ = self._make_runner()

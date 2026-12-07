@@ -543,6 +543,7 @@ See [ZFS Key Handling](zfs-keys.md) for the manual encrypted-zvol workflow.
 | `/etc/zfsutilities/node.conf`                        | Node configuration (copy)                   |
 | `/etc/systemd/system/pve-guest-config-mirror.*`      | Optional guest-config mirror units (below)  |
 | `/var/local/pve-guest-configs`                       | Optional mirror of `qemu-server/*.conf`     |
+| `/var/local/pve-guest-configs.staging`               | Where a mirror run builds its copy         |
 
 #### Guest-config mirror for non-root diagnostics (optional)
 
@@ -561,8 +562,12 @@ keys, and storage credentials in that same group.
 The workaround is a root-side mirror: a small systemd trio that copies
 the live configs to a directory the diagnostic account can read,
 re-run on every config change plus an hourly safety refresh (inotify
-through FUSE is not something to bet on). Each run wipes and rebuilds
-the mirror, so removed VMs disappear and new ones appear automatically.
+through FUSE is not something to bet on). Each run builds the new copy in
+a staging directory and replaces the mirror only after every config was
+copied, so removed VMs disappear and new ones appear automatically, and a
+run that finds nothing to copy leaves the mirror as it was. That last
+case is real: when `pve-cluster` restarts (a cluster restart or an
+upgrade), the path unit can fire while `/etc/pve` is not yet populated.
 First deployed on a PVE 9.2 two-node install; not part of the installer
 — apply it per site when a non-root account needs config read access.
 Substitute `<node>` and `<reader>` (the diagnostic account) below:
@@ -575,7 +580,7 @@ Description=Mirror PVE guest configs to a <reader>-readable directory
 
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c 'umask 027; mkdir -p /var/local/pve-guest-configs; chown root:<reader> /var/local/pve-guest-configs; chmod 750 /var/local/pve-guest-configs; rm -f /var/local/pve-guest-configs/*.conf; for f in /etc/pve/nodes/<node>/qemu-server/*.conf; do install -m 0640 -o root -g <reader> "$$f" /var/local/pve-guest-configs/; done'
+ExecStart=/bin/sh -c 'umask 027; src=/etc/pve/nodes/<node>/qemu-server; dst=/var/local/pve-guest-configs; stage=/var/local/pve-guest-configs.staging; mkdir -p "$$dst" "$$stage" && chown root:<reader> "$$dst" && chmod 750 "$$dst" && [ -d "$$src" ] && rm -f "$$stage"/*.conf && for f in "$$src"/*.conf; do [ -e "$$f" ] || continue; install -m 0640 -o root -g <reader> "$$f" "$$stage/" || exit 1; done && rm -f "$$dst"/*.conf && for f in "$$stage"/*.conf; do [ -e "$$f" ] || continue; mv "$$f" "$$dst/"; done'
 EOF
 
 cat >/etc/systemd/system/pve-guest-config-mirror.path <<'EOF'
@@ -611,11 +616,12 @@ SETUP
 Read the mirror as the diagnostic account at
 `/var/local/pve-guest-configs/<vmid>.conf`. The mirror is a copy, not a
 live view — bounded by the trigger (seconds on a config change, an hour
-at worst). Rollback:
+at worst). A run that finds the source missing keeps the previous copy
+and ends failed; the next trigger refills the mirror. Rollback:
 
 ```bash
 sudo systemctl disable --now pve-guest-config-mirror.path pve-guest-config-mirror.timer
-sudo rm -rf /var/local/pve-guest-configs /etc/systemd/system/pve-guest-config-mirror.*
+sudo rm -rf /var/local/pve-guest-configs /var/local/pve-guest-configs.staging /etc/systemd/system/pve-guest-config-mirror.*
 ```
 
 ## Editing Documentation

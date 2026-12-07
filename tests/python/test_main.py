@@ -1,6 +1,7 @@
 """Tests for the GUI application entry point."""
 
 import os
+import signal
 import sys
 import tempfile
 import unittest
@@ -350,9 +351,9 @@ class TestPidHelpers(unittest.TestCase):
 
         def fake_kill(pid, sig):
             self.assertEqual(pid, 42)
-            if sig == main_module.signal.SIGTERM:
+            if sig == signal.SIGTERM:
                 alive[42] = True  # still alive after SIGTERM
-            elif sig == main_module.signal.SIGKILL:
+            elif sig == signal.SIGKILL:
                 alive[42] = False
 
         def fake_is_alive(pid):

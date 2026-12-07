@@ -968,6 +968,17 @@ routing backstop for prompts from jobs that do not use the helpers), and
 `log_input()` writes an operator-input line to this runner's session log so
 input exchanges are attributed to the runner being answered.
 
+**Cancel stops the whole step:** each step is spawned as a session of its
+own (`start_new_session=True`), so the step shell and every process it
+started form one process group. A transfer pipeline (`zfs send`, the pacer,
+`zfs receive`) belongs to that group. `cancel()` sends SIGTERM to the group
+and returns at once; the runner's regular 250 ms check (`_check_stopping()`)
+watches it. SIGKILL follows a group still alive after
+`process_control.KILL_AFTER_SECONDS`, and the run ends at
+`process_control.BOUND_SECONDS` at the latest. `process_control.py` holds
+both bounds and names any process still alive at the bound. A `start()`
+that arrives during a stop is queued and runs once the stop has ended.
+
 **Called modules / imported helpers:**
 
 | Module             | Purpose in this module                              |
@@ -977,6 +988,7 @@ input exchanges are attributed to the runner being answered.
 | `log_index`        | `LogIndex` for updating cached log metadata         |
 | `backup_history`   | Build and append history entries                    |
 | `command_builders` | `BashStep`                                          |
+| `process_control`  | Signal and inspect the step's process group         |
 
 **Data structures consumed / produced:**
 
@@ -986,6 +998,34 @@ input exchanges are attributed to the runner being answered.
 | Session log files | [Session log index][ds-log]  |
 | Session log index | [Session log index][ds-log]  |
 | Backup history    | [Backup history][ds-history] |
+
+---
+
+### `process_control.py`
+
+Stops the processes this application started, with a bound on every wait. A
+step runs as its own process group (the shell plus every process it
+started), and every stop here addresses the whole group: stopping the shell
+alone leaves a transfer running with no owner and no lock.
+
+**Key functions:**
+
+| Function             | Purpose                                                                 |
+| -------------------- | ----------------------------------------------------------------------- |
+| `terminate_pid()`    | SIGTERM, wait up to a timeout, then SIGKILL; returns True once gone (the single-instance check in `main.py` uses it) |
+| `step_group_id()`    | A pid's process group when the pid leads a group of its own, else `None` |
+| `signal_group()`     | Send a signal to every process in a group; False when the group is gone |
+| `group_members()`    | `(pid, name, state, wait channel)` for each live member; zombies count as gone |
+| `kill_warning()`     | Log line for the moment SIGKILL follows an ignored SIGTERM |
+| `survivor_warnings()`| Log lines naming each process still alive at the bound                |
+
+**Constants:** `KILL_AFTER_SECONDS` (10) is how long a signalled group gets
+to end on SIGTERM; `BOUND_SECONDS` (15) is when the caller stops waiting and
+reports what is still alive.
+
+**Called by:** `main.py`, `backup_runner.py`, `profile_runner.py`,
+`zfsutilities_gui.py`. The group functions only signal and look, so a caller
+that owns an event loop keeps the wait in its own periodic check.
 
 ---
 
@@ -2970,17 +3010,21 @@ launched via `python -m <package>` are matched by package name, since
 `argv[0]` in that case is the package's `__main__.py`, which never appears in
 the process cmdline.
 
+A lock's `caller` names the job it was taken for. `caller=None` takes the
+`ZFSLOCK_CALLER` environment variable, and an empty value records the script
+alone. See [Lock Caller](../developer-guide/lock-manager.md#lock-caller).
+
 **Key functions / context managers:**
 
-| Function                                      | Purpose                                               |
-| --------------------------------------------- | ----------------------------------------------------- |
-| `check(dataset, lock_type)`                   | Return whether a lock can be acquired                 |
-| `acquire(dataset, lock_type, description="")` | Acquire a lock and return a lock ID                   |
-| `acquire_multiple(lock_type, datasets)`       | Acquire several locks in deadlock-free order          |
-| `release(lock_id)` / `release_all()`          | Release one lock or all locks held by this process    |
-| `lock(dataset, lock_type, description="")`    | Context manager for a single lock                     |
-| `locks(lock_type, datasets)`                  | Context manager for multiple locks                    |
-| `list_active_locks()`                         | Return all currently active (non-stale) dataset locks |
+| Function                                                       | Purpose                                               |
+| -------------------------------------------------------------- | ----------------------------------------------------- |
+| `check(dataset, lock_type)`                                    | Return whether a lock can be acquired                 |
+| `acquire(dataset, lock_type, description="", caller=None)`     | Acquire a lock and return a lock ID                   |
+| `acquire_multiple(lock_type, datasets)`                        | Acquire several locks in deadlock-free order          |
+| `release(lock_id)` / `release_all()`                           | Release one lock or all locks held by this process    |
+| `lock(dataset, lock_type, description="", caller=None)`        | Context manager for a single lock                     |
+| `locks(lock_type, datasets)`                                   | Context manager for multiple locks                    |
+| `list_active_locks()`                                          | Return all currently active (non-stale) dataset locks |
 
 **Called modules / imported helpers:** none (stdlib only).
 

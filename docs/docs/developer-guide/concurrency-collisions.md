@@ -193,9 +193,12 @@ file second.
 once-per-day truncate (when the mtime is from a previous day) takes the
 **exclusive** lock. Concurrent runners still append side by side — chunks
 from two runs may interleave, which is by design — but a midnight
-truncate can no longer land under a live appender. The bash-side twin in
-`command_builders.py` gives `rsync-pull.log` the same split with a
-co-located `<log>.lock` file on the host where the log lives.
+truncate can no longer land under a live appender. That wait is bounded:
+a handle left open would otherwise hold the start of the next backup
+forever, so the truncate gives up after a few seconds, logs a `WARN`, and
+the run starts with the day's output appended to yesterday's. The
+bash-side twin in `command_builders.py` gives `rsync-pull.log` the same
+split with a co-located `<log>.lock` file on the host where the log lives.
 
 ### 6. Scrub jobs managed by multiple uncoordinated paths
 
@@ -259,6 +262,9 @@ the worst case today is a logged `zpool` rejection.
 * Exports `ZFSLOCK_HEADLESS_WAIT_SECONDS=600` to its bash steps, so
   `zfslock_wait_or_resolve` waits up to 10 minutes for a dataset lock before
   aborting instead of failing immediately.
+* Exports `ZFSLOCK_CALLER=<profile name>` to its bash steps, so every
+  dataset lock a step takes records the profile as its `caller` and the
+  Dashboard's **Held by** column names the profile.
 * Can run at the same time as the GUI, a manual CLI script, or another profile,
   as long as they touch disjoint datasets.
 
@@ -317,6 +323,34 @@ completely on that one lock — the second waits (or aborts under the headless
 timeout) at its own destination acquisition; there is no window in which one
 restore's destroy can interleave with the other's preparation or receive.
 
+### 11. A cancelled transfer outliving its cancel
+
+A step is more than its shell. A send/receive step runs
+`zfs send | pace_stream | zfs receive` as children of a `bash -c` shell. The
+shell holds the dataset lock; the pipeline does the writing.
+
+Earlier runners signalled only the shell on a cancel or a quit. The shell
+died and took the lock with it. The pipeline kept running as orphans, with
+no lock and no owner. On stewie (2026-12-04) a cancelled offsite receive
+wrote about 2.4 more hours. It stalled the next run's `zfs hold` calls for
+twelve minutes, and its resume attempt failed because the old receive still
+owned the destination.
+
+Three changes close the gap:
+
+* Every step is spawned as its own session (`start_new_session=True`), so
+  the shell and its pipeline form one process group.
+* Cancel signals the whole group. The runner's regular check watches it:
+  SIGKILL after 10 seconds, the run ends after 15. Each process still alive
+  at the bound is named in a WARN with its state and kernel wait.
+* A confirmed quit cancels every abortable task first, waits up to the same
+  bound, and kills what outlived it.
+
+`process_control.py` holds the group operations and the two bounds, and
+both runners use them. The headless `profile_runner.py` reads each step
+with timed reads for the same reason: a plain read waits for the pipe to
+close, and a survivor holds the pipe open.
+
 ## Severity summary
 
 | Risk | Severity | Currently detected? | Currently prevented? |
@@ -334,6 +368,7 @@ restore's destroy can interleave with the other's preparation or receive.
 | Scrub state lost update (GUI vs profile) | **Medium** | Queue entry silently dropped | **Yes** (transactional reload-mutate-save) |
 | Headless profile overlap | **Medium** | Waits, then `rc=9` only on timeout | **Yes** (per-profile `flock` + timed dataset waits) |
 | Checkagainst during deletions | **Low** | Spurious mismatch or error | **Yes** (non-blocking `r` locks; busy → deletion blocked) |
+| Cancelled transfer outlives its cancel | **High** | `WARN` names each process still alive at the bound | **Yes** (step process group signalled; SIGKILL and a 15 s bound) |
 
 ## Operational guidance
 

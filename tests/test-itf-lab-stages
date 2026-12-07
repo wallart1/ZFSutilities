@@ -1533,13 +1533,16 @@ test_two_node_journeys_read_four_field_records() {
     #          slots — a 3-field read (no fourth slot) must not match.
     # Example: "read -r s_base s_vmid s_ip _s_name" matches;
     #          "read -r _ s_vmid s_ip" does not.
-    local j f
-    for j in j06-guest-probe-validator j07-unarchive-iscsi-rebuild \
-            j13-iscsi-storage-restore j14-iscsi-fence-recover \
-            j15-iscsi-boot-keys j23-two-node-release-upgrade \
-            j24-two-node-uninstall-reinstall \
-            j25-two-node-interrupted-upgrade-keys; do
-        f="$mydir/tests/integrated/journeys/$j.journey"
+    # Every journey that reads a guest record itself is checked (one that
+    # takes its coordinates from another journey's helper, as j16 does
+    # from j15's, is covered through that helper): the journeys directory
+    # is the universe, so a journey added later cannot be left out by a
+    # hand-kept copy of the names.
+    local j f checked=0
+    for f in "$mydir"/tests/integrated/journeys/*.journey; do
+        j="$(basename "$f" .journey)"
+        grep -Eq '^[^#]*\bread\b.*\bs_ip\b' "$f" || continue
+        checked=$((checked + 1))
         grep -Eq 'read -r ([_a-zA-Z]+ )?s_vmid s_ip _?s_name' "$f" || {
             test_fail "$j lost the 4-field storage record read"
             return
@@ -1549,6 +1552,10 @@ test_two_node_journeys_read_four_field_records() {
             return
         }
     done
+    if (( checked == 0 )); then
+        test_fail "no journey reads a guest record, so nothing was checked"
+        return
+    fi
     test_pass
 }
 

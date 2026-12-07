@@ -1,5 +1,6 @@
 # Python packages ZFS Utilities installs with pip: the test runner, the chart
-# renderer the CI suites exercise, and the documentation tooling.
+# renderer the CI suites exercise, the documentation tooling, and the linter
+# the CI lint job runs.
 #
 # This file is the pip half of share/dev/install-test-deps.sh and the
 # repository's pip manifest for GitHub's dependency graph. A package installed
@@ -22,3 +23,8 @@ matplotlib>=3.6
 pyyaml
 mkdocs<2
 mkdocs-material
+
+# The linter, pinned exactly: ruff's format rules move between minor
+# versions, and CI must judge a change by the same rules as the machine
+# that wrote it. A newer ruff is a reviewed change here.
+ruff==0.16.0

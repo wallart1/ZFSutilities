@@ -345,26 +345,10 @@ SSHEOF
 fi
 
 # Always prompt for the transfer rate limit (shared JSON key with
-# archive-vm; empty = unlimited). The saved value is the default, so a
-# restore run never saturates a small storage host by accident twice.
-configured_rate=$(get_json_archive_rate_limit)
-rate_default=""
-[[ -n "$configured_rate" ]] && rate_default=" [${configured_rate}]"
-ask_line "Transfer rate limit (e.g. 100M; empty = unlimited)${rate_default}: " \
-    user_rate
-archive_rate="${user_rate:-$configured_rate}"
-if ! archive_valid_rate "$archive_rate"; then
-    log_msg "FATAL: Invalid rate limit '${archive_rate}' — use a rate value"
-    log_msg "FATAL: such as 100M or 500KiB, greater than zero, or leave it"
-    log_msg "FATAL: empty for unlimited"
-    exit 1
-fi
-# shellcheck disable=SC2034  # used by on_storage/on_compute and lib functions
-transfer_rate_limit="$archive_rate"
-if [[ "$archive_rate" != "$configured_rate" ]]; then
-    save_json_config_key archive_rate_limit "$archive_rate"
-    log_msg "INFO:   ✓ Saved transfer rate limit to JSON config"
-fi
+# archive-vm). Enter accepts the saved rate — the default that keeps a
+# restore run from saturating a small storage host by accident twice — and
+# none runs unlimited. The shared engine owns the prompt and the save.
+archive_ask_rate || exit 1
 
 # =======================================================================
 # Discover archived zvols

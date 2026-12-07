@@ -944,6 +944,8 @@ Interrupting a large `zfs receive` leaves a resume token on the destination. The
 
 Resumable receives are enabled when `$receive_s_option='s'` and the transfer size exceeds `$resumablethreshold` (default 50 GB).
 
+A resumed receive is always resumable itself, whatever those settings say: a token exists only because the interrupted receive was. Without it, a second interruption would discard the whole partial dataset seconds later, and the next run would start that dataset over. Cancelling a resumed transfer therefore keeps its progress, and the next run resumes it again.
+
 ### GUID verification
 
 When `$verify_after_transfer='Y'`, the script compares the `guid` ZFS property of the source snapshot against the destination snapshot after receive. A mismatch is treated as fatal — it indicates corruption or a logic bug.

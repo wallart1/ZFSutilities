@@ -6,7 +6,6 @@ subprocess so the dataset lock manager sees different PIDs, just like real
 concurrent cron jobs or GUI runs.
 """
 
-import io
 import multiprocessing
 import os
 import queue
@@ -112,7 +111,13 @@ class _LockingPopen:
     def _completed(stdout, rc=0):
         class _MockProc:
             def __init__(self, stdout, rc):
-                self.stdout = io.StringIO(stdout)
+                # A real pipe, already at EOF: profile_runner reads a step's
+                # output with timed reads on the file descriptor, and closes
+                # the pipe when the step is done (`with process.stdout:`).
+                read_fd, write_fd = os.pipe()
+                os.write(write_fd, stdout.encode())
+                os.close(write_fd)
+                self.stdout = os.fdopen(read_fd, "r")
                 self.returncode = rc
 
             def wait(self):

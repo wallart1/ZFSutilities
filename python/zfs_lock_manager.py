@@ -11,6 +11,7 @@ import atexit
 import glob
 import json
 import os
+import re
 import select
 import shlex
 import subprocess
@@ -32,6 +33,10 @@ from path_utils import resolve_remote_bin
 ZFSLOCK_DIR = os.environ.get("ZFSLOCK_DIR", "/run/lock/zfsutilities")
 ZFSLOCK_LOCKS_DIR = os.path.join(ZFSLOCK_DIR, ".locks")
 ZFSLOCK_PIDS_DIR = os.path.join(ZFSLOCK_DIR, ".pids")
+
+# A lock caller is display text (the Dashboard's Held by column); one job
+# name must not dominate the list.
+_CALLER_MAX_BYTES = 80
 
 # Refcounts for locks held by this process.  A lock may be acquired more than
 # once (e.g. nested context managers); the file is removed only when the last
@@ -104,6 +109,27 @@ def _script_name() -> str | None:
         if name.endswith(".__main__"):
             return name[: -len(".__main__")]
     return script
+
+
+def _normalize_caller(value: str | None) -> str:
+    """Return *value* as a lock-file caller label, or "" when it names nothing.
+
+    A launcher supplies free text (a profile name, a GUI job name that may
+    quote a dataset name). Control characters become spaces and whitespace
+    runs collapse, so the label stays on one line; backslashes and double
+    quotes are dropped or replaced because the bash lock manager writes the
+    same files with printf and reads them back verbatim. The result is
+    capped at 80 bytes of UTF-8 and never ends inside a multi-byte
+    character, so both clients can always decode the file. Mirrors
+    ``_zfslock_sanitize_caller`` in bin/zfslockmanager.
+    """
+    if not value:
+        return ""
+    value = value.replace("\\", "").replace('"', "'")
+    value = re.sub(r"[\x00-\x1f\x7f]", " ", value)
+    value = " ".join(value.split())
+    encoded = value.encode("utf-8")[:_CALLER_MAX_BYTES]
+    return encoded.decode("utf-8", errors="ignore")
 
 
 def _read_field(lockfile: str, field: str) -> str | None:
@@ -310,6 +336,7 @@ def conflicting_lock_holders(dataset: str, lock_type: str) -> list[dict]:
                 "type": type_names.get(existing_type, existing_type),
                 "pid": _read_pid(lockfile) or 0,
                 "script": _read_field(lockfile, "script") or "",
+                "caller": _read_field(lockfile, "caller") or "",
                 "acquired": _read_field(lockfile, "acquired") or "",
                 "description": _read_field(lockfile, "description") or "",
             }
@@ -320,8 +347,10 @@ def conflicting_lock_holders(dataset: str, lock_type: str) -> list[dict]:
 def _format_lock_holder(holder: dict) -> str:
     """Render one conflicting-lock holder dict as a log-friendly fragment."""
     part = f"held by dataset={holder['dataset']!r} type={holder['type']} pid={holder['pid']}"
-    if holder["script"]:
+    if holder.get("script"):
         part += f" script={holder['script']!r}"
+    if holder.get("caller"):
+        part += f" caller={holder['caller']!r}"
     if holder["acquired"]:
         part += f" acquired={holder['acquired']!r}"
     if holder["description"]:
@@ -413,8 +442,12 @@ def _run_remote(host: str, *args: str, timeout: int = 30) -> subprocess.Complete
     )
 
 
-def _acquire_remote(dataset: str, lock_type: str, description: str = "") -> str:
+def _acquire_remote(dataset: str, lock_type: str, description: str = "", caller: str = "") -> str:
     """Acquire a lock on the remote storage node.
+
+    *caller* names the job the lock is taken for. It travels as a fourth
+    argument; an older agent ignores it and the lock then records the
+    script alone.
 
     Returns a lock id of the form ``REMOTE:<remote_lockfile>``.
     """
@@ -430,7 +463,10 @@ def _acquire_remote(dataset: str, lock_type: str, description: str = "") -> str:
                 _lock_refcounts[lock_id] = _lock_refcounts.get(lock_id, 0) + 1
             return lock_id
 
-    cmd = _remote_agent_cmd(host, "hold", dataset, lock_type, description)
+    hold_args = [dataset, lock_type, description]
+    if caller:
+        hold_args.append(caller)
+    cmd = _remote_agent_cmd(host, "hold", *hold_args)
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
@@ -530,6 +566,7 @@ def _list_remote_locks() -> list[dict]:
                 "type": data.get("type", ""),
                 "pid": pid,
                 "script": data.get("script", ""),
+                "caller": data.get("caller", "") or "",
                 "acquired": data.get("acquired", ""),
                 "description": data.get("description", ""),
                 "host": host,
@@ -616,7 +653,9 @@ def list_active_locks() -> list[dict]:
     Reads ``ZFSLOCK_LOCKS_DIR/*.lock``, parses each JSON lock file, and
     skips stale entries (owner PID is dead).  In two-node mode, locks from
     the storage node are also included.  Returns a list of dicts with keys:
-    dataset, type, pid, script, acquired, description, host.
+    dataset, type, pid, script, caller, acquired, description, host.  A
+    lock records ``caller`` only when its taker named the job it was taken
+    for; otherwise the key is an empty string.
     """
     cfg = _get_node_config()
     this_host = cfg.get("this_host", node_config._local_hostname())
@@ -653,6 +692,7 @@ def list_active_locks() -> list[dict]:
                     "type": data.get("type", ""),
                     "pid": pid,
                     "script": data.get("script", ""),
+                    "caller": data.get("caller", "") or "",
                     "acquired": data.get("acquired", ""),
                     "description": data.get("description", ""),
                     "host": this_host,
@@ -694,8 +734,9 @@ def _convert_lock_file(lockfile: str, lock_type: str, description: str) -> None:
     """Convert a lock this process holds to a strictly stronger type.
 
     Keeps the holder's pid and script (the owning process is unchanged, and
-    the stale check matches on that script); rewrites type, description,
-    and the acquired timestamp. Raises OSError on failure.
+    the stale check matches on that script) and the caller (the same job
+    still holds the lock); rewrites type, description, and the acquired
+    timestamp. Raises OSError on failure.
     """
     dataset = _read_field(lockfile, "dataset") or ""
     pid = _read_pid(lockfile)
@@ -709,11 +750,25 @@ def _convert_lock_file(lockfile: str, lock_type: str, description: str) -> None:
         "acquired": timestamp,
         "description": description,
     }
+    # A file written before callers existed has none; the environment then
+    # names the job as it would for a fresh acquisition.
+    caller = _read_field(lockfile, "caller")
+    if caller:
+        data["caller"] = _normalize_caller(caller)
     _write_lock_file(lockfile, data)
 
 
-def acquire(dataset: str, lock_type: str, description: str = "") -> str:
+def acquire(
+    dataset: str,
+    lock_type: str,
+    description: str = "",
+    caller: str | None = None,
+) -> str:
     """Acquire a lock on *dataset*.
+
+    *caller* names the job the lock is taken for and is recorded in the lock
+    file; None takes the ``ZFSLOCK_CALLER`` environment variable, and an
+    empty result records the script alone.
 
     Returns the lock file path (lock_id) on success.  Raises RuntimeError on
     conflict or error.
@@ -721,12 +776,13 @@ def acquire(dataset: str, lock_type: str, description: str = "") -> str:
     if not dataset or lock_type not in ("r", "w", "x"):
         raise RuntimeError("zfs_lock_manager.acquire requires dataset and valid type")
 
+    caller = _normalize_caller(os.environ.get("ZFSLOCK_CALLER") if caller is None else caller)
     _ensure_dirs()
     _cleanup_stale()
 
     # Two-node: storage-owned dataset locks are held on the storage node.
     if _is_remote_dataset(dataset):
-        lock_id = _acquire_remote(dataset, lock_type, description)
+        lock_id = _acquire_remote(dataset, lock_type, description, caller)
         with _refcount_lock:
             _lock_refcounts[lock_id] = _lock_refcounts.get(lock_id, 0) + 1
         return lock_id
@@ -787,6 +843,8 @@ def acquire(dataset: str, lock_type: str, description: str = "") -> str:
         "acquired": timestamp,
         "description": description,
     }
+    if caller:
+        data["caller"] = caller
 
     try:
         _write_lock_file(lockfile, data)
@@ -918,9 +976,17 @@ def release(lock_id: str) -> bool:
 
 
 @contextmanager
-def lock(dataset: str, lock_type: str, description: str = ""):
-    """Context manager that acquires and releases a single lock."""
-    lock_id = acquire(dataset, lock_type, description)
+def lock(
+    dataset: str,
+    lock_type: str,
+    description: str = "",
+    caller: str | None = None,
+):
+    """Context manager that acquires and releases a single lock.
+
+    *caller* names the job the lock is taken for (see acquire()).
+    """
+    lock_id = acquire(dataset, lock_type, description, caller)
     try:
         yield lock_id
     finally:

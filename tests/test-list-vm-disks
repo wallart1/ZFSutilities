@@ -108,7 +108,9 @@ _qm_guest_output=""
 _qm_exec_returns_status=false
 _qm_exec_status_exited="true"
 qm() {
-    local cmd="$1" subcmd="$2" vmid="$3"
+    # Defaulted: `qm list` passes one word, and a strict-mode run reaches
+    # this mock too.
+    local cmd="${1:-}" subcmd="${2:-}" vmid="${3:-}"
     case "$cmd" in
         list)
             echo "VMID NAME                 STATUS    MEM(MB)    BOOTDISK(GB) PID"
@@ -181,6 +183,34 @@ set +euo pipefail
 # ------------------------------------------------------------------------------
 # Reset helpers
 # ------------------------------------------------------------------------------
+
+# Run a function under the script's own strict mode.  The suite relaxes
+# strict mode after the source, so a failing test reports instead of
+# aborting the suite — which also hides an "unbound variable" the real
+# script dies of.
+strict_run() {
+    (set -euo pipefail
+        "$@")
+}
+
+# The Clone cell of every row the two-node printer collects from <lun
+# records>, built in the script's own strict mode: one cell per line. The
+# cells are read as each table is flushed, because the flush clears the rows
+# it printed.
+clone_cells_strict() {
+    (
+        set -euo pipefail
+        local cells="" row
+        _flush_disk_table() {
+            for row in "${TABLE_ROWS[@]}"; do
+                cells+="${row##*$'\x1f'}"$'\n'
+            done
+        }
+        print_two_node_output "$1" >/dev/null 2>&1
+        [[ -n "$cells" ]] || return 1
+        printf '%s' "$cells"
+    )
+}
 
 reset_mocks() {
     _mock_zfs_fs_list=""
@@ -413,11 +443,12 @@ test_two_node_output_compute_host() {
     _qm_guest_output="0\n/dev/sda\n/dev/disk/by-path/pci-0000:00:10.0-scsi-0:0:0:0"
     _test_hostname="tweety"
 
-    local output
-    output=$(run_two_node 2>&1)
+    local output rc=0
+    output=$(strict_run run_two_node 2>&1) || rc=$?
 
     local ok=1
     # Table structure: header row, borders, wrapped cells.
+    [[ $rc -eq 0 ]] || ok=0
     [[ "$output" == *"| LUN"* ]] || ok=0
     [[ "$output" == *"vm-100-disk-0"* ]] || ok=0
     [[ "$output" == *"webserver"* ]] || ok=0
@@ -429,7 +460,7 @@ test_two_node_output_compute_host() {
     if [[ $ok -eq 1 ]]; then
         test_pass
     else
-        test_fail "Output missing expected fields:\n$output"
+        test_fail "rc=$rc; output missing expected fields:\n$output"
     fi
 }
 
@@ -441,14 +472,76 @@ test_two_node_output_storage_host() {
     _qm_guest_output="0\n/dev/sda\n/dev/disk/by-path/pci-0000:00:10.0-scsi-0:0:0:0"
     _test_hostname="stewie"
 
-    local output
-    output=$(run_two_node 2>&1)
+    local output rc=0
+    output=$(strict_run run_two_node 2>&1) || rc=$?
 
-    if [[ "$output" == *"webserver"* && "$output" == *"/dev/loop0"* ]] &&\
+    if [[ $rc -eq 0 && "$output" == *"webserver"* && "$output" == *"/dev/loop0"* ]] &&\
        [[ "$output" == *"| LUN"* ]]; then
         test_pass
     else
-        test_fail "Storage-host output missing expected fields:\n$output"
+        test_fail "rc=$rc; storage-host output missing expected fields:\n$output"
+    fi
+}
+
+# The storage host sends one record per LUN with the Clone column last, and
+# it is empty for a zvol that is neither a clone nor cloned from — as every
+# VM disk of a production pool is. `read -a` drops a trailing empty field,
+# so the record arrives one field short.
+test_two_node_output_lun_without_clone_info() {
+    test_start "run_two_node prints '-' for a LUN with no clone relationship"
+    reset_mocks
+    setup_two_node_zfs
+    write_two_node_configs
+    _qm_guest_output="0\n/dev/sda\n/dev/disk/by-path/pci-0000:00:10.0-scsi-0:0:0:0"
+    _test_hostname="tweety"
+
+    local cells rc=0
+    cells=$(clone_cells_strict "$(emit_lun_data)") || rc=$?
+    if [[ $rc -eq 0 && "$cells" == $'-\n-' ]]; then
+        test_pass
+    else
+        test_fail "rc=$rc; Clone cells: $(tr '\n' '|' <<< "$cells")"
+    fi
+}
+
+test_two_node_output_lun_with_clone_info() {
+    test_start "run_two_node prints the clone annotation of a LUN that is a clone"
+    reset_mocks
+    setup_two_node_zfs
+    write_two_node_configs
+    mock_zfs_prop "threeamigos/proxmox/vm-200-disk-0" "origin" \
+        "threeamigos/proxmox/vm-100-disk-0@clone-2026-07-30T12:00-0400-c"
+    _qm_guest_output="0\n/dev/sda\n/dev/disk/by-path/pci-0000:00:10.0-scsi-0:0:0:0"
+    _test_hostname="tweety"
+
+    local cells rc=0 expected
+    cells=$(clone_cells_strict "$(emit_lun_data)") || rc=$?
+    expected=$'-\n[clone of threeamigos/proxmox/vm-100-disk-0@clone-2026-07-30T12:00-0400-c]'
+    if [[ $rc -eq 0 && "$cells" == "$expected" ]]; then
+        test_pass
+    else
+        test_fail "rc=$rc; Clone cells: $(tr '\n' '|' <<< "$cells")"
+    fi
+}
+
+test_parse_vm_data_short_records_under_strict_mode() {
+    test_start "parse_vm_data reads records whose last columns are empty"
+    reset_mocks
+    local out rc=0
+    out=$(
+        set -euo pipefail
+        parse_vm_data $'VM|disk-1|100|webserver|scsi0\nHOST|disk-1\nGUEST|disk-1\nRUNNING|100'
+        declare -p vm_map_vmid host_dev host_bypath guest_dev guest_bypath
+    ) || rc=$?
+    if [[ $rc -eq 0 ]] \
+        && grep -qF '[disk-1]="100"' <<< "$out" \
+        && grep -qF 'host_dev=([disk-1]=""' <<< "$out" \
+        && grep -qF 'host_bypath=([disk-1]=""' <<< "$out" \
+        && grep -qF 'guest_dev=([disk-1]=""' <<< "$out" \
+        && grep -qF 'guest_bypath=([disk-1]=""' <<< "$out"; then
+        test_pass
+    else
+        test_fail "rc=$rc; maps:\n$out"
     fi
 }
 
@@ -533,7 +626,9 @@ test_emit_lun_data_machine_readable() {
     output=$(emit_lun_data)
 
     local _wrap_rhs="LUN|threeamigos|0|vm-100-disk-0|threeamigos/proxmox/vm-100-disk-0|50G"
-    if [[ "$output" == *"$_wrap_rhs"* ]]; then
+    # The whole line, its last separator included: the Clone column is
+    # present and empty, which the two-node printer's read relies on.
+    if grep -qxF "$_wrap_rhs|" <<< "$output"; then
         test_pass
     else
         test_fail "Machine-readable LUN output:\n$output"
@@ -844,6 +939,9 @@ test_build_guest_device_map_exited_one
 test_build_guest_device_map_immediate_status
 test_two_node_output_compute_host
 test_two_node_output_storage_host
+test_two_node_output_lun_without_clone_info
+test_two_node_output_lun_with_clone_info
+test_parse_vm_data_short_records_under_strict_mode
 test_single_node_output
 test_emit_vm_data_machine_readable
 test_emit_lun_data_machine_readable

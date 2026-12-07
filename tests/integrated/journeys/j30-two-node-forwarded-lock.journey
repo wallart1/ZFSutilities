@@ -1,0 +1,372 @@
+#!/usr/bin/env bash
+# j30-two-node-forwarded-lock.journey — a lock taken on the compute guest
+# and held on the storage guest, end to end over real ssh.
+#
+# Composition: the ENTIRE j05 two-node sequence runs first (template
+# clones, P2P link + root SSH both ways, three RAIDZ1 pools,
+# install-two-node, enroll-proxmox-pool, stopped VM 101 + its first
+# product disk). This journey picks up at the first LUN, on a lab shaped
+# like the two-node site, and drives the installed product's lock
+# manager on both guests:
+#
+#   Stage N  negative control — the transport shape every release from
+#            v0.87.0 to 0.145.2 used (the hold asked with ssh -n) takes
+#            the same lock through the same agent, and the lock must be
+#            gone before the journey can read it. This is the F-056
+#            mechanism on a real sshd, and it is what tells a repaired
+#            transport from a broken one.
+#   Stage H  a compute-side holder takes a write lock on a zfstest1
+#            dataset: its zfslockmanager forwards the hold to the
+#            storage guest's agent, and the session between them stays
+#            open. The storage guest reads the lock held twice, seconds
+#            apart, and a second compute-side ask is refused.
+#   Stage R  the holder releases: the storage guest reads the lock free
+#            and the compute guest keeps no holder, feeder or session.
+#   Stage K  a new holder is killed without any release: the lock is
+#            free again on the storage guest, and neither guest keeps a
+#            holder, a session, or a lock file.
+#
+# Guest state required: storage template + compute template (j05's).
+# Site config required: j05's two-node keys. Software source must be
+# dev-tarball — the repair under test ships in today's tree.
+# Snapshots produced: as-cloned (per guest, via j05), pools-created.
+
+# shellcheck source=j05-two-node-install.journey
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/j05-two-node-install.journey"
+
+# The product's installed bin directory (the installer's documented
+# location; the agent is not in PATH as a bare name on every baseline).
+_J30_AGENT="/usr/local/lib/zfsutilities/current/bin/zfslockmanager-remote"
+_J30_DATASET="zfstest1/j30-forwarded-lock"
+
+# True once <command> succeeds on the guest, polled once a second for at
+# most <tries> tries.
+_j30_wait_for() {
+    local ip="$1" tries="$2"
+    shift 2
+    local i
+    for (( i = 0; i < tries; i++ )); do
+        itf_guest_exec "$ip" "$@" > /dev/null 2>&1 && return 0
+        sleep 1
+    done
+    return 1
+}
+
+# The storage guest's agent answers for the test dataset: held or free.
+_j30_storage_check() {
+    # The dataset expands here; its quotes travel with the command.
+    itf_guest_exec "$1" "$_J30_AGENT check '$_J30_DATASET' w" 2>/dev/null
+}
+
+# Pull the evidence a failure is diagnosed from into the run directory.
+_j30_collect() {
+    local label="$1"
+    itf_guest_get "$2" /root/j30-holder.log \
+        "$ITF_RUN_DIR/j30-holder.log" > /dev/null 2>&1 || true
+    itf_guest_get "$2" /root/j30-holder.state \
+        "$ITF_RUN_DIR/j30-holder.state" > /dev/null 2>&1 || true
+    itf_guest_exec "$3" "$_J30_AGENT list" \
+        > "$ITF_RUN_DIR/j30-storage-locks.log" 2>&1 || true
+    local f
+    for f in j30-holder.log j30-holder.state j30-storage-locks.log; do
+        [[ -s "$ITF_RUN_DIR/$f" ]] && itf_artifact "$label-$f" "$ITF_RUN_DIR/$f"
+    done
+    return 0
+}
+
+# Write the three compute-side scripts the stages run. Each one enters
+# the product the way a job does (bashinit, then the helper).
+_j30_write_scripts() {
+    _j30_holder="$ITF_RUN_DIR/j30-holder.sh"
+    cat > "$_j30_holder" <<'HOLDER'
+#!/usr/bin/env bash
+# A compute-side lock holder: takes a forwarded write lock through the
+# installed product, records the outcome, then either waits for the
+# journey's release signal or simply lives on until the journey kills it.
+# usage: j30-holder.sh <release|die>
+_j30_bashinit=/usr/local/lib/zfsutilities/current/bin/bashinit
+if [[ ! -f "$_j30_bashinit" ]]; then
+    _j30_bashinit=/root/bashinit
+fi
+source "$_j30_bashinit"
+bashinit
+source_helper zfslockmanager
+zfslock_init
+zfslock_acquire zfstest1/j30-forwarded-lock w "j30 compute-side holder"
+rc=$?
+echo "acquire_rc=$rc pid=$$" > /root/j30-holder.state
+(( rc == 0 )) || exit "$rc"
+if [[ "$1" == release ]]; then
+    # Bounded wait for the journey's go file.
+    tries=0
+    while [[ ! -e /root/j30-holder.go && $tries -lt 300 ]]; do
+        sleep 0.1
+        tries=$((tries + 1))
+    done
+    zfslock_release "$zfslock_id"
+    echo "release_rc=$?" >> /root/j30-holder.state
+else
+    sleep 300
+fi
+HOLDER
+
+    _j30_asker="$ITF_RUN_DIR/j30-ask.sh"
+    cat > "$_j30_asker" <<'ASKER'
+#!/usr/bin/env bash
+# A second compute-side ask for the same lock, the way a job or a GUI
+# asks before it acts: it must be refused, and the refusal names the
+# holder.
+_j30_bashinit=/usr/local/lib/zfsutilities/current/bin/bashinit
+if [[ ! -f "$_j30_bashinit" ]]; then
+    _j30_bashinit=/root/bashinit
+fi
+source "$_j30_bashinit"
+bashinit
+source_helper zfslockmanager
+zfslock_init
+zfslock_check zfstest1/j30-forwarded-lock w
+rc=$?
+echo "check_rc=$rc"
+if [[ -n "${zfslock_conflict_info:-}" && -f "$zfslock_conflict_info" ]]; then
+    sed 's/^/conflict: /' "$zfslock_conflict_info"
+fi
+exit "$rc"
+ASKER
+
+    _j30_control="$ITF_RUN_DIR/j30-control.sh"
+    cat > "$_j30_control" <<'CONTROL'
+#!/usr/bin/env bash
+# Negative control: the transport shape the releases v0.87.0 to 0.145.2
+# used for a hold — ssh -n, which closes the remote stdin at once.
+_j30_agent=/usr/local/lib/zfsutilities/current/bin/zfslockmanager-remote
+# Regex (sed): s/^STORAGE_HOST="\([^"]*\)"$/\1/p
+# Purpose: read the storage node's name from the line the installer
+#          writes: a quoted value, and nothing else on the line.
+# Example: STORAGE_HOST="storagenode" -> storagenode
+storage_host=$(sed -n 's/^STORAGE_HOST="\([^"]*\)"$/\1/p' /etc/zfsutilities/node.conf)
+[[ -n "$storage_host" ]] || { echo "no STORAGE_HOST in node.conf"; exit 2; }
+ssh -n -T -o ConnectTimeout=10 "root@${storage_host}" \
+    "$_j30_agent hold zfstest1/j30-forwarded-lock w j30-negative-control"
+echo "control_rc=$?"
+CONTROL
+}
+
+journey_main() {
+    if [[ "${ITF_SW_SOURCE:-}" != "dev-tarball" ]]; then
+        itf_step fail "site config: dev tarball source" \
+            "ITF_SW_SOURCE=${ITF_SW_SOURCE:-?} — set dev-tarball (verifies working-tree repairs)"
+        return 1
+    fi
+    itf_step info "journey start" \
+        "j30 two-node forwarded lock; composes the j05 two-node lab"
+
+    # ------------------------------------------------------------------
+    # Stage L: the full j05 two-node lab (clones -> install -> first LUN)
+    # ------------------------------------------------------------------
+
+    j05_two_node_lab_main || return 1
+
+    # Records carry a 4th field (the live qm guest name) since the
+    # name-based orphan fence; consume it so it cannot bleed into the IP
+    # (bash read puts the rest of the line into the last variable).
+    local s_vmid s_ip s_name c_vmid c_ip c_name
+    # shellcheck disable=SC2034  # name slot unused here
+    read -r _ s_vmid s_ip s_name < "$ITF_RUN_DIR/guest-storage.txt"
+    # shellcheck disable=SC2034  # name slot unused here
+    read -r _ c_vmid c_ip c_name < "$ITF_RUN_DIR/guest-compute.txt"
+    if [[ -n "$s_ip" && -n "$c_ip" ]]; then
+        itf_step pass "lab coordinates recovered" \
+            "storage=$s_ip (vmid $s_vmid) compute=$c_ip (vmid $c_vmid)"
+    else
+        itf_step fail "lab coordinates recovered" "guest record files incomplete"
+        return 1
+    fi
+
+    _j30_write_scripts
+    if itf_guest_put "$c_ip" "$_j30_holder" /root/j30-holder.sh > /dev/null 2>&1 \
+            && itf_guest_put "$c_ip" "$_j30_asker" /root/j30-ask.sh > /dev/null 2>&1 \
+            && itf_guest_put "$c_ip" "$_j30_control" /root/j30-control.sh > /dev/null 2>&1; then
+        itf_step pass "lock scripts delivered" \
+            "holder, second asker and negative control on the compute guest"
+    else
+        itf_step fail "lock scripts delivered" "itf_guest_put failed"
+        return 1
+    fi
+
+    # ------------------------------------------------------------------
+    # Stage N: negative control — ssh -n must not leave the lock held
+    # ------------------------------------------------------------------
+
+    local answer control_rc=0 control_out
+    control_out=$(itf_guest_exec "$c_ip" "bash /root/j30-control.sh" 2>&1) \
+        || control_rc=$?
+    answer=$(_j30_storage_check "$s_ip")
+    if [[ $control_rc -eq 0 && "$control_out" == *LOCKED\ * ]] \
+            && [[ "$answer" == *'"available": true'* ]]; then
+        itf_step pass "negative control: ssh -n hold does not stay held" \
+            "the released transport's shape took the lock and lost it at once" \
+            "(storage reads the lock free)"
+    else
+        itf_step fail "negative control: ssh -n hold does not stay held" \
+            "control rc=$control_rc, storage answer: ${answer:-none}" \
+            "— the released transport's defect no longer reproduces"
+        _j30_collect control "$c_ip" "$s_ip"
+        return 1
+    fi
+
+    # ------------------------------------------------------------------
+    # Stage H: a forwarded lock is taken and stays held
+    # ------------------------------------------------------------------
+
+    itf_guest_exec "$c_ip" "rm -f /root/j30-holder.state /root/j30-holder.go" \
+        > /dev/null 2>&1
+    itf_step_start "forwarded lock taken" "compute-side holder asks the storage agent"
+    itf_guest_exec "$c_ip" \
+        "setsid nohup bash /root/j30-holder.sh release > /root/j30-holder.log 2>&1 < /dev/null &" \
+        > /dev/null 2>&1
+    if ! _j30_wait_for "$c_ip" 60 "grep -q '^acquire_rc=0 ' /root/j30-holder.state"; then
+        itf_step fail "forwarded lock taken" "the holder did not report a taken lock"
+        _j30_collect taken "$c_ip" "$s_ip"
+        return 1
+    fi
+    answer=$(_j30_storage_check "$s_ip")
+    if [[ "$answer" == *'"available": false'* \
+            && "$answer" == *'"dataset":"zfstest1/j30-forwarded-lock"'* ]]; then
+        itf_step pass "forwarded lock taken" \
+            "storage agent reads the lock held for the compute-side holder"
+    else
+        itf_step fail "forwarded lock taken" "storage answer: ${answer:-none}"
+        _j30_collect taken "$c_ip" "$s_ip"
+        return 1
+    fi
+
+    # The defect this pins: a lock released the moment it is taken reads
+    # held for a fraction of a second at most.
+    sleep 8
+    answer=$(_j30_storage_check "$s_ip")
+    if [[ "$answer" == *'"available": false'* ]]; then
+        itf_step pass "forwarded lock still held" "eight seconds after it was taken"
+    else
+        itf_step fail "forwarded lock still held" "storage answer: ${answer:-none}"
+        _j30_collect held "$c_ip" "$s_ip"
+        return 1
+    fi
+
+    local ask_rc=0 ask_out
+    ask_out=$(itf_guest_exec "$c_ip" "bash /root/j30-ask.sh" 2>/dev/null) || ask_rc=$?
+    if [[ $ask_rc -eq 1 && "$ask_out" == *'"description":"j30 compute-side holder"'* ]]; then
+        itf_step pass "second ask refused" \
+            "a compute-side check answers conflict and names the holder"
+    else
+        itf_step fail "second ask refused" "rc=$ask_rc, answer: ${ask_out:-none}"
+        _j30_collect refused "$c_ip" "$s_ip"
+        return 1
+    fi
+
+    # ------------------------------------------------------------------
+    # Stage R: the holder releases
+    # ------------------------------------------------------------------
+
+    itf_guest_exec "$c_ip" "touch /root/j30-holder.go" > /dev/null 2>&1
+    local holder_pid
+    # Regex (sed): s/^acquire_rc=0 pid=\([0-9]*\)$/\1/p
+    # Purpose: take the holder's pid from the one report line: the fixed
+    #          prefix, then digits, then the end of the line.
+    # Example: "acquire_rc=0 pid=4242" -> 4242; "acquire_rc=1 pid=4242" ->
+    #          nothing (checked below, an empty pid is no pid).
+    holder_pid=$(itf_guest_exec "$c_ip" \
+        "sed -n 's/^acquire_rc=0 pid=\([0-9]*\)$/\1/p' /root/j30-holder.state" 2>/dev/null)
+    # Every pgrep pattern below carries one bracketed letter ([.], [c],
+    # [l]): the pattern's own text then differs from what it matches, so a
+    # pgrep never finds its own command line.
+    if _j30_wait_for "$c_ip" 30 "grep -q '^release_rc=0' /root/j30-holder.state" \
+            && [[ "$(_j30_storage_check "$s_ip")" == *'"available": true'* ]] \
+            && [[ "$holder_pid" =~ ^[0-9]+$ ]] \
+            && _j30_wait_for "$c_ip" 30 \
+                "! pgrep -f '/root/j30-holder[.]sh' > /dev/null" \
+            && _j30_wait_for "$c_ip" 30 \
+                "! pgrep -f 'hold.zfstest1/j30-forwarded-lo[c]k' > /dev/null" \
+            && _j30_wait_for "$c_ip" 30 \
+                "! pgrep -f \"tail --pid=$holder_pid -f /dev/nu[l]ll\" > /dev/null"; then
+        itf_step pass "forwarded lock released" \
+            "storage agent reads the lock free; no holder, feeder or session left"
+    else
+        itf_step fail "forwarded lock released" \
+            "storage answer: $(_j30_storage_check "$s_ip")"
+        _j30_collect released "$c_ip" "$s_ip"
+        return 1
+    fi
+
+    # ------------------------------------------------------------------
+    # Stage K: the holder dies without a release
+    # ------------------------------------------------------------------
+
+    itf_guest_exec "$c_ip" "rm -f /root/j30-holder.state /root/j30-holder.go" \
+        > /dev/null 2>&1
+    itf_step_start "forwarded lock taken again" "a holder the journey will kill"
+    itf_guest_exec "$c_ip" \
+        "setsid nohup bash /root/j30-holder.sh die > /root/j30-holder.log 2>&1 < /dev/null &" \
+        > /dev/null 2>&1
+    if ! _j30_wait_for "$c_ip" 60 "grep -q '^acquire_rc=0 ' /root/j30-holder.state"; then
+        itf_step fail "forwarded lock taken again" "the holder did not report a taken lock"
+        _j30_collect retaken "$c_ip" "$s_ip"
+        return 1
+    fi
+    holder_pid=$(itf_guest_exec "$c_ip" \
+        "sed -n 's/^acquire_rc=0 pid=\([0-9]*\)$/\1/p' /root/j30-holder.state" 2>/dev/null)
+    answer=$(_j30_storage_check "$s_ip")
+    if [[ "$answer" == *'"available": false'* && "$holder_pid" =~ ^[0-9]+$ ]]; then
+        itf_step pass "forwarded lock taken again" \
+            "storage agent reads the lock held (holder pid $holder_pid on compute)"
+    else
+        itf_step fail "forwarded lock taken again" \
+            "storage answer: ${answer:-none}, holder pid: ${holder_pid:-none}"
+        _j30_collect retaken "$c_ip" "$s_ip"
+        return 1
+    fi
+
+    itf_step_start "killed holder's lock frees itself" \
+        "SIGKILL on the compute holder, no release"
+    itf_guest_exec "$c_ip" "kill -KILL $holder_pid" > /dev/null 2>&1
+    local free=0 tries=0
+    while (( tries < 30 )); do
+        answer=$(_j30_storage_check "$s_ip")
+        [[ "$answer" == *'"available": true'* ]] && { free=1; break; }
+        sleep 1
+        tries=$((tries + 1))
+    done
+    if (( ! free )); then
+        itf_step fail "killed holder's lock frees itself" \
+            "storage answer after ${tries}s: ${answer:-none}"
+        _j30_collect killed "$c_ip" "$s_ip"
+        return 1
+    fi
+    # The session and the feeder end with their holder; give them the
+    # same bounded time to go before reading for leftovers.
+    _j30_wait_for "$c_ip" 30 \
+        "! pgrep -f 'hold.zfstest1/j30-forwarded-lo[c]k' > /dev/null" || true
+    _j30_wait_for "$c_ip" 30 \
+        "! pgrep -f \"tail --pid=$holder_pid -f /dev/nu[l]ll\" > /dev/null" || true
+    if itf_guest_exec "$c_ip" \
+            "! pgrep -f '/root/j30-holder[.]sh' > /dev/null \
+             && ! pgrep -f 'hold.zfstest1/j30-forwarded-lo[c]k' > /dev/null \
+             && ! pgrep -f \"tail --pid=$holder_pid -f /dev/nu[l]ll\" > /dev/null" \
+            > /dev/null 2>&1 \
+            && itf_guest_exec "$s_ip" \
+                "! pgrep -f 'hold.zfstest1/j30-forwarded-lo[c]k' > /dev/null \
+                 && ! '$_J30_AGENT' list | grep -q j30-forwarded-lock" \
+                > /dev/null 2>&1; then
+        itf_step pass "killed holder's lock frees itself" \
+            "free on the storage guest after ${tries}s; no holder, session or lock file" \
+            "left on either guest"
+    else
+        itf_step fail "killed holder's lock frees itself" \
+            "the lock is free but a holder, session or lock file was left behind"
+        _j30_collect killed "$c_ip" "$s_ip"
+        return 1
+    fi
+
+    itf_step info "journey stage reached" \
+        "forwarded lock verified between two guests: taken, held, refused, released, freed"
+    return 0
+}

@@ -748,17 +748,20 @@ test_failed_baseline_capture_degrades_to_warning() {
     _make_latest_json "$tmpdir" v0.2.0
     _make_host_state "$ZFSUTILITIES_VERSION_BASE" 0.1.0 "$tmpdir" 0
     rm -f "$tmpdir/gh/tag-v0.1.0.tar.gz"
-    # A read-only active version dir: the tree still hashes (reads need
-    # no write bit), but MANIFEST.sha256.tmp cannot be created, so the
-    # trust-on-first-upgrade capture fails. The flow must degrade to the
-    # no-baseline warning and proceed — before the 2026-11-10 fix,
-    # host_verifiable stayed unset and the set -u read aborted the script
-    # instead of printing the warning.
-    chmod 500 "$ZFSUTILITIES_VERSION_BASE/versions/0.1.0"
+    # A directory where the capture must create MANIFEST.sha256.tmp: the
+    # tree still hashes (reads are untouched), but the manifest's temporary
+    # file cannot be created, so the trust-on-first-upgrade capture fails.
+    # This fails for root and non-root alike; a permission bit (the former
+    # chmod 500 on the version directory) is one root never sees. The flow
+    # must degrade to the no-baseline warning and proceed — before the
+    # 2026-11-10 fix, host_verifiable stayed unset and the set -u read
+    # aborted the script instead of printing the warning.
+    local active_dir="$ZFSUTILITIES_VERSION_BASE/versions/0.1.0"
+    mkdir "$active_dir/MANIFEST.sha256.tmp"
 
     output=$(printf 'y\n' | "$tmpdir/upgrade-zfsutilities" 2>&1)
     rc=$?
-    chmod 700 "$ZFSUTILITIES_VERSION_BASE/versions/0.1.0"
+    rm -rf "$active_dir/MANIFEST.sha256.tmp"
     local failed=0
     [[ $rc -eq 0 ]] || { failed=1; echo "    rc=$rc (degradation must not abort)"; }
     [[ "$output" == *"CANNOT be detected"* ]] \

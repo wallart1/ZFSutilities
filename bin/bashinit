@@ -604,20 +604,38 @@ function warn {
 
 # Load the centralized path layout so every script that sources bashinit
 # inherits the FHS-aligned directories and legacy-path aliases.
-# PATHS_LIB can be set explicitly by tests that need a different layout.
-if [[ -z "${PATHS_LIB:-}" ]]; then
+# PATHS_LIB can be set explicitly by tests that need a different layout: a
+# value this block did not resolve is kept as given. Otherwise the layout
+# belongs to the bashinit being sourced. A GUI-shaped payload starts with
+# `source ~/bashinit` and then sources the tree under test's script, whose
+# header sources that tree's own bashinit; when ~/bashinit is an older copy
+# (the lab template's, a developer machine's deployed one), keeping the
+# first layout would leave every path variable added since silently unset.
+# So a bashinit from another directory resolves its own paths.sh.
+# The directory of the bashinit being sourced, through links: $mydir is not
+# preset when the Python GUI runs `bash -c`, and deployed layouts link
+# /root/bashinit to the active version's bin/bashinit.
+# The two marks below are globals on purpose: a later script sources
+# bashinit again in the same shell, and each sourcing must see what the
+# previous one resolved.
+_bashinit_dir=""
+if [[ -n "${BASH_SOURCE[0]:-}" ]]; then
+    _bashinit_dir=$(dirname "$(realpath "${BASH_SOURCE[0]}")")
+fi
+if [[ -n "${PATHS_LIB:-}" && "$PATHS_LIB" != "${_paths_lib_resolved:-}" ]]; then
+    # Supplied by the environment or assigned by the caller: an explicit
+    # choice, kept.
+    :
+elif [[ -z "${PATHS_LIB:-}" || "$_bashinit_dir" != "${_paths_lib_bashinit_dir:-}" ]]; then
     if [[ -n "${mydir:-}" ]]; then
         PATHS_LIB=$(find_zfsutility_script paths.sh)
-    elif [[ -n "${BASH_SOURCE[0]}" ]]; then
-        # $mydir is not preset (e.g. bash -c from the Python GUI).  Derive a
-        # directory from this sourced file so lib/paths.sh can be found in
-        # deployed layouts where /root/bashinit is a symlink to
-        # /usr/local/lib/zfsutilities/current/bin/bashinit.
-        _bashinit_dir=$(dirname "$(realpath "${BASH_SOURCE[0]}")")
+    elif [[ -n "$_bashinit_dir" ]]; then
         PATHS_LIB=$(mydir="$_bashinit_dir" find_zfsutility_script paths.sh)
-        unset _bashinit_dir
     fi
+    _paths_lib_resolved="${PATHS_LIB:-}"
+    _paths_lib_bashinit_dir="$_bashinit_dir"
 fi
+unset _bashinit_dir
 if [[ -n "${PATHS_LIB:-}" ]]; then
     # shellcheck source=/dev/null
     source "$PATHS_LIB"

@@ -7,6 +7,11 @@
 # (skipped by default).
 # Uses a temporary lock directory so tests do not interfere with production
 # locks and do not require root.
+# test-budget: 30s
+# The budget is stated because many of the tests start a real child
+# process or a pty prompt, and every one of them sources the shell
+# libraries again. The timing knobs below keep the waits short; they cannot
+# shorten the start-up of a process.
 
 # shellcheck source=tests/test-lib.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/test-lib.sh"
@@ -1412,16 +1417,19 @@ test_source_helper_context_declares_global_arrays() {
         # function-locals that vanish when the loader returns. Unset the
         # arrays first so the globals from the top-level source above cannot
         # mask a missing -g.
-        unset _zfslock_pool_target _zfslock_remote_pids _zfslock_remote_hosts
+        unset _zfslock_pool_target _zfslock_remote_pids _zfslock_remote_hosts \
+            _zfslock_remote_feeds
         _zfslock_source_like_helper() { source "$mydir/bin/zfslockmanager"; }
         _zfslock_source_like_helper
-        declare -p _zfslock_pool_target _zfslock_remote_pids _zfslock_remote_hosts
+        declare -p _zfslock_pool_target _zfslock_remote_pids _zfslock_remote_hosts \
+            _zfslock_remote_feeds
     )
     rc=$?
     if [[ $rc -eq 0 ]] && \
        grep -q 'declare -A _zfslock_pool_target' <<< "$out" && \
        grep -q 'declare -A _zfslock_remote_pids' <<< "$out" && \
-       grep -q 'declare -A _zfslock_remote_hosts' <<< "$out"; then
+       grep -q 'declare -A _zfslock_remote_hosts' <<< "$out" && \
+       grep -q 'declare -A _zfslock_remote_feeds' <<< "$out"; then
         test_pass
     else
         test_fail "arrays not global after function-context source (rc=$rc)"
@@ -1429,8 +1437,232 @@ test_source_helper_context_declares_global_arrays() {
 }
 
 # ---------------------------------------------------------------------------
+# Lock caller (ZFSLOCK_CALLER): the job a lock is taken for
+# ---------------------------------------------------------------------------
+
+test_lock_caller() {
+    echo ""
+    echo "=== Lock Caller Tests ==="
+    cleanup_test_locks
+    unset ZFSLOCK_CALLER
+    local rc lock log_file out bg_rc
+
+    test_start "Caller sanitizer passes a job name through unchanged"
+    assert_equals "root-backup-dailybackup" \
+        "$(_zfslock_sanitize_caller "root-backup-dailybackup")"
+
+    test_start "Caller sanitizer returns nothing for an empty caller"
+    # The existence check keeps this from passing by accident: a missing
+    # function also prints nothing.
+    if declare -F _zfslock_sanitize_caller > /dev/null 2>&1 \
+        && [[ -z "$(_zfslock_sanitize_caller "")" ]]; then
+        test_pass
+    else
+        test_fail "sanitizer missing or printed a caller for an empty value"
+    fi
+
+    test_start "Caller sanitizer makes the value JSON-safe and single-line"
+    assert_equals "Dan's 'nightly' (pool/data) run" \
+        "$(_zfslock_sanitize_caller $'  Dan\'s \t"nightly"\n(pool/data)  run \\\\ ')"
+
+    test_start "Caller sanitizer caps the value at 80 bytes"
+    assert_equals "$(printf 'a%.0s' {1..80})" \
+        "$(_zfslock_sanitize_caller "$(printf 'a%.0s' {1..90})")"
+
+    test_start "Caller sanitizer never splits a UTF-8 character at the cap"
+    # 79 ASCII bytes, then a two-byte character: the cut lands inside it.
+    local prefix valid="Y"
+    prefix="$(printf 'a%.0s' {1..79})"
+    for loc in C C.UTF-8; do
+        out="$(LC_ALL=$loc; _zfslock_sanitize_caller "${prefix}üü tail")"
+        [[ "$out" == "$prefix" ]] || valid="N"
+    done
+    assert_equals "Y" "$valid"
+
+    test_start "Caller sanitizer leaves the caller's locale setting alone"
+    # The C-locale setting that makes the cap byte-exact stays inside the
+    # sanitizer's own subshell.
+    out=$({
+        LC_ALL=C.UTF-8
+        _zfslock_sanitize_caller "job"
+        echo
+        echo "after=${LC_ALL:-}"
+    } 2>/dev/null)
+    assert_equals "$(printf 'job\nafter=C.UTF-8')" "$out"
+
+    test_start "Acquire records the caller named in ZFSLOCK_CALLER"
+    export ZFSLOCK_CALLER="root-backup-dailybackup"
+    zfslock_acquire "test/caller" "w" "send-receive source" > /dev/null 2>&1
+    rc=$?
+    lock="$zfslock_id"
+    unset ZFSLOCK_CALLER
+    # Regex: "script":"[^"]*","caller":"root-backup-dailybackup","acquired"
+    # Purpose: The caller sits between the script and acquired fields of the
+    #          lock record, where the record's readers look for it.
+    # Example: ..."script":"bash","caller":"root-backup-dailybackup",
+    #          "acquired":"2026-..."... -> match
+    local record_shape
+    record_shape='"script":"[^"]*","caller":"root-backup-dailybackup","acquired"'
+    if [[ $rc -eq 0 ]] \
+        && [[ "$(_zfslock_read_field "$lock" "caller")" == "root-backup-dailybackup" ]] \
+        && grep -q "$record_shape" "$lock"; then
+        test_pass
+    else
+        test_fail "rc=$rc content=$(cat "$lock" 2>/dev/null)"
+    fi
+    zfslock_release "$lock" > /dev/null 2>&1
+
+    test_start "Acquire records no caller field when no job is named"
+    zfslock_acquire "test/nocaller" "w" "plain script" > /dev/null 2>&1
+    rc=$?
+    lock="$zfslock_id"
+    if [[ $rc -eq 0 && "$(cat "$lock")" != *'"caller"'* ]] \
+        && ! _zfslock_read_field "$lock" "caller" > /dev/null 2>&1; then
+        test_pass
+    else
+        test_fail "rc=$rc content=$(cat "$lock" 2>/dev/null)"
+    fi
+    zfslock_release "$lock" > /dev/null 2>&1
+
+    test_start "Acquire without a caller stays safe under set -u"
+    out=$(set -u; zfslock_acquire "test/strictcaller" "w" "nounset" 2>&1; echo "rc=$?")
+    if [[ "$out" == "rc=0" && "$out" != *"unbound variable"* ]]; then
+        test_pass
+    else
+        test_fail "$out"
+    fi
+
+    test_start "A stronger same-PID acquire keeps the lock's caller"
+    export ZFSLOCK_CALLER="root-backup-dailybackup"
+    zfslock_acquire "test/convcaller" "w" "initial write" > /dev/null 2>&1 || true
+    lock="$zfslock_id"
+    unset ZFSLOCK_CALLER
+    zfslock_acquire "test/convcaller" "x" "destroy upgrade" > /dev/null 2>&1
+    rc=$?
+    if [[ $rc -eq 0 && "$zfslock_id" == "$lock" ]] \
+        && [[ "$(_zfslock_read_field "$lock" "type")" == "x" ]] \
+        && [[ "$(_zfslock_read_field "$lock" "caller")" == "root-backup-dailybackup" ]]; then
+        test_pass
+    else
+        test_fail "rc=$rc type=$(_zfslock_read_field "$lock" "type")"
+    fi
+    zfslock_release "$lock" > /dev/null 2>&1
+
+    test_start "Converting a lock written without a caller adds none"
+    # The script value appears in this shell's command line, so the stale
+    # check keeps the lock and the acquire takes the conversion path.
+    lock=$(_zfslock_file "test/oldstyle")
+    printf '{"dataset":"test/oldstyle","type":"w","pid":%s,"script":"test-zfslockmanager",' \
+        '"acquired":"2026-01-01T00:00:00","description":"old"}\n' "$$" > "$lock"
+    zfslock_acquire "test/oldstyle" "x" "upgrade" > /dev/null 2>&1
+    rc=$?
+    if [[ $rc -eq 0 && "$zfslock_id" == "$lock" ]] \
+        && [[ "$(_zfslock_read_field "$lock" "type")" == "x" ]] \
+        && [[ "$(cat "$lock")" != *'"caller"'* ]]; then
+        test_pass
+    else
+        test_fail "rc=$rc id=$zfslock_id content=$(cat "$lock" 2>/dev/null)"
+    fi
+    zfslock_release "$lock" > /dev/null 2>&1
+
+    test_start "Converting a lock written without a caller records the job the environment names"
+    lock=$(_zfslock_file "test/oldstyle")
+    printf '{"dataset":"test/oldstyle","type":"w","pid":%s,"script":"test-zfslockmanager",' \
+        '"acquired":"2026-01-01T00:00:00","description":"old"}\n' "$$" > "$lock"
+    ZFSLOCK_CALLER="nightly-profile" \
+        zfslock_acquire "test/oldstyle" "x" "upgrade" > /dev/null 2>&1
+    rc=$?
+    if [[ $rc -eq 0 && "$zfslock_id" == "$lock" ]] \
+        && [[ "$(_zfslock_read_field "$lock" "type")" == "x" ]] \
+        && [[ "$(_zfslock_read_field "$lock" "caller")" == "nightly-profile" ]]; then
+        test_pass
+    else
+        test_fail "rc=$rc type=$(_zfslock_read_field "$lock" "type")"
+    fi
+    zfslock_release "$lock" > /dev/null 2>&1
+    cleanup_test_locks
+
+    test_start "Conflict holder names the caller when the lock records one"
+    lock=$(_zfslock_file "unit/holder")
+    printf '%s\n' '{"dataset":"unit/holder","type":"w","pid":4242,"script":"zfs-send-receive",' \
+        '"caller":"root-backup-dailybackup","acquired":"2026-11-30T00:17:01-05:00",' \
+        '"description":"send-receive source"}' > "$lock"
+    zfslock_conflict_info="$lock"
+    assert_equals "root-backup-dailybackup (pid 4242, since 2026-11-30T00:17:01-05:00)" \
+        "$(zfslock_conflict_holder)"
+
+    test_start "Headless conflict log line names the blocking caller"
+    export ZFSLOCK_CALLER="nightly-profile"
+    _bg_lock_start "test/callerconflict" "w" "holder" 3600
+    bg_rc=$(_bg_lock_wait_rc)
+    unset ZFSLOCK_CALLER
+    if [[ "$bg_rc" -ne 0 ]]; then
+        _bg_lock_kill
+        test_fail "Background lock could not be acquired (rc=$bg_rc)"
+    else
+        clear_test_log_file
+        ZFSUTILITIES_HEADLESS=Y zfslock_wait_or_resolve "test/callerconflict" "w" "contender" \
+            </dev/null > /dev/null 2>&1
+        rc=$?
+        _bg_lock_kill
+        log_file=$(get_test_log_file)
+        # Regex: script='bg_lock_[^']*' caller='nightly-profile' acquired='[^']*'
+        #        .*description='holder'
+        # Purpose: The conflict line names the holder's script, the job it
+        #          runs for, when it took the lock, and its description, in
+        #          that order.
+        # Example: ... script='bg_lock_holder' caller='nightly-profile'
+        #          acquired='2026-11-30T00:17:01-05:00' ... description='holder'
+        local conflict_shape
+        conflict_shape="script='bg_lock_[^']*' caller='nightly-profile' "
+        conflict_shape+="acquired='[^']*'.*description='holder'"
+        if [[ "$rc" -eq 1 ]] && grep -Eq "$conflict_shape" "$log_file"; then
+            test_pass
+        else
+            test_fail "rc=$rc log=$(tr '\n' '|' < "$log_file")"
+        fi
+    fi
+
+    test_start "Interactive prompt shows the blocking caller"
+    local ds="test/strict/caller"
+    export ZFSLOCK_CALLER="nightly-profile"
+    _strict_holder_start "$ds" || { unset ZFSLOCK_CALLER; return; }
+    unset ZFSLOCK_CALLER
+    _pty_child gui "$(_strict_body_cond "$ds")" --expect "$_strict_prompt" --send a
+    _bg_lock_kill
+    if [[ "$_pty_marker" == "RC=1" \
+        && "$_pty_out" == *"Script: bg_lock_"* \
+        && "$_pty_out" == *"Caller: nightly-profile"* ]]; then
+        test_pass
+    else
+        test_fail "$(_pty_diag "RC=1 with Script and Caller lines")"
+    fi
+    cleanup_test_locks
+}
+
+# ---------------------------------------------------------------------------
 # Two-node / remote locking tests
 # ---------------------------------------------------------------------------
+
+# The mock agent below speaks the wire as an older storage node does: a
+# three-argument hold and no caller on the CONFLICT line. The compute side
+# must keep working against it, so the mock stays on that wire; the
+# caller-carrying wire is covered here by stubbing the spawn, and on the
+# storage side by tests/test-zfslockmanager-remote against the real agent.
+# The suite's stand-in for _zfslock_remote_exec. Like the real transport it
+# gives the hold session the stdin the spawn hands over
+# (_zfslock_remote_session_fd), and a one-shot command a null stdin, as
+# ssh -n does. Without the first the mock agent below would read this
+# suite's own stdin and the hold would end at once.
+_fake_remote_exec() {
+    local host="$1"
+    shift
+    if [[ -n "${_zfslock_remote_session_fd:-}" ]]; then
+        bash -c "$*" <&"$_zfslock_remote_session_fd"
+    else
+        bash -c "$*" </dev/null
+    fi
+}
 
 setup_remote_agent() {
     _remote_lock_dir="$_mock_zfs_state_dir/remote_locks"
@@ -1466,7 +1698,8 @@ cmd_hold() {
         exit 1
     fi
     echo "LOCKED \$zfslock_id"
-    sleep infinity
+    # The real agent holds until its stdin closes (the SSH session's).
+    cat >/dev/null
 }
 
 cmd_check() {
@@ -1499,6 +1732,16 @@ EOF
     chmod +x "$_remote_agent"
 }
 
+# End the two-node override a remote test installed. The variables go and
+# the node config is read again, so the tests that follow see this host as
+# it is: no override, and no pool of the earlier read left in the map.
+_restore_local_node() {
+    unset ZFSLOCK_REMOTE_DISABLED ZFSLOCK_REMOTE_HOST ZFSLOCK_REMOTE_POOLS \
+        ZFSLOCK_REMOTE_BIN ZFSLOCK_THIS_HOST
+    _zfslock_this_host=""
+    _zfslock_load_node_config
+}
+
 test_remote_acquire_and_release() {
     echo ""
     echo "=== Remote Lock Acquire/Release Tests ==="
@@ -1509,8 +1752,7 @@ test_remote_acquire_and_release() {
     local _orig_remote_exec
     _orig_remote_exec=$(declare -f _zfslock_remote_exec)
     _zfslock_remote_exec() {
-        shift
-        bash -c "$*"
+        _fake_remote_exec "$@"
     }
 
     export ZFSLOCK_REMOTE_DISABLED=0
@@ -1544,6 +1786,24 @@ test_remote_acquire_and_release() {
         test_fail "Remote lock file $remote_lockfile still exists after release"
     fi
 
+    # A run that took only forwarded locks has no pid file: release-all
+    # must still end the session behind each one.
+    test_start "Remote release-all ends a forwarded lock the run still holds"
+    zfslock_acquire "remotepool/dataset" "w" "release-all test" > /dev/null 2>&1
+    rc=$?
+    local held="${zfslock_id#REMOTE:}" held_pid
+    held_pid="${_zfslock_remote_pids[$held]:-}"
+    zfslock_release_all
+    if [[ $rc -eq 0 && -n "$held_pid" && ! -f "$held" ]] \
+        && [[ -z "${_zfslock_remote_pids[$held]:-}${_zfslock_remote_feeds[$held]:-}" ]] \
+        && ! kill -0 "$held_pid" 2>/dev/null; then
+        test_pass
+    else
+        local left="no"
+        [[ -f "$held" ]] && left="yes"
+        test_fail "rc=$rc held_pid=${held_pid:-none} lock_left=$left"
+    fi
+
     # Restore original remote exec function.
     if [[ -n "$_orig_remote_exec" ]]; then
         eval "$_orig_remote_exec"
@@ -1551,6 +1811,7 @@ test_remote_acquire_and_release() {
         unset -f _zfslock_remote_exec 2>/dev/null || true
     fi
     zfslock_release_all
+    _restore_local_node
     cleanup_test_locks
 }
 
@@ -1563,8 +1824,7 @@ test_remote_conflict() {
     local _orig_remote_exec
     _orig_remote_exec=$(declare -f _zfslock_remote_exec)
     _zfslock_remote_exec() {
-        shift
-        bash -c "$*"
+        _fake_remote_exec "$@"
     }
 
     export ZFSLOCK_REMOTE_DISABLED=0
@@ -1636,6 +1896,265 @@ EOF
         unset -f _zfslock_remote_exec 2>/dev/null || true
     fi
     zfslock_release_all
+    _restore_local_node
+    cleanup_test_locks
+}
+
+# A strict-mode job (the shipped rsync template runs set -euo pipefail)
+# releases a forwarded lock without failing. The stop a release performs
+# reports what the session died of (143), and a feeder is no child the shell
+# can wait for (127): neither is a failed release.
+test_strict_release_of_forwarded_lock() {
+    echo ""
+    echo "=== Strict Caller Remote Release Tests ==="
+    cleanup_test_locks
+    setup_remote_agent
+
+    local script="$_mock_zfs_state_dir/strict_release.sh"
+    cat > "$script" <<EOF
+#!/usr/bin/bash
+set -euo pipefail
+unset ZFSLOCK_REMOTE_HOST ZFSLOCK_REMOTE_POOLS ZFSLOCK_REMOTE_BIN \\
+    ZFSLOCK_THIS_HOST ZFSLOCK_REMOTE_DISABLED
+export ZFSLOCK_REMOTE_DISABLED=0
+export ZFSLOCK_REMOTE_HOST="remotehost"
+export ZFSLOCK_REMOTE_POOLS="remotepool"
+export ZFSLOCK_REMOTE_BIN="$_remote_bin_dir"
+export ZFSLOCK_THIS_HOST="compute"
+source "$mydir/bin/bashinit"
+export ZFSUTILITIES_SESSION_LOG_DIR="$_mock_zfs_state_dir/logs"
+bashinit
+source "$mydir/bin/zfslockmanager"
+_zfslock_remote_exec() {
+    local host="\$1"
+    shift
+    if [[ -n "\${_zfslock_remote_session_fd:-}" ]]; then
+        bash -c "\$*" <&"\$_zfslock_remote_session_fd"
+    else
+        bash -c "\$*" </dev/null
+    fi
+}
+zfslock_init
+zfslock_acquire "remotepool/strict" "w" "strict job"
+zfslock_release "\$zfslock_id"
+echo "RELEASED"
+EOF
+
+    test_start "A strict-mode job releases a forwarded lock and carries on"
+    local out rc
+    out=$(bash "$script" 2>&1)
+    rc=$?
+    if [[ $rc -eq 0 && "$out" == *"RELEASED"* && -z "${out//RELEASED/}" ]]; then
+        test_pass
+    else
+        test_fail "rc=$rc output=$(tr '\n' '|' <<< "$out")"
+    fi
+
+    test_start "The released lock is gone from the storage node"
+    local lockfile="$_remote_lock_dir/.locks/remotepool%2Fstrict.lock" tries=0
+    while [[ -f "$lockfile" && $tries -lt 100 ]]; do
+        sleep 0.02
+        tries=$((tries + 1))
+    done
+    if [[ ! -f "$lockfile" ]]; then
+        test_pass
+    else
+        test_fail "$lockfile is still on the storage node"
+    fi
+    cleanup_test_locks
+}
+
+# The compute side of a caller-carrying wire. The spawn is stubbed to answer
+# at once, so no SSH session and no agent process are involved.
+test_remote_caller() {
+    echo ""
+    echo "=== Remote Lock Caller Tests ==="
+    cleanup_test_locks
+    setup_remote_agent
+
+    local _orig_remote_exec _orig_remote_spawn
+    _orig_remote_exec=$(declare -f _zfslock_remote_exec)
+    _orig_remote_spawn=$(declare -f _zfslock_remote_spawn)
+    _zfslock_remote_exec() {
+        _fake_remote_exec "$@"
+    }
+
+    export ZFSLOCK_REMOTE_DISABLED=0
+    export ZFSLOCK_REMOTE_HOST="remotehost"
+    export ZFSLOCK_REMOTE_POOLS="remotepool"
+    export ZFSLOCK_REMOTE_BIN="$_remote_bin_dir"
+    export ZFSLOCK_THIS_HOST="compute"
+    _zfslock_this_host=""
+    _zfslock_load_node_config
+
+    local spawn_log="$_mock_zfs_state_dir/spawn.log"
+    local expected rc sent staged
+    unset ZFSLOCK_CALLER
+
+    test_start "Remote acquire sends the job name as a fourth hold argument"
+    _zfslock_remote_spawn() {
+        printf '%s\n' "$2" > "$spawn_log"
+        printf 'LOCKED %s\n' \
+            "$zfslock_locks_dir/$(_zfslock_encode "remotepool/caller").lock" > "$3"
+        _zfslock_remote_ssh_pid=""
+    }
+    export ZFSLOCK_CALLER="Offsite backup"
+    zfslock_acquire "remotepool/caller" "w" "remote test" > /dev/null 2>&1
+    rc=$?
+    unset ZFSLOCK_CALLER
+    sent=$(<"$spawn_log")
+    zfslock_release "$zfslock_id" > /dev/null 2>&1
+    if [[ $rc -ne 0 ]]; then
+        test_fail "zfslock_acquire returned rc=$rc"
+    else
+        expected="$_remote_bin_dir/zfslockmanager-remote hold remotepool/caller w"
+        expected+=" $(printf '%q' "remote test") $(printf '%q' "Offsite backup")"
+        assert_equals "$expected" "$sent"
+    fi
+
+    test_start "Remote acquire sends no fourth argument without a caller"
+    zfslock_acquire "remotepool/caller" "w" "remote test" > /dev/null 2>&1
+    rc=$?
+    sent=$(<"$spawn_log")
+    zfslock_release "$zfslock_id" > /dev/null 2>&1
+    if [[ $rc -ne 0 ]]; then
+        test_fail "zfslock_acquire returned rc=$rc"
+    else
+        expected="$_remote_bin_dir/zfslockmanager-remote hold remotepool/caller w"
+        expected+=" $(printf '%q' "remote test")"
+        assert_equals "$expected" "$sent"
+    fi
+
+    test_start "Remote acquire quotes an agent path that holds a space"
+    _zfslock_remote_spawn() {
+        printf '%s\n' "$2" > "$spawn_log"
+        printf 'LOCKED %s\n' \
+            "$zfslock_locks_dir/$(_zfslock_encode "remotepool/caller").lock" > "$3"
+        _zfslock_remote_ssh_pid=""
+    }
+    export ZFSLOCK_REMOTE_BIN="$_remote_bin_dir/with space"
+    zfslock_acquire "remotepool/caller" "w" "remote test" > /dev/null 2>&1
+    rc=$?
+    sent=$(<"$spawn_log")
+    export ZFSLOCK_REMOTE_BIN="$_remote_bin_dir"
+    zfslock_release "$zfslock_id" > /dev/null 2>&1
+    if [[ $rc -ne 0 ]]; then
+        test_fail "zfslock_acquire returned rc=$rc"
+    else
+        # The storage node's shell must read the path as one word.
+        expected=$(printf '%q' "$_remote_bin_dir/with space/zfslockmanager-remote")
+        expected+=" hold remotepool/caller w $(printf '%q' "remote test")"
+        assert_equals "$expected" "$sent"
+    fi
+
+    test_start "Remote CONFLICT line carries the caller into the staged conflict file"
+    _zfslock_remote_spawn() {
+        # A job name with a space, written last on the line.
+        local conflict_line="CONFLICT dataset=remotepool/busy type=w pid=4242"
+        conflict_line+=" script=zfs-send-receive caller=Offsite backup"
+        printf '%s\n' "$conflict_line" > "$3"
+        _zfslock_remote_ssh_pid=""
+    }
+    zfslock_acquire "remotepool/busy" "w" "contender" > /dev/null 2>&1
+    rc=$?
+    staged="$zfslock_conflict_info"
+    if [[ "$rc" -eq 1 && -f "$staged" ]] \
+        && [[ "$(_zfslock_read_field "$staged" "caller")" == "Offsite backup" ]] \
+        && [[ "$(_zfslock_read_field "$staged" "script")" == "zfs-send-receive" ]] \
+        && [[ "$(_zfslock_read_field "$staged" "remote_host")" == "remotehost" ]]; then
+        test_pass
+    else
+        test_fail "rc=$rc staged=$(cat "$staged" 2>/dev/null)"
+    fi
+
+    test_start "Headless remote conflict log line names the caller and the host"
+    clear_test_log_file
+    ZFSUTILITIES_HEADLESS=Y zfslock_wait_or_resolve "remotepool/busy" "w" "contender" \
+        </dev/null > /dev/null 2>&1
+    rc=$?
+    local log_file
+    log_file=$(get_test_log_file)
+    # Regex: script='zfs-send-receive' caller='Offsite backup' host='remotehost'
+    # Purpose: The headless conflict line names, in order, the holder's
+    #          script, the job it runs for, and the node the lock sits on.
+    # Example: ... script='zfs-send-receive' caller='Offsite backup'
+    #          host='remotehost' ... -> match
+    local holder_shape
+    holder_shape="script='zfs-send-receive' caller='Offsite backup' host='remotehost'"
+    if [[ "$rc" -eq 1 ]] && grep -qF "$holder_shape" "$log_file"; then
+        test_pass
+    else
+        test_fail "rc=$rc log=$(tr '\n' '|' < "$log_file")"
+    fi
+
+    test_start "Remote CONFLICT line keeps a job name that itself reads ' caller='"
+    _zfslock_remote_spawn() {
+        # The key is read at its first occurrence, so the name stays whole.
+        local conflict_line="CONFLICT dataset=remotepool/busy type=w pid=4242"
+        conflict_line+=" script=zfs-send-receive caller=Nightly caller=wrap"
+        printf '%s\n' "$conflict_line" > "$3"
+        _zfslock_remote_ssh_pid=""
+    }
+    zfslock_acquire "remotepool/busy" "w" "contender" > /dev/null 2>&1
+    rc=$?
+    staged="$zfslock_conflict_info"
+    if [[ "$rc" -eq 1 && -f "$staged" ]] \
+        && [[ "$(_zfslock_read_field "$staged" "caller")" == "Nightly caller=wrap" ]]; then
+        test_pass
+    else
+        test_fail "rc=$rc staged=$(cat "$staged" 2>/dev/null)"
+    fi
+
+    test_start "Remote check stages the caller from the agent's JSON"
+    _zfslock_remote_exec() {
+        printf '%s\n' '{"available": false, "conflict": {"dataset":"remotepool/busy","type":"w",'
+        printf '%s\n' '"pid":"4242","script":"zfs-send-receive","caller":"Offsite backup",'
+        printf '%s\n' '"acquired":"2026-01-01T00:00:00","description":"send-receive source"}}'
+    }
+    zfslock_check "remotepool/busy" "w" > /dev/null 2>&1
+    rc=$?
+    staged="$zfslock_conflict_info"
+    if [[ "$rc" -eq 1 && -f "$staged" ]] \
+        && [[ "$(_zfslock_read_field "$staged" "caller")" == "Offsite backup" ]] \
+        && [[ "$(_zfslock_read_field "$staged" "description")" == "send-receive source" ]]; then
+        test_pass
+    else
+        test_fail "rc=$rc staged=$(cat "$staged" 2>/dev/null)"
+    fi
+
+    test_start "Remote check normalizes a caller the agent sends unnormalized"
+    _zfslock_remote_exec() {
+        # A backslash and a tab in the job name would break the staged
+        # record's JSON shape, or split it across lines.
+        printf '%s\n' '{"available": false, "conflict": {"dataset":"remotepool/busy",'
+        printf '%s\n' '"type":"w","pid":"4242","script":"zfs-send-receive",'
+        printf '%s\n' $'"caller":"Nightly\\\\job\twrap","acquired":"2026-01-01T00:00:00",'
+        printf '%s\n' '"description":"send-receive source"}}'
+    }
+    zfslock_check "remotepool/busy" "w" > /dev/null 2>&1
+    rc=$?
+    staged="$zfslock_conflict_info"
+    if [[ "$rc" -eq 1 && -f "$staged" ]] \
+        && [[ "$(_zfslock_read_field "$staged" "caller")" == "Nightlyjob wrap" ]] \
+        && [[ "$(grep -c '' "$staged")" -eq 1 ]] \
+        && grep -qF '"caller":"Nightlyjob wrap",' "$staged"; then
+        test_pass
+    else
+        test_fail "rc=$rc staged=$(cat "$staged" 2>/dev/null)"
+    fi
+
+    if [[ -n "$_orig_remote_exec" ]]; then
+        eval "$_orig_remote_exec"
+    else
+        unset -f _zfslock_remote_exec 2>/dev/null || true
+    fi
+    if [[ -n "$_orig_remote_spawn" ]]; then
+        eval "$_orig_remote_spawn"
+    else
+        unset -f _zfslock_remote_spawn 2>/dev/null || true
+    fi
+    zfslock_release_all
+    _restore_local_node
     cleanup_test_locks
 }
 
@@ -1649,8 +2168,7 @@ test_remote_poll_interval_fallback() {
     local _orig_remote_exec
     _orig_remote_exec=$(declare -f _zfslock_remote_exec)
     _zfslock_remote_exec() {
-        shift
-        bash -c "$*"
+        _fake_remote_exec "$@"
     }
 
     export ZFSLOCK_REMOTE_DISABLED=0
@@ -1718,7 +2236,191 @@ test_remote_poll_interval_fallback() {
         unset -f _zfslock_remote_exec 2>/dev/null || true
     fi
     zfslock_release_all
+    _restore_local_node
     cleanup_test_locks
+}
+
+# ---------------------------------------------------------------------------
+# Node config reading — which datasets forward their locks. The config file
+# decides; the ZFSLOCK_REMOTE_* overrides the remote tests above use stand
+# in for it, so these read real files in a child shell.
+# ---------------------------------------------------------------------------
+
+# Load the lock manager's node config from <conf> in a child shell that is
+# the host <this-host>, with none of this suite's overrides, and print
+# "mode=<node mode>" then "<dataset>=<lock authority>" per dataset (an
+# empty authority is a local lock).
+_node_config_probe() {
+    local conf="$1" this_host="$2"
+    shift 2
+    local script="$_mock_zfs_state_dir/node_probe_$$.sh"
+    cat > "$script" <<EOF
+#!/usr/bin/bash
+source "$mydir/bin/bashinit"
+export ZFSUTILITIES_SESSION_LOG_DIR="$_mock_zfs_state_dir/logs"
+bashinit
+source "$mydir/bin/zfslockmanager"
+_zfslock_load_node_config
+printf 'mode=%s\n' "\$_zfslock_node_mode"
+for dataset in "\$@"; do
+    printf '%s=%s\n' "\$dataset" "\$(_zfslock_remote_host_for_dataset "\$dataset")"
+done
+EOF
+    env -u ZFSLOCK_REMOTE_HOST -u ZFSLOCK_REMOTE_POOLS -u ZFSLOCK_REMOTE_DISABLED \
+        -u ZFSLOCK_REMOTE_BIN \
+        ZFSUTILITIES_NODE_CONF="$conf" ZFSLOCK_THIS_HOST="$this_host" \
+        bash "$script" "$@" 2>&1
+}
+
+# True when the probe's answer for <conf>, read as <this-host>, holds
+# exactly one expected line per argument: "mode=<node mode>" for the node
+# mode, "<dataset>=<authority>" for a dataset (an empty authority is a
+# local lock).
+_node_config_routes() {
+    local conf="$1" this_host="$2"
+    shift 2
+    local datasets=() item out failed=0
+    for item in "$@"; do
+        [[ "$item" == mode=* ]] || datasets+=("${item%%=*}")
+    done
+    out=$(_node_config_probe "$conf" "$this_host" "${datasets[@]}")
+    for item in "$@"; do
+        if ! grep -qxF "$item" <<< "$out"; then
+            failed=1
+            echo "    as $this_host, no line '$item'; got: $(tr '\n' '|' <<< "$out")"
+        fi
+    done
+    (( failed == 0 ))
+}
+
+test_node_config_pool_map_in_every_written_form() {
+    echo ""
+    echo "=== Node Config Pool Map Tests ==="
+    local conf="$_mock_zfs_state_dir/node.conf"
+    local routes=(
+        "zfstest1/vm-100-disk-0=storagenode"
+        "zfstest1=storagenode"
+        "tank/data=storagenode"
+        "other/x="
+    )
+
+    test_start "pool map: the installer's declare block forwards storage pools"
+    # node.conf as install-two-node writes it (F-057: the line scan below
+    # the lock manager used for the map could not see a single entry, so no
+    # lock on a compute node ever forwarded).
+    cat > "$conf" <<'CONF'
+# node.conf
+NODE_MODE="two-node"
+STORAGE_HOST="storagenode"
+COMPUTE_HOST="computenode"
+STORAGE_IP="192.168.100.1"
+IQN_PREFIX="iqn.2026-12.local.lab"
+EXPECTED_ISCSI_DEVICES=""
+declare -A POOL_TARGET=(
+    [zfstest1]="zfstest1"
+    [tank]="tanktarget"
+)
+CONF
+    if _node_config_routes "$conf" computenode "${routes[@]}" \
+            && _node_config_routes "$conf" storagenode \
+                "zfstest1/vm-100-disk-0=" "tank/data="; then
+        test_pass
+    else
+        test_fail "the declare block is not read"
+    fi
+
+    test_start "pool map: a single-line declare forwards storage pools"
+    cat > "$conf" <<'CONF'
+NODE_MODE="two-node"
+STORAGE_HOST="storagenode"
+COMPUTE_HOST="computenode"
+declare -A POOL_TARGET=( [zfstest1]="zfstest1" [tank]="tanktarget" )
+CONF
+    if _node_config_routes "$conf" computenode "${routes[@]}"; then
+        test_pass
+    else
+        test_fail "the single-line declare is not read"
+    fi
+
+    test_start "pool map: a legacy per-line map still forwards storage pools"
+    cat > "$conf" <<'CONF'
+NODE_MODE="two-node"
+STORAGE_HOST="storagenode"
+COMPUTE_HOST="computenode"
+POOL_TARGET[zfstest1]="zfstest1"
+POOL_TARGET[tank]="tanktarget"
+CONF
+    if _node_config_routes "$conf" computenode "${routes[@]}"; then
+        test_pass
+    else
+        test_fail "the legacy per-line map is not read"
+    fi
+}
+
+test_node_config_without_a_pool_map_keeps_locks_local() {
+    test_start "node config: two-node scalars without a pool map keep locks local"
+    local conf="$_mock_zfs_state_dir/node.conf"
+    cat > "$conf" <<'CONF'
+NODE_MODE="two-node"
+STORAGE_HOST="storagenode"
+COMPUTE_HOST="computenode"
+CONF
+    if _node_config_routes "$conf" computenode "mode=two-node" \
+            "zfstest1/vm-100-disk-0=" "zfstest1="; then
+        test_pass
+    else
+        test_fail "a dataset forwarded with no pool mapped"
+    fi
+
+    test_start "node config: single-node mode keeps locks local with pools mapped"
+    cat > "$conf" <<'CONF'
+NODE_MODE="single-node"
+STORAGE_HOST="storagenode"
+COMPUTE_HOST="computenode"
+declare -A POOL_TARGET=(
+    [zfstest1]="zfstest1"
+)
+CONF
+    if _node_config_routes "$conf" computenode "mode=single-node" \
+            "zfstest1/vm-100-disk-0=" "zfstest1="; then
+        test_pass
+    else
+        test_fail "a dataset forwarded in single-node mode"
+    fi
+}
+
+test_node_config_reload_drops_an_earlier_pool_map() {
+    echo ""
+    echo "=== Node Config Reload Tests ==="
+    test_start "node config: a reload leaves no pool of the earlier read"
+    local mapped="$_mock_zfs_state_dir/node_mapped.conf"
+    local bare="$_mock_zfs_state_dir/node_bare.conf"
+    cat > "$mapped" <<'CONF'
+NODE_MODE="two-node"
+STORAGE_HOST="storagenode"
+COMPUTE_HOST="computenode"
+declare -A POOL_TARGET=( [zfstest1]="zfstest1" )
+CONF
+    cat > "$bare" <<'CONF'
+NODE_MODE="two-node"
+STORAGE_HOST="storagenode"
+COMPUTE_HOST="computenode"
+CONF
+    # One shell, two reads: the mapped file, then one without the map.
+    local out
+    out=$(
+        unset ZFSLOCK_REMOTE_DISABLED ZFSLOCK_REMOTE_HOST ZFSLOCK_REMOTE_POOLS \
+            ZFSLOCK_REMOTE_BIN ZFSLOCK_THIS_HOST
+        ZFSUTILITIES_NODE_CONF="$mapped" _zfslock_load_node_config
+        printf 'first=%s\n' "$(_zfslock_remote_host_for_dataset zfstest1/vm-100-disk-0)"
+        ZFSUTILITIES_NODE_CONF="$bare" _zfslock_load_node_config
+        printf 'again=%s\n' "$(_zfslock_remote_host_for_dataset zfstest1/vm-100-disk-0)"
+    )
+    if [[ "$out" == $'first=storagenode\nagain=' ]]; then
+        test_pass
+    else
+        test_fail "a pool of the first read survived the reload: $(tr '\n' '|' <<< "$out")"
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -1840,12 +2542,18 @@ test_strict_terminal_prompt_choices
 test_strict_terminal_prompt_fences
 test_strict_headless_decision
 test_sanitize_interval
+test_lock_caller
 test_wait_interval_fallback_reaches_sleep
 test_retry_throttle_fallback_reaches_sleep
 test_source_helper_context_declares_global_arrays
 test_remote_acquire_and_release
 test_remote_conflict
+test_strict_release_of_forwarded_lock
+test_remote_caller
 test_remote_poll_interval_fallback
+test_node_config_pool_map_in_every_written_form
+test_node_config_without_a_pool_map_keeps_locks_local
+test_node_config_reload_drops_an_earlier_pool_map
 test_lio_mutator_fence
 test_conflict_holder
 

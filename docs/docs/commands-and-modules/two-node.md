@@ -820,6 +820,7 @@ sudo list-vm-disks [--with-devices]
       is the full origin snapshot dataset name (e.g.
       `threeamigos/proxmox/vm-904-disk-0@clone-2026-07-30T16:00Z-c`).
     - `[cloned by: vm-N, vm-M]` if any of its snapshots have clone dependents.
+    - `-` when the zvol is neither, the usual case for a VM disk.
 
 **Return codes / side effects:**
 

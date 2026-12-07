@@ -17,9 +17,9 @@ ITF guest driver); this module contributes the GLib executor and the
 pytest front end.
 """
 
-import importlib
-import sys
-import time
+import importlib.util
+import os
+import shlex
 
 import e2e_support as e2e
 import pytest
@@ -30,96 +30,18 @@ pytestmark = requires_gi
 
 gi = import_or_skip_gi("gi")
 gi.require_version("GLib", "2.0")
-from gi.repository import GLib
 
+# One module object for every suite, never replaced: a copy cached under
+# another suite's mock_gtk carries a mock GLib, and the real engine binds
+# the real one for its own runs (e2e_support.real_glib_bound).
 backup_runner = import_or_skip_gi("backup_runner")
-# The engine needs a REAL GLib binding: GLib.timeout_add drives the step
-# watcher, and a mock-bound copy (cached by another suite's module-level
-# mock_gtk import at collection) leaves every step hanging on this suite's
-# own watchdog. Self-heal instead of trusting the collection order: evict
-# and re-import under the real gi established just above.
-if type(backup_runner.GLib).__name__ == "MagicMock":
-    sys.modules.pop("backup_runner", None)
-    backup_runner = importlib.import_module("backup_runner")
-    assert type(backup_runner.GLib).__name__ != "MagicMock"
-
-
-# ---------------------------------------------------------------------------
-# The real-engine executor
-# ---------------------------------------------------------------------------
-
-
-class BackupRunnerExecutor:
-    """Runs one BashStep through the real BackupRunner, headless.
-
-    The GUI's exact execution semantics: GLib main loop, pty stdin with echo
-    off, ``ZFSUTILITIES_INPUT_HOLD``/``ZFSUTILITIES_LOG_INHERIT`` environment,
-    ``ZFSU-INPUT-*`` marker interception.  Every input-hold REQ is answered
-    with "n" (auto-decline, like an operator refusing a dialog) and recorded;
-    scenarios assert on the recorded prompts.
-    """
-
-    def __init__(self, label="Offsite backup", timeout=300):
-        self.label = label
-        self.timeout = timeout
-        # Auto-answer for input-hold REQs; scenarios may flip it (e.g. the
-        # prune scenario accepts the checkagainst removal gate).
-        self.answer = "n"
-
-    def run_step(self, step, timeout=None, prefeed=""):
-        timeout = timeout or self.timeout
-        captured = []
-        prompts = []
-        done = {}
-        watchdog = {"hit": False}
-
-        def on_input_event(runner, event, uuid, text=None):
-            if str(event).lower() == "req":
-                prompts.append((uuid, text or ""))
-                runner.send_input(self.answer)
-
-        runner = backup_runner.BackupRunner(
-            log_func=captured.append,
-            set_stdin_enabled_func=lambda enabled: None,
-            label=self.label,
-            input_event_func=on_input_event,
-        )
-        runner.set_steps([step])
-        runner.prepare_session_log()
-
-        loop = GLib.MainLoop()
-
-        def on_complete(cancelled=False, rc=None):
-            done.update(cancelled=cancelled, rc=rc)
-            if loop.is_running():
-                loop.quit()
-
-        def on_timeout():
-            if not done:
-                watchdog["hit"] = True
-                runner.cancel()
-            return False
-
-        started = time.monotonic()
-        GLib.timeout_add(int(timeout * 1000), on_timeout)
-        runner.start(on_complete=on_complete)
-        if prefeed:
-            runner.send_input(prefeed.strip())
-        if not done:
-            loop.run()
-        return e2e.StepResult(
-            rc=done.get("rc"),
-            output="\n".join(captured),
-            cancelled=bool(done.get("cancelled")),
-            timed_out=watchdog["hit"],
-            prompts=prompts,
-            duration=time.monotonic() - started,
-        )
-
 
 # ---------------------------------------------------------------------------
 # Mechanics: the real BackupRunner engine, no ZFS needed
 # ---------------------------------------------------------------------------
+
+# The real-engine executor is shared with the ITF guest driver.
+BackupRunnerExecutor = e2e.RunnerExecutor
 
 
 class _StubLogIndex:
@@ -205,6 +127,57 @@ class TestBackupRunnerMechanics:
         assert "rc=1" in result.output
         assert "\nn\n" not in result.output
 
+    def test_msg_level_opens_the_gate_for_one_run(self):
+        """msg_level reaches the step's environment and is restored after."""
+        payload = (
+            f"source {shlex.quote(e2e.BIN_DIR + '/bashinit')}; "
+            'echo "GATE=${ZFSUTILITIES_MSG_LEVEL:-none}"'
+        )
+        step = BashStep(["bash", "-c", payload], "mechanics: msg_level")
+        executor = BackupRunnerExecutor()
+        # The gate may be set by whatever drives this suite; the runs must
+        # leave it exactly as they found it, and a run that opens no gate
+        # shows the driving value.
+        gate_before = os.environ.get("ZFSUTILITIES_MSG_LEVEL")
+        ungated = f"GATE={gate_before or 'none'}"
+        plain = executor.run_step(step, timeout=60)
+        opened = executor.run_step(step, timeout=60, msg_level="VERB")
+        closed = executor.run_step(step, timeout=60)
+        assert plain.rc == 0 and opened.rc == 0 and closed.rc == 0
+        assert ungated in plain.output
+        assert "GATE=VERB" in opened.output
+        assert ungated in closed.output
+        assert os.environ.get("ZFSUTILITIES_MSG_LEVEL") == gate_before
+
+
+class TestPtyExecutorMechanics:
+    """The pty executor's message-level gate: pool-free, needs no display."""
+
+    @pytest.fixture(autouse=True)
+    def _isolate_runner_state(self, tmp_path, monkeypatch):
+        isolate_runner_state(monkeypatch, tmp_path)
+        yield
+
+    def test_msg_level_opens_the_gate_for_one_run(self, monkeypatch):
+        """A VERB line stays off the terminal under the default gate and
+        reaches the output with the gate opened for that run only."""
+        # The default gate is this test's premise: whatever drives the suite
+        # must not have opened it already.
+        monkeypatch.delenv("ZFSUTILITIES_MSG_LEVEL", raising=False)
+        payload = (
+            f"source {shlex.quote(e2e.BIN_DIR + '/bashinit')}; "
+            'log_verb "gate-test line"; echo "GATE=${ZFSUTILITIES_MSG_LEVEL:-none}"'
+        )
+        step = BashStep(["bash", "-c", payload], "pty mechanics: msg_level")
+        executor = e2e.PtyExecutor(input_hold=False)
+        plain = executor.run_step(step, timeout=60)
+        opened = executor.run_step(step, timeout=60, msg_level="VERB")
+        assert plain.rc == 0 and opened.rc == 0
+        assert "GATE=none" in plain.output
+        assert "VERB: gate-test line" not in plain.output
+        assert "GATE=VERB" in opened.output
+        assert "VERB: gate-test line" in opened.output
+
     @pytest.mark.parametrize(
         "name,fn,level,engine",
         [
@@ -250,3 +223,79 @@ class TestOffsitePayloadScenarios:
             leftovers = registry.cleanup()
         assert not leftovers, f"cleanup could not destroy: {leftovers}"
         e2e.assert_no_residuals(registry)
+
+
+class TestMatrixAccounting:
+    """run_matrix and the guest driver: what a skipped scenario counts as."""
+
+    class _Registry:
+        """Stands in for the dataset registry: nothing to clean, nothing left."""
+
+        def cleanup(self):
+            return []
+
+    @staticmethod
+    def _matrix(monkeypatch):
+        def skips(h):
+            raise e2e.SkipScenario("the GLib binding is unavailable")
+
+        def fails(h):
+            raise e2e.E2EError("boom")
+
+        def passes(h):
+            return None
+
+        matrix = [
+            ("one", skips, "none", "runner"),
+            ("two", fails, "none", "pty"),
+            ("three", passes, "none", "pty"),
+        ]
+        monkeypatch.setattr(e2e, "scenarios_matching", lambda prefixes=None: matrix)
+        monkeypatch.setattr(e2e, "DatasetRegistry", TestMatrixAccounting._Registry)
+        monkeypatch.setattr(e2e, "assert_no_residuals", lambda registry: None)
+
+    def test_a_skipped_scenario_is_neither_passed_nor_failed(self, monkeypatch):
+        self._matrix(monkeypatch)
+        lines = []
+        results, failed = e2e.run_matrix(lambda engine: object(), log=lines.append)
+        assert [(name, ok) for name, ok, _detail in results] == [
+            ("one", None),
+            ("two", False),
+            ("three", True),
+        ]
+        assert failed == ["two"]
+        assert any(line.startswith("SKIP  one") for line in lines)
+
+    @staticmethod
+    def _drive(monkeypatch, results, failed):
+        """Run the guest driver against a matrix that is already decided."""
+        monkeypatch.setattr(e2e, "read_capable", lambda: True)
+        monkeypatch.setattr(e2e, "mutation_capable", lambda: True)
+        monkeypatch.setattr(e2e, "run_matrix", lambda factory, prefixes=None: (results, failed))
+        driver_path = os.path.join(
+            os.path.dirname(os.path.abspath(e2e.__file__)),
+            "..",
+            "integrated",
+            "e2e",
+            "payload-e2e-driver.py",
+        )
+        spec = importlib.util.spec_from_file_location("payload_e2e_driver", driver_path)
+        driver = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(driver)
+        return driver.main([])
+
+    def test_the_driver_passes_only_a_run_with_every_scenario_run(self, monkeypatch, capsys):
+        rc = self._drive(monkeypatch, [("a", True, ""), ("b", True, "")], [])
+        out = capsys.readouterr().out
+        assert rc == 0
+        # The line the journeys grep keeps its shape.
+        assert "payload e2e: 2 passed, 0 failed, 2 total\n" in out
+
+    def test_the_driver_fails_the_run_when_a_scenario_was_skipped(self, monkeypatch, capsys):
+        # The driver runs where every scenario can: one that could not run
+        # leaves part of the matrix unexercised, which is no green run.
+        rc = self._drive(monkeypatch, [("a", True, ""), ("b", None, "no binding")], [])
+        out = capsys.readouterr().out
+        assert rc == 1
+        assert "payload e2e: 1 passed, 0 failed, 2 total (1 skipped)" in out
+        assert "skipped scenarios: b" in out

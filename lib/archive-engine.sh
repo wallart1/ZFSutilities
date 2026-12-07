@@ -73,6 +73,64 @@ archive_valid_rate() {
     esac
 }
 
+# Ask for this run's transfer rate limit and set transfer_rate_limit. Both
+# orchestrators (archive-vm, unarchive-vm) call it; the caller supplies
+# bashinit's ask_line and node-lib's get_json_archive_rate_limit /
+# save_json_config_key.
+#   Enter   accepts the saved default: the saved rate when the JSON config
+#           has one (archive_rate_limit), unlimited otherwise. The prompt
+#           says which, so Enter never has two meanings.
+#   none    (or "unlimited", any case) runs unlimited — the way past a
+#           saved rate, since an empty answer means the saved rate.
+#   a rate  runs at that rate.
+# Every answer becomes the saved default: a typed rate is saved as typed
+# (compared case-insensitively, so 50M against a saved 50m saves nothing)
+# and unlimited removes the saved key (save_json_config_key drops a key on
+# an empty value), so the next prompt offers Enter = unlimited.
+# Returns 1 — FATAL logged — when the answer is neither a rate nor the
+# keyword, when the saved rate cannot be read, when the read fails, or when
+# the save fails; the caller exits. Callers use `archive_ask_rate || exit 1`,
+# so this body runs with set -e ignored: every failure is handled explicitly.
+archive_ask_rate() {
+    local configured_rate user_rate archive_rate enter_hint
+    configured_rate=$(get_json_archive_rate_limit) || {
+        log_msg "FATAL: Could not read the saved archive rate limit"
+        return 1
+    }
+    if [[ -n "$configured_rate" ]]; then
+        enter_hint="Enter = ${configured_rate}, none = unlimited"
+    else
+        enter_hint="Enter = unlimited"
+    fi
+    ask_line "Transfer rate limit (e.g. 100M; ${enter_hint}): " user_rate \
+        || {
+            log_msg "FATAL: Could not read the transfer rate limit answer"
+            return 1
+        }
+    archive_rate="${user_rate:-$configured_rate}"
+    case "${archive_rate,,}" in
+        none|unlimited) archive_rate="" ;;
+    esac
+    if ! archive_valid_rate "$archive_rate"; then
+        log_msg "FATAL: Invalid rate limit '${archive_rate}' — use a rate value"
+        log_msg "FATAL: such as 100M or 500KiB, greater than zero, or none"
+        log_msg "FATAL: for unlimited"
+        return 1
+    fi
+    transfer_rate_limit="$archive_rate"
+    if [[ "${archive_rate,,}" != "${configured_rate,,}" ]]; then
+        save_json_config_key archive_rate_limit "$archive_rate" || {
+            log_msg "FATAL: Could not save the transfer rate limit to JSON config"
+            return 1
+        }
+        if [[ -n "$archive_rate" ]]; then
+            log_msg "INFO:   ✓ Saved transfer rate limit to JSON config"
+        else
+            log_msg "INFO:   ✓ Saved unlimited transfer rate to JSON config"
+        fi
+    fi
+}
+
 # Resolve the python pacing helper (lib/pace_stream.py) once per run into
 # _archive_pacer. The helper lives beside this library in every layout
 # (repo, deployed, absolute-path sourcing), so BASH_SOURCE's own directory

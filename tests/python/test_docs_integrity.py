@@ -8,6 +8,7 @@ import re
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 from test_support import (
     DOCS_DIR,
@@ -131,6 +132,19 @@ def _is_git_ignored(rel_path):
         check=False,
     )
     return result.returncode == 0
+
+
+def _is_git_checkout(root):
+    """True when ``root`` itself is the top of a git work tree."""
+    result = subprocess.run(
+        ["git", "-C", root, "rev-parse", "--show-toplevel"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return result.returncode == 0 and os.path.realpath(result.stdout.strip()) == os.path.realpath(
+        root
+    )
 
 
 def _untracked_root_entries(repo):
@@ -529,8 +543,23 @@ class TestAgentsMdReferences(unittest.TestCase):
         self.assertEqual(candidates, [])
 
     def test_git_ignored_path_is_skipped(self):
-        # docs/site/ is gitignored generated content; a missing file under it
-        # must be skipped, not failed.
+        # A missing file git ignores (generated content under docs/site/) is
+        # skipped, not failed; one git does not ignore is a problem. The
+        # probe is stubbed, so the rule is judged on its own.
+        missing = "docs/site/fake-generated-page.html"
+        with mock.patch(f"{__name__}._is_git_ignored", return_value=True):
+            self.assertEqual(_resolve_candidate(missing), ("ignored", missing))
+        with mock.patch(f"{__name__}._is_git_ignored", return_value=False):
+            status, detail = _resolve_candidate(missing)
+        self.assertEqual(status, "problem")
+        self.assertIn("not git-ignored", detail)
+
+    def test_checkout_ignores_generated_content(self):
+        # The real checkout must agree on docs/site/, which is gitignored
+        # generated content. Only a git checkout can answer: a staged
+        # release tarball carries no .git.
+        if not _is_git_checkout(REPO_ROOT):
+            self.skipTest("not a git checkout: git cannot say what it ignores")
         status, _detail = _resolve_candidate("docs/site/fake-generated-page.html")
         self.assertEqual(status, "ignored")
 

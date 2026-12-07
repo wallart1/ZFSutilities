@@ -38,7 +38,8 @@
 #   zfslock_check <dataset> <type>         # Check for conflicts (0=none, 1=conflict)
 #                                          # Sets: $zfslock_conflict_info
 #   zfslock_conflict_holder                # Describe that conflicting lock's holder
-#                                          # Output: "<script> (pid <pid>, since <acquired>)"
+#                                          # Output: "<caller or script> (pid <pid>,
+#                                          #         since <acquired>)"
 #   zfslock_wait_or_resolve <dataset> <type> [description]
 #                                          # Returns: 0=acquired, 1=aborted, 2=skipped
 #   zfslock_is_stale <lock_file>           # Check if lock is stale (0=stale, 1=active)
@@ -53,6 +54,12 @@
 #   ZFSLOCK_REMOTE_POLL_INTERVAL    # Remote acquire response poll (default 0.1)
 # Test suites override these to millisecond-scale values; the *-soak suite
 # uses realistic timings.
+#
+# Holder context (optional; set by the launcher, inherited by children):
+#   ZFSLOCK_CALLER                  # Job name recorded as "caller" in every
+#                                   # lock this process takes (profile name,
+#                                   # GUI job name). Empty or unset: the lock
+#                                   # records the script alone.
 
 # ==============================================================================
 # Constants and Configuration
@@ -85,6 +92,10 @@ declare -gA _zfslock_pool_target=()
 declare -gA _zfslock_remote_pids=()
 declare -gA _zfslock_remote_hosts=()
 declare -gA _zfslock_remote_types=()
+# The stdin feeder of each held lock's SSH session, keyed like the three
+# maps above, and the feeder of the session being acquired.
+declare -gA _zfslock_remote_feeds=()
+_zfslock_remote_feed_pid=""
 _zfslock_remote_conflict_seq=0
 
 # Extract a scalar value from the right-hand side of a KEY=value line in a
@@ -105,8 +116,27 @@ _zfslock_conf_scalar() {
     printf '%s\n' "$value"
 }
 
+# Print the pool map a node config file declares, one "<pool><TAB><target>"
+# line per entry. The map is bash — install-two-node and enroll-iscsi-pool
+# write a `declare -A POOL_TARGET=( ... )` block — so bash reads it, in a
+# shell of its own, the way python/node_config.py and enroll-iscsi-pool read
+# the same file: nothing the file sets reaches the caller. Only an
+# associative POOL_TARGET counts; a file bash cannot read prints nothing.
+_zfslock_declared_pool_map() {
+    # shellcheck disable=SC2016  # the $ expansions run in the child shell
+    bash -c '
+        source "$1" > /dev/null 2>&1 || exit 0
+        [[ "$(declare -p POOL_TARGET 2> /dev/null)" == "declare -A"* ]] || exit 0
+        for pool in "${!POOL_TARGET[@]}"; do
+            printf "%s\t%s\n" "$pool" "${POOL_TARGET[$pool]}"
+        done
+    ' _ "$1" < /dev/null 2> /dev/null
+}
+
 # Load node configuration from /etc/zfsutilities/node.conf (with legacy
 # fallbacks).  If no configuration is found, default to single-node/local mode.
+# The scalars are scanned line by line; the pool map is also read by bash
+# (_zfslock_declared_pool_map), because the installer writes it as a block.
 _zfslock_load_node_config() {
     # Test override: disable all remote locking.
     if [[ "${ZFSLOCK_REMOTE_DISABLED:-}" == "1" ]]; then
@@ -143,6 +173,8 @@ _zfslock_load_node_config() {
     local node_mode="two-node"
     local storage_host="" compute_host=""
     local line value
+    # A reload reflects the file: no entry of an earlier read survives.
+    _zfslock_pool_target=()
     while IFS= read -r line || [[ -n "$line" ]]; do
         # Strip comments and trailing whitespace.
         line="${line%%#*}"
@@ -190,12 +222,19 @@ _zfslock_load_node_config() {
     _zfslock_storage_host="${storage_host:-$_zfslock_this_host}"
     _zfslock_compute_host="${compute_host:-$_zfslock_this_host}"
 
+    # The line scan sees a legacy per-line map only. The declared block —
+    # the form the installer writes — is read by bash and stands over it.
+    local pool target
+    while IFS=$'\t' read -r pool target; do
+        [[ -n "$pool" ]] || continue
+        _zfslock_pool_target["$pool"]="$target"
+    done < <(_zfslock_declared_pool_map "$conf_path")
+
     # Test override: force a specific remote authority and pool list.
     if [[ -n "${ZFSLOCK_REMOTE_HOST:-}" ]]; then
         _zfslock_storage_host="${ZFSLOCK_REMOTE_HOST:-}"
         _zfslock_node_mode="two-node"
         _zfslock_pool_target=()
-        local pool
         for pool in ${ZFSLOCK_REMOTE_POOLS:-}; do
             _zfslock_pool_target["$pool"]="$pool"
         done
@@ -245,35 +284,120 @@ _zfslock_remote_agent() {
     echo "$remote_bin/zfslockmanager-remote"
 }
 
+# The remote lock agent's path quoted for the storage node's shell, the
+# way the command's arguments are: an installation directory with a space
+# or another shell character in it must not break the command line.
+_zfslock_remote_agent_cmd() {
+    printf '%q\n' "$(_zfslock_remote_agent "$1")"
+}
+
 # Execute a command on the remote lock authority.  Tests can override this
 # function to avoid real SSH.
+#
+# A one-shot command runs with a null stdin (ssh -n): it must never read
+# the caller's — a terminal's keyboard, or the answer channel the GUI
+# runner keeps open for its prompts.  The hold spawn (_zfslock_remote_spawn)
+# is the one caller that hands the session a stdin of its own: with
+# _zfslock_remote_session_fd naming an open descriptor the session reads
+# that instead, and this shell becomes the transport process (exec), so the
+# PID the spawn records is the one a release signals.
 _zfslock_remote_exec() {
     local host="$1"
     shift
+    if [[ -n "${_zfslock_remote_session_fd:-}" ]]; then
+        local session_fd="$_zfslock_remote_session_fd"
+        exec ssh -T -o ConnectTimeout=10 "root@${host}" "$@" \
+            <&"$session_fd" {session_fd}>&-
+    fi
     ssh -n -T -o ConnectTimeout=10 "root@${host}" "$@"
 }
 
-# Spawn a remote command in the background, redirecting stdout to outfile.
-# The SSH process PID is left in $_zfslock_remote_ssh_pid.
+# Spawn a remote command in the background under an SSH session that stays
+# open for as long as this process lives, redirecting stdout to outfile.
+# The SSH process PID is left in $_zfslock_remote_ssh_pid and the stdin
+# feeder's in $_zfslock_remote_feed_pid.
+#
+# hold is the only caller, and the agent holds the lock until the session's
+# stdin closes (bin/zfslockmanager-remote). ssh -n closes that stdin at
+# once, which released every forwarded lock the moment it was taken
+# (v0.87.0 to 0.145.2). So the session reads a pipe instead: nothing is
+# ever written to it, it only says "still open", and its write end belongs
+# to a feeder that exits when this process dies. A forwarded lock
+# therefore never outlives the process that took it, whatever the exit,
+# and a release ends it by stopping the feeder (_zfslock_remote_session_end).
 _zfslock_remote_spawn() {
     local host="$1"
     local remote_cmd="$2"
     local outfile="$3"
-    _zfslock_remote_exec "$host" "$remote_cmd" > "$outfile" 2>/dev/null &
+    local feed_fd
+    exec {feed_fd}< <(tail --pid="$$" -f /dev/null)
+    _zfslock_remote_feed_pid=$!
+    _zfslock_remote_session_fd="$feed_fd"
+    _zfslock_remote_exec_mode="exec" \
+        _zfslock_remote_exec "$host" "$remote_cmd" > "$outfile" 2>/dev/null &
     _zfslock_remote_ssh_pid=$!
+    # Only the session keeps the pipe: this shell, and every child it
+    # starts later, drops its copy, so nothing else can hold the lock open.
+    exec {feed_fd}<&-
+    unset _zfslock_remote_session_fd
+}
+
+# True while <pid> names a live process. A zombie (killed, not yet reaped)
+# counts as gone: kill -0 alone would keep seeing it.
+_zfslock_remote_alive() {
+    local stat
+    kill -0 "$1" 2>/dev/null || return 1
+    stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+    [[ "${stat##*) }" != Z* ]]
+}
+
+# Stop a process, waiting a bounded time for it to go and escalating to
+# SIGKILL past that: a release may neither hang on a session that ignores
+# TERM nor leave one behind. Returns once the process is gone.
+_zfslock_remote_stop() {
+    local pid="$1"
+    local interval tries=0
+    [[ -n "$pid" ]] || return 0
+    _zfslock_remote_alive "$pid" || return 0
+    interval=$(_zfslock_sanitize_interval "${ZFSLOCK_REMOTE_POLL_INTERVAL:-0.1}" 0.1 Y)
+    # Nothing below may fail the caller (strict-mode jobs release locks
+    # too): a process that ended between the check and the signal, and the
+    # 143 or 137 a reaped session reports, are the stop succeeding.
+    kill "$pid" 2>/dev/null || true
+    while _zfslock_remote_alive "$pid" && (( tries < 15 )); do
+        sleep "$interval"
+        tries=$((tries + 1))
+    done
+    if _zfslock_remote_alive "$pid"; then
+        kill -KILL "$pid" 2>/dev/null || true
+    fi
+    # Reap it when it is a child of this shell; a process already gone, or
+    # another's, makes wait return at once.
+    wait "$pid" 2>/dev/null || true
+    return 0
+}
+
+# End the SSH session that holds a remote lock, and the feeder that keeps
+# its stdin open. The feeder goes first: a closed stdin is the session's
+# own end-of-hold signal, and the agent then releases through its exit
+# trap exactly as it does when a holder dies.
+_zfslock_remote_session_end() {
+    _zfslock_remote_stop "${2:-}"
+    _zfslock_remote_stop "${1:-}"
 }
 
 # Create a temporary local lock file from remote conflict details so that the
 # existing interactive prompt can display it.
 _zfslock_remote_conflict_file() {
-    local dataset="$1" type="$2" pid="$3" script="$4"
-    local acquired="$5" description="$6" remote_host="$7" remote_lockfile="$8"
+    local dataset="$1" type="$2" pid="$3" script="$4" caller="$5"
+    local acquired="$6" description="$7" remote_host="$8" remote_lockfile="$9"
     _zfslock_remote_conflict_seq=$((_zfslock_remote_conflict_seq + 1))
     local conflict_file=\
 "$zfslock_locks_dir/.remote-conflict.$$.${_zfslock_remote_conflict_seq}.lock"
     {
         printf '{"dataset":"%s","type":"%s","pid":"%s","script":"%s",' \
             "$dataset" "$type" "$pid" "$script"
+        [[ -n "$caller" ]] && printf '"caller":"%s",' "$caller"
         printf '"acquired":"%s","description":"%s","remote_host":"%s","remote_lockfile":"%s"}' \
             "$acquired" "$description" "$remote_host" "$remote_lockfile"
     } > "$conflict_file"
@@ -359,6 +483,41 @@ _zfslock_scriptname() {
     basename "$script"
 }
 
+# Normalize a lock caller label for the lock file: one line of JSON-safe
+# text, at most 80 bytes. Launchers supply free text (a profile name, a GUI
+# job name that may quote a dataset name), while the lock file is written
+# with printf and read back verbatim: a double quote or backslash would
+# break the JSON, and a control character would split the record across
+# lines. Control characters become spaces and whitespace runs collapse.
+# The whole function runs in a subshell: the C-locale setting that makes
+# the length cap byte-exact must not leak into the caller's shell.
+# Usage: caller=$(_zfslock_sanitize_caller "$ZFSLOCK_CALLER")
+_zfslock_sanitize_caller() (
+    local value="$1"
+    value="${value//\\/}"
+    value="${value//\"/\'}"
+    value="$(printf '%s' "$value" | tr '\000-\037\177' ' ' | tr -s ' ')"
+    value="${value#"${value%%[! ]*}"}"
+    value="${value%"${value##*[! ]}"}"
+    # Cap in bytes whatever the caller's LANG, then back off over the
+    # UTF-8 character the cut may have split: readers parse lock files as
+    # UTF-8 and skip a file they cannot decode.
+    LC_ALL=C
+    value="${value:0:80}"
+    while [[ -n "$value" && "$value" == *[$'\x80'-$'\xff'] ]]; do
+        value="${value%?}"
+    done
+    printf '%s' "$value"
+)
+
+# The job on whose behalf this process takes locks, when its launcher named
+# one in ZFSLOCK_CALLER; prints nothing otherwise (a script run on its own
+# is already named by _zfslock_scriptname). The read carries a default:
+# strict (set -u) callers do not export the variable.
+_zfslock_caller() {
+    _zfslock_sanitize_caller "${ZFSLOCK_CALLER:-}"
+}
+
 # Check if two lock types conflict at the same level
 # Usage: _zfslock_types_conflict "w" "r" && echo "conflict"
 _zfslock_types_conflict() {
@@ -388,22 +547,27 @@ _zfslock_type_stronger() {
 
 # Rewrite an existing lock file in place with a stronger type. Keeps the
 # holder's pid and script (the owning process is unchanged, and the stale
-# check matches on that script); only type, description, and the acquired
-# timestamp move. The caller must already hold the lock with the same PID.
+# check matches on that script) and its caller (the same job still holds
+# it); only type, description, and the acquired timestamp move. The caller
+# must already hold the lock with the same PID.
 # Usage: _zfslock_convert_lock_file <lockfile> <new_type> [description]
 _zfslock_convert_lock_file() {
     local lockfile="$1" new_type="$2" description="${3:-}"
-    local dataset pid script timestamp tmpfile
+    local dataset pid script caller timestamp tmpfile
 
     dataset=$(_zfslock_read_field "$lockfile" "dataset") || dataset=""
     pid=$(_zfslock_read_field "$lockfile" "pid") || pid=$$
     script=$(_zfslock_read_field "$lockfile" "script")
     [[ -n "${script:-}" ]] || script=$(_zfslock_scriptname)
+    # A file written before callers existed has none; the environment then
+    # names the job as it would for a fresh acquisition.
+    caller=$(_zfslock_read_field "$lockfile" "caller") || caller=$(_zfslock_caller)
     timestamp=$(date -Iseconds)
     tmpfile="${lockfile}.tmp.$$"
     {
         printf '{"dataset":"%s","type":"%s","pid":%s,"script":"%s",' \
             "$dataset" "$new_type" "$pid" "$script"
+        [[ -n "$caller" ]] && printf '"caller":"%s",' "$caller"
         printf '"acquired":"%s","description":"%s"}\n' \
             "$timestamp" "$description"
     } > "$tmpfile" || {
@@ -784,7 +948,7 @@ _zfslock_remote_acquire() {
 
     remote_lockfile="$zfslock_locks_dir/$(_zfslock_encode "$dataset").lock"
 
-    remote_agent=$(_zfslock_remote_agent "$host") || return 2
+    remote_agent=$(_zfslock_remote_agent_cmd "$host") || return 2
 
     # Re-entrant remote lock (same process already holds it).
     if [[ -n "${_zfslock_remote_pids[$remote_lockfile]:-}" ]]; then
@@ -815,11 +979,17 @@ _zfslock_remote_acquire() {
 
     tmpfile=$(mktemp "${zfslock_locks_dir}/.remote-acquire.XXXXXX") || return 2
 
-    local remote_cmd
+    # The job name travels as a fourth argument (the wire carries no
+    # environment). An older agent ignores the extra argument; the lock
+    # then records the script alone.
+    local remote_cmd caller
+    caller=$(_zfslock_caller)
     remote_cmd=\
 "$remote_agent hold $(printf '%q' "$dataset") $(printf '%q' "$type") $(printf '%q' "$description")"
+    [[ -n "$caller" ]] && remote_cmd+=" $(printf '%q' "$caller")"
 
     _zfslock_remote_ssh_pid=""
+    _zfslock_remote_feed_pid=""
     _zfslock_remote_spawn "$host" "$remote_cmd" "$tmpfile"
     ssh_pid=$_zfslock_remote_ssh_pid
 
@@ -840,8 +1010,7 @@ _zfslock_remote_acquire() {
     done
 
     if [[ ! -s "$tmpfile" ]]; then
-        kill "$ssh_pid" 2>/dev/null
-        wait "$ssh_pid" 2>/dev/null
+        _zfslock_remote_session_end "$ssh_pid" "$_zfslock_remote_feed_pid"
         rm -f "$tmpfile"
         log_msg "WARN: Remote lock acquisition timed out for $dataset"
         return 2
@@ -853,6 +1022,7 @@ _zfslock_remote_acquire() {
     if [[ "$line" == LOCKED\ * ]]; then
         remote_lockfile="${line#LOCKED }"
         _zfslock_remote_pids[$remote_lockfile]=$ssh_pid
+        _zfslock_remote_feeds[$remote_lockfile]=$_zfslock_remote_feed_pid
         _zfslock_remote_hosts[$remote_lockfile]=$host
         _zfslock_remote_types[$remote_lockfile]=$type
         zfslock_id="REMOTE:$remote_lockfile"
@@ -860,18 +1030,29 @@ _zfslock_remote_acquire() {
     fi
 
     if [[ "$line" == CONFLICT* ]]; then
-        local c_dataset="" c_type="" c_pid="" c_script=""
+        local c_dataset="" c_type="" c_pid="" c_script="" c_caller=""
         c_dataset=$(_zfslock_conflict_field "$line" "dataset") || c_dataset=""
         c_type=$(_zfslock_conflict_field "$line" "type") || c_type=""
         c_pid=$(_zfslock_conflict_field "$line" "pid") || c_pid=""
         c_script=$(_zfslock_conflict_field "$line" "script") || c_script=""
+        # The agent writes the caller last because a job name may contain
+        # spaces; everything after its key belongs to it. The key is taken
+        # at its first occurrence: no field before it can hold a space, so
+        # a job name that itself reads " caller=" stays whole. A caller the
+        # agent sends unnormalized is normalized here before it reaches a
+        # lock file.
+        local before_caller="${line%% caller=*}"
+        if [[ "$before_caller" != "$line" ]]; then
+            c_caller=$(_zfslock_sanitize_caller "${line:$(( ${#before_caller} + 8 ))}")
+        fi
         zfslock_conflict_info=$(_zfslock_remote_conflict_file \
-            "$c_dataset" "$c_type" "$c_pid" "$c_script" "" "" "$host" "")
+            "$c_dataset" "$c_type" "$c_pid" "$c_script" "$c_caller" "" "" "$host" "")
+        # The agent answered CONFLICT and exited; only the feeder is left.
+        _zfslock_remote_stop "$_zfslock_remote_feed_pid"
         return 1
     fi
 
-    kill "$ssh_pid" 2>/dev/null
-    wait "$ssh_pid" 2>/dev/null
+    _zfslock_remote_session_end "$ssh_pid" "$_zfslock_remote_feed_pid"
     log_msg "WARN: Unexpected response from remote lock agent: $line"
     return 2
 }
@@ -887,7 +1068,7 @@ _zfslock_remote_check() {
         return 2
     fi
 
-    remote_agent=$(_zfslock_remote_agent "$host") || return 2
+    remote_agent=$(_zfslock_remote_agent_cmd "$host") || return 2
     output=$(_zfslock_remote_exec "$host" \
         "$remote_agent check $(printf '%q' "$dataset") $(printf '%q' "$type")" \
         2>/dev/null)
@@ -897,16 +1078,19 @@ _zfslock_remote_check() {
     fi
 
     local json="$output"
-    local c_dataset c_type c_pid c_script c_acquired c_description
+    local c_dataset c_type c_pid c_script c_caller c_acquired c_description
     c_dataset=$(_zfslock_json_str_field "$json" "dataset") || c_dataset=""
     c_type=$(_zfslock_json_str_field "$json" "type") || c_type=""
     c_pid=$(_zfslock_json_str_field "$json" "pid") || c_pid=""
     c_script=$(_zfslock_json_str_field "$json" "script") || c_script=""
+    c_caller=$(_zfslock_json_str_field "$json" "caller") || c_caller=""
+    # Normalized before it reaches a lock file, as the conflict line's is.
+    c_caller=$(_zfslock_sanitize_caller "$c_caller")
     c_acquired=$(_zfslock_json_str_field "$json" "acquired") || c_acquired=""
     c_description=$(_zfslock_json_str_field "$json" "description") || c_description=""
 
     zfslock_conflict_info=$(_zfslock_remote_conflict_file \
-        "$c_dataset" "$c_type" "$c_pid" "$c_script" \
+        "$c_dataset" "$c_type" "$c_pid" "$c_script" "$c_caller" \
         "$c_acquired" "$c_description" "$host" "")
     return 1
 }
@@ -917,7 +1101,7 @@ _zfslock_remote_force_release() {
     local lockfile="$2"
     local remote_agent
 
-    remote_agent=$(_zfslock_remote_agent "$host") || return 1
+    remote_agent=$(_zfslock_remote_agent_cmd "$host") || return 1
     _zfslock_remote_exec "$host" "$remote_agent release $(printf '%q' "$lockfile")" >/dev/null 2>&1
 }
 
@@ -990,13 +1174,15 @@ zfslock_acquire() {
     fi
 
     lockfile=$(_zfslock_file "$dataset")
-    local timestamp script
+    local timestamp script caller
     timestamp=$(date -Iseconds)
     script=$(_zfslock_scriptname)
+    caller=$(_zfslock_caller)
     local tmpfile="${lockfile}.tmp.$$"
     {
         printf '{"dataset":"%s","type":"%s","pid":%s,"script":"%s",' \
             "$dataset" "$type" "$$" "$script"
+        [[ -n "$caller" ]] && printf '"caller":"%s",' "$caller"
         printf '"acquired":"%s","description":"%s"}\n' \
             "$timestamp" "$description"
     } > "$tmpfile" || {
@@ -1065,22 +1251,26 @@ zfslock_acquire_lio_mutator() {
 # Describe the holder of the conflicting lock, for a refusal that must name
 # it. Reads $zfslock_conflict_info — the lock file a failed zfslock_acquire
 # or zfslock_check leaves behind — and prints one line:
-#   "<script> (pid <pid>, since <acquired>)"
+#   "<name> (pid <pid>, since <acquired>)"
+# <name> is the lock's caller (the job it was taken for: a profile run, a
+# GUI job) when the lock file records one, and otherwise the script.
 # Prints "unknown holder" when no lock file is on record or it cannot be
 # read (a lock released between the conflict and this call, or a remote
 # holder whose details did not come across).
 # Usage: holder=$(zfslock_conflict_holder)
 # Output: the holder description, never empty.
 zfslock_conflict_holder() {
-    local lockfile="${zfslock_conflict_info:-}" pid script acquired
+    local lockfile="${zfslock_conflict_info:-}" pid name acquired
     [[ -n "$lockfile" && -f "$lockfile" ]] || {
         printf 'unknown holder\n'
         return 0
     }
     pid=$(_zfslock_read_field "$lockfile" pid) || pid="?"
-    script=$(_zfslock_read_field "$lockfile" script) || script="unknown"
+    name=$(_zfslock_read_field "$lockfile" caller) \
+        || name=$(_zfslock_read_field "$lockfile" script) \
+        || name="unknown"
     acquired=$(_zfslock_read_field "$lockfile" acquired) || acquired="?"
-    printf '%s (pid %s, since %s)\n' "$script" "$pid" "$acquired"
+    printf '%s (pid %s, since %s)\n' "$name" "$pid" "$acquired"
 }
 
 # Acquire locks on multiple datasets in a deadlock-free order.
@@ -1170,18 +1360,20 @@ zfslock_release() {
         ssh_pid="${_zfslock_remote_pids[$remote_lockfile]:-}"
         remote_host="${_zfslock_remote_hosts[$remote_lockfile]:-}"
         if [[ -n "$ssh_pid" ]]; then
-            kill "$ssh_pid" 2>/dev/null
-            wait "$ssh_pid" 2>/dev/null
-            unset "_zfslock_remote_pids[$remote_lockfile]"
+            _zfslock_remote_session_end "$ssh_pid" \
+                "${_zfslock_remote_feeds[$remote_lockfile]:-}"
+            unset "_zfslock_remote_pids[$remote_lockfile]" \
+                "_zfslock_remote_feeds[$remote_lockfile]"
         fi
         # Ensure the lock file is removed even if the holder process could not
         # be signalled cleanly.
         if [[ -n "$remote_host" ]]; then
             _zfslock_remote_force_release "$remote_host" "$remote_lockfile" 2>/dev/null || true
         fi
+        # The lock itself lives on the storage node: a REMOTE: lock id names
+        # no file here.
         unset "_zfslock_remote_hosts[$remote_lockfile]"
         unset "_zfslock_remote_types[$remote_lockfile]"
-        rm -f "$lock_id"
         return 0
     fi
 
@@ -1218,19 +1410,22 @@ zfslock_release_all() {
     local pidfile
     pidfile=$(_zfslock_pidfile)
     local lockfile
-    [[ -f "$pidfile" ]] || return 0
-    while IFS= read -r lockfile; do
-        [[ -n "$lockfile" && -f "$lockfile" ]] && rm -f "$lockfile"
-    done < "$pidfile"
-    rm -f "$pidfile"
+    if [[ -f "$pidfile" ]]; then
+        while IFS= read -r lockfile; do
+            [[ -n "$lockfile" && -f "$lockfile" ]] && rm -f "$lockfile"
+        done < "$pidfile"
+        rm -f "$pidfile"
+    fi
 
-    # Terminate any remote lock-holder SSH sessions.
+    # Terminate any remote lock-holder SSH sessions. A forwarded lock
+    # never enters the pid file, so this runs for a run that took only
+    # those too.
     for remote_lockfile in "${!_zfslock_remote_pids[@]}"; do
         ssh_pid="${_zfslock_remote_pids[$remote_lockfile]}"
         remote_host="${_zfslock_remote_hosts[$remote_lockfile]:-}"
         if [[ -n "$ssh_pid" ]]; then
-            kill "$ssh_pid" 2>/dev/null
-            wait "$ssh_pid" 2>/dev/null
+            _zfslock_remote_session_end "$ssh_pid" \
+                "${_zfslock_remote_feeds[$remote_lockfile]:-}"
         fi
         if [[ -n "$remote_host" ]]; then
             _zfslock_remote_force_release "$remote_host" "$remote_lockfile" 2>/dev/null || true
@@ -1239,6 +1434,7 @@ zfslock_release_all() {
     _zfslock_remote_pids=()
     _zfslock_remote_hosts=()
     _zfslock_remote_types=()
+    _zfslock_remote_feeds=()
 }
 
 # Determine whether interactive conflict resolution is safe.
@@ -1253,13 +1449,15 @@ _zfslock_is_interactive() {
 # Log one line describing a single conflicting lock holder.
 _zfslock_log_one_conflict() {
     local dataset="$1" lockfile="$2" severity="$3" host="${4:-}"
-    local lock_dataset lock_type lock_pid lock_script lock_acquired lock_desc
+    local lock_dataset lock_type lock_pid lock_script lock_caller
+    local lock_acquired lock_desc
     local relative_time detail
 
     lock_dataset=$(_zfslock_read_field "$lockfile" "dataset") || lock_dataset=""
     lock_type=$(_zfslock_read_field "$lockfile" "type") || lock_type=""
     lock_pid=$(_zfslock_read_field "$lockfile" "pid") || lock_pid=""
     lock_script=$(_zfslock_read_field "$lockfile" "script") || lock_script=""
+    lock_caller=$(_zfslock_read_field "$lockfile" "caller") || lock_caller=""
     lock_acquired=$(_zfslock_read_field "$lockfile" "acquired") || lock_acquired=""
     lock_desc=$(_zfslock_read_field "$lockfile" "description") || lock_desc=""
 
@@ -1267,6 +1465,7 @@ _zfslock_log_one_conflict() {
     [[ -n "$lock_type" ]] && detail+=" type=$(_zfslock_type_name "$lock_type")"
     [[ -n "$lock_pid" ]] && detail+=" pid=$lock_pid"
     [[ -n "$lock_script" ]] && detail+=" script='$lock_script'"
+    [[ -n "$lock_caller" ]] && detail+=" caller='$lock_caller'"
     if [[ -n "$lock_acquired" ]]; then
         relative_time=$(_zfslock_relative_time "$lock_acquired")
         detail+=" acquired='$lock_acquired'"
@@ -1384,13 +1583,14 @@ zfslock_wait_or_resolve() {
         # Display conflict info and prompt user. Each field read is fenced:
         # the holder can release the lock between the conflict and these
         # reads, and a failed read must not abort a set -e caller mid-prompt.
-        local lock_dataset lock_type lock_pid lock_script lock_acquired lock_desc
+        local lock_dataset lock_type lock_pid lock_script lock_caller lock_acquired lock_desc
         local relative_time type_name
 
         lock_dataset=$(_zfslock_read_field "$lockfile" "dataset") || lock_dataset=""
         lock_type=$(_zfslock_read_field "$lockfile" "type") || lock_type=""
         lock_pid=$(_zfslock_read_field "$lockfile" "pid") || lock_pid=""
         lock_script=$(_zfslock_read_field "$lockfile" "script") || lock_script=""
+        lock_caller=$(_zfslock_read_field "$lockfile" "caller") || lock_caller=""
         lock_acquired=$(_zfslock_read_field "$lockfile" "acquired") || lock_acquired=""
         lock_desc=$(_zfslock_read_field "$lockfile" "description") || lock_desc=""
         relative_time=$(_zfslock_relative_time "$lock_acquired")
@@ -1401,6 +1601,7 @@ zfslock_wait_or_resolve() {
             "the dataset or a related dataset."
         echo "  Locked dataset: $lock_dataset"
         echo "  Script: $lock_script (PID $lock_pid)"
+        [[ -n "$lock_caller" ]] && echo "  Caller: $lock_caller"
         echo "  Type: $type_name"
         echo "  Since: $lock_acquired ($relative_time)"
         if [[ -n "$lock_desc" ]]; then

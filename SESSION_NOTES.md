@@ -266,6 +266,193 @@ here. Pruned history remains recoverable from git.
 
 ## Active / parked threads
 
+- **0.145.3 wrap-up (2026-12-06, in the tree).** Step 1 resolved every
+  entry PREEXISTING.md carried; two proofs were still owed afterwards.
+  - F-056 (found in the release review, fixed): every forwarded two-node
+    lock was released the moment it was taken, from v0.87.0 to 0.145.2 —
+    `_zfslock_remote_spawn` ran `hold` under `ssh -n`, whose null stdin
+    ends the agent's wait at once (measured on the lab base host: 0.49 s).
+    The hold now runs on a session that reads a pipe nobody writes to; a
+    feeder (`tail --pid=$$ -f /dev/null`) owns the write end and exits
+    when the holder dies. `ssh -n` remains for one-shot commands.
+    `bin/zfslockmanager-remote hold` writes one keepalive byte per
+    `ZFSLOCK_REMOTE_HOLD_KEEPALIVE` (30 s) so a session whose client
+    vanished without closing ends by itself; PIPE is trapped.
+  - Traps met (bash 5.2): `"$var">&-` does not close a variable fd — it
+    closes stdout; use `{var}>&-`. A backgrounded function's `$!` is a
+    wrapper subshell, so the spawn `exec`s ssh (exec mode) to make the
+    recorded PID the one a release signals. `kill -0` sees zombies;
+    liveness reads `/proc/<pid>/stat`. `pkill -f`/`pgrep -f` inside a
+    guest command matches the ssh shell running it — bracket one
+    character of the pattern. An `ssh` command line carries a `%q`-quoted
+    remote command with backslashes between the words: match it with a
+    space-free pattern (`hold.zfstest1/dataset`).
+  - A stand-in for the ssh client (`tests/test-zfslockmanager-remote`,
+    `_setup_ssh_stand_in`) models the two behaviours a hold depends on
+    and must run the remote command under `env -i`: in the caller's
+    environment the stand-in's own agent forwards again, without end.
+  - `bin/bashinit` keeps a `PATHS_LIB` the caller assigned or the
+    environment supplied, and re-resolves its own when a newer `bashinit`
+    is sourced after an older `~/bashinit` (the lab's `zfscheckagainst`
+    `: line N:` errors). `zfscheckagainst` falls back to a per-user
+    marker directory when the state directory cannot be written.
+  - Tests: the lock suites leak no holders; `tests/run-tests` reads
+    `# test-budget: <n>s` from a suite's header (soft budget, 5 s
+    otherwise); the e2e support binds real GLib per run
+    (`e2e_support.real_glib_bound`) and `msg_level=` opens the VERB gate
+    for one step; the runner module is never evicted from `sys.modules`.
+  - F-057 (found by j30's first run, 2026-12-06, fixed): the bash lock
+    manager read the node.conf pool map one line at a time and understood
+    only a legacy `POOL_TARGET[pool]=target` line; the installer writes a
+    `declare -A POOL_TARGET=( ... )` block, so the map was empty and no
+    lock ever left the compute node. Bash now reads the declared map in a
+    child shell (as `python/node_config.py` and `enroll-iscsi-pool` do).
+    Two-node locking therefore works for the first time in 0.145.3: a job
+    on one node now really blocks on the other node's lock.
+  - Verified between two real guests by `j30-two-node-forwarded-lock`
+    (run 093229 of 2026-12-06): taken, held, refused, released, and freed
+    by a killed holder. Its negative control is the journey's own
+    discriminator: the released transport's `ssh -n` shape loses the lock
+    at once. Journey numbers j28 and j29 belong to other lanes.
+  - Proofs done in the lab on 2026-12-06: the payload matrix (j11), the
+    forwarded lock between two guests (j30), and the whole gate as root
+    with the test pools (`j27-test-gate-in-guest`, gate leg, run 110706).
+    `PREEXISTING.md` keeps one entry, a stewie permissions item only root
+    on that node can change.
+  - F-058 (found by the root gate, run 094558 of 2026-12-06, fixed): the
+    property-manifest store is mounted by the first job that needs it and
+    used by every job that finds it mounted, but the mounting job
+    unmounted it at its end and at exit with no lock — a second job lost
+    the mount between its check and its write (`No such file or
+    directory`). Every use and every unmount of the store now happens
+    under the store's write lock; the EXIT trap asks for that lock once
+    and never waits; replay reads under it; a second store puts the first
+    away before it is locked. A mount costs about 20 ms and an unmount
+    60–230 ms, so one mount per job stays.
+  - Test trap: an xdist worker's command line is rewritten to
+    `[pytest-xdist running] <node id>` on pytest 7.4 (the development
+    host) and left as `python -c ...` on pytest 8.3 (the lab guest). A
+    fabricated lock's `script` must come from `zlm._script_name()`, never
+    from the test file's name: the stale check deletes what it cannot see
+    in the command line. Reproduce with
+    `python3 -c "import pytest, sys; sys.exit(pytest.main([...]))"`.
+  - A `declare -f <name>` probe in a library marks that function optional
+    for `test-module-dependencies`; call a caller-provided function only
+    behind its probe.
+  - Test trap: `bashinit` derives every `ZFSUTILITIES_*` path from the
+    paths library on each call, so a test that unsets one (the
+    checkagainst marker directory) only sends the run to the default —
+    unwritable as a user (the test passed by accident), writable as root
+    (the guest failed, in the host's real `/run/zfsutilities`). To
+    reproduce "the library defines no such path", point `PATHS_LIB` at
+    an empty file for the pass. Judge a path test as root before trusting
+    it.
+
+- **Archive/unarchive rate prompt (in the tree 2026-12-05, uncommitted, not
+  deployed).** The prompt gave Enter two meanings ("empty = unlimited"
+  beside a `[50M]` default), and a saved rate could not be left behind at
+  the prompt. `archive_ask_rate` in `lib/archive-engine.sh` now owns the
+  prompt for both scripts: Enter accepts the saved default (the saved rate,
+  or unlimited when none is saved), `none` or `unlimited` runs unlimited,
+  and every answer becomes the saved default — unlimited removes the key.
+  `unarchive-vm` thereby gains the case-insensitive compare `archive-vm`
+  already had. The prompt text is asserted at unit level (a `read -p`
+  prompt prints only on a terminal); for a look at the real message, run
+  the helper under `tests/pty_run.py --shape terminal`.
+  - Not run: the ITF legs — j07 feeds an empty rate with no saved default,
+    a path this change leaves unchanged — on the user's cue.
+
+- **Lock caller on the Dashboard (in the tree 2026-12-05, uncommitted, not
+  deployed).** A lock can record `caller`, the job it was taken for, beside
+  `script`; the Dashboard's Active Locks column **Held by** shows the caller
+  and falls back to the script. Launchers supply it through
+  `ZFSLOCK_CALLER` (profile runner: the profile name; GUI job runner: the
+  job's Running Tasks name). The same caller appears in `zfslockctl
+  list`/`status`, the conflict prompt, the headless conflict lines,
+  `zfslock_conflict_holder`, and the Python refusal details; the two-node
+  wire carries it as the fourth `hold` argument (an older agent ignores it).
+  - `script` cannot be replaced: stale detection matches it against the
+    holder's command line. Both clients normalize the caller the same way
+    (one line, no backslash or double quote, an 80-byte UTF-8-safe cap).
+  - Owner decision open: the column defaults to 170 px (a 23-character
+    profile name measures 155 px on the development host), which moves the
+    time part of **Acquired** out of view at the default window width.
+    Widen the window, resize the column (remembered per title), or ask for
+    a smaller default.
+  - Not run: the ITF legs (j11 with the new pool-free scenario
+    `runner-lock-caller`; j27 as root) — on the user's cue.
+
+- **GUI cancel and quit now stop the whole step (fixed in the tree
+  2026-12-05, uncommitted; diagnosed from the 2026-12-04 stewie offsite
+  logs).** Root cause: `BackupRunner.cancel()` signalled the `bash -c` step
+  shell only, so `zfs send | pace_stream | zfs receive` outlived the cancel
+  with no zlm lock (the lock dies with the shell); the GUI quit path only
+  quit. The fix: steps spawn with `start_new_session=True`; the new
+  `python/process_control.py` holds the group operations and the two bounds
+  (SIGKILL after 10 s, run ends after 15 s, survivors named with state and
+  kernel wait); `cancel()` signals the group and the runner's regular check
+  watches it (a `start()` during a stop is queued); a confirmed quit cancels
+  every abortable task through `_cancel_task`, waits bounded, and kills
+  leftovers; `profile_runner` reads each step with timed reads for the same
+  bound; a slow hold in `bin/zfshold` is resolved like a lock conflict
+  (below); the scrub event log keeps DEBUG/VERB out. Red-proof: the deployed 0.145.2 runner leaves 3 of 4 pipeline
+  processes alive after a cancel; the tree leaves none.
+  - Tests: new real-process cancel tests in `test_backup_runner`,
+    `test_profile_runner`, `test_zfsutilities_gui`, `test_process_control`;
+    scenario engine `runner` (`e2e.RunnerExecutor`, the GUI's own runner)
+    with `runner-cancel-stops-pipeline` (pool-free) and
+    `offsite-gui-cancel-stops-transfer` (paced resume cancelled, then
+    resumed).
+  - ITF lab leg DONE (j11, runs 164708 / 170637 / 172427 / 173350 of
+    2026-12-05; lab destroyed after post-mortem): both cancel scenarios pass
+    in the guest — a blocked pipeline, and a paced first offsite transfer
+    cancelled from the real GUI runner (no survivors, token kept, rerun
+    resumed). The journey then stayed red on four unrelated scenarios
+    (`backup-prune`, `restore-manifest-replay`,
+    `restore-receive-encrypted`, `holds-roundtrip`); they are fixed in the
+    tree (2026-12-06, the 0.145.3 wrap-up) and j11 is green.
+  - F-055 FIXED the same day on the user's instruction (plan
+    `repair-plans/055-resumed-receive-not-resumable.md`): the resume branch
+    of `zfs-send-receive` now runs `zfs receive -u -s` unconditionally, so a
+    RESUMED transfer that is interrupted keeps its token (before, ZFS
+    discarded the partial dataset about two seconds later). Lab-verified:
+    `offsite-gui-cancel-stops-resumed-transfer` passes (j11 run 182531).
+  - `zfshold`'s stall watchdog is REPLACED (user corrections 2026-12-05):
+    the first WARN said "pool busy, lock held", which was wrong — holds are
+    per snapshot, and no lock conflict can exist after the subtree write lock
+    is acquired. The user then rejected a WARN-only design outright: a
+    message with no cause and no action is not acceptable. A hold that has
+    not completed after `ZFSHOLD_RESOLVE_AFTER_SECONDS` (60) is now resolved
+    by the lock manager's own procedure (`zfslock_wait_or_resolve`):
+      - cause gathered first — a running `zfs send`/`receive` on that pool
+        with PID and command, the `zpool status` scan line, or else the hold
+        process's state and kernel wait;
+      - interactive: a `STALL:` block with the findings and `W`/`S`/`A`
+        (no retry-now or force: neither applies to a hold);
+      - non-interactive: wait up to `ZFSLOCK_HEADLESS_WAIT_SECONDS` (INFO
+        findings at the start, WARN findings at the end), then FATAL abort;
+      - the patience timer is a builtin `read` on a pipe, so killing it
+        leaves no `sleep` behind.
+    Laws: a WARN states what was observed, never a guessed cause; never the
+    word "lock" where no lock is in question; every stall message carries a
+    cause and an action.
+  - Lab traps: the run lock is shared with the pub2 lane (wait bounded, one
+    check a minute); `pkill -f <pattern>` inside a guest command kills the
+    ssh shell running it — signal a `setsid` group instead; the full-copy
+    path prints `INFO: Doing a full copy`, only the resume path prints a
+    `zfs receive` line.
+  - Traps met: `wait -n` on a pid already reaped waits for the other pid
+    (the hold watchdog sat 60 s) — wait on the hold itself and let a
+    watchdog subshell speak; a `trap` inside a pipeline element is not a
+    reliable way to make members ignore SIGTERM; `test_support._MockPopen`
+    and `_mock_popen_process` now use a real pipe (timed reads need a
+    descriptor); `log_msg` takes kwargs, so `side_effect=list.append`
+    fails in mocks.
+  - Still open from the incident: the user saw the Logs page empty after
+    the 11:04 GUI restart — all files present, no traceback in
+    `.xsession-errors`, no code path yields an empty list; needs a
+    recurrence. "Interrupted" status for trailer-less logs not built.
+
 - **ITF: unbind the journeys from the OSs (2026-11-30, user-requested
   deferred work item — plan first, on the user's cue; not started).**
   The user's words: "It's the only way we will get a true test matrix."

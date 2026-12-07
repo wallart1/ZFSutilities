@@ -1,7 +1,15 @@
 #!/usr/bin/bash
+# zfshold - put one hold tag on the matching snapshots of a subtree.
 # $1    The hold tag to add
 # $2    The subtree to work with
 # $3    Any string that will be used for finding the specific snapshot name.
+#
+# A hold can stall for as long as a transfer or a scan keeps the pool busy.
+# Past ZFSHOLD_RESOLVE_AFTER_SECONDS a stalled hold is handled the way the
+# lock manager handles a lock conflict (_zfshold_resolve): a terminal gets a
+# prompt (W wait / S skip this hold / A abort the call); a headless run
+# waits up to ZFSLOCK_HEADLESS_WAIT_SECONDS, counted from the stall's first
+# resolve, names what keeps the pool busy, then aborts.
 
 _local_bashinit=$(dirname "$(realpath "${BASH_SOURCE[0]}")")/bashinit
 if [[ -f "$_local_bashinit" ]]; then
@@ -17,12 +25,251 @@ source_helper zfslockmanager
 
 rootcheck
 
+# Seconds one hold may take before it is handled like a lock conflict.
+ZFSHOLD_RESOLVE_AFTER_SECONDS="${ZFSHOLD_RESOLVE_AFTER_SECONDS:-60}"
+
+# Set by _zfshold_resolve when the operator (or a headless run) gave up on
+# a hold: the caller aborts the whole call, like a lock abort.
+_zfshold_abort=0
+# Set once a slow hold's first resolve has run, so a headless wait logs its
+# findings once; reset per hold by _zfshold_one.
+_zfshold_wait_started=0
+# Epoch second the current hold's headless wait ends: fixed at the hold's
+# first resolve and empty while no wait is configured; reset per hold by
+# _zfshold_one.
+_zfshold_headless_deadline=""
+# Set by the timer's USR1: the hold outlived the patience it was given.
+_zfshold_expired=0
+
+function _zfshold_proc_state() {
+    local _stat
+    _stat=$(awk '{print $3}' "/proc/$1/stat" 2>/dev/null) || _stat=""
+    echo "${_stat:-unknown}"
+}
+
+function _zfshold_kernel_wait() {
+    local _wchan
+    _wchan=$(cat "/proc/$1/wchan" 2>/dev/null) || _wchan=""
+    echo "${_wchan:-unknown}"
+}
+
+# Print what is loading the pool a slow hold waits on, one finding per
+# line.  Transfers and scans name their pid and command, as a lock
+# conflict names its holder.  With neither running, the hold process
+# itself is the finding: its state and kernel wait are the facts an
+# investigation needs.
+function _zfshold_blockers {
+    local _pool="$1" _hold_pid="$2" _line _scan _found=0
+    # Regex (pgrep -f): zfs (send|recv|receive)
+    # Purpose: List every running ZFS transfer with its pid and command
+    #          line; the pool test below keeps the ones naming this pool.
+    # Example: "4321 zfs receive -u -s tank/other" -> match, then kept
+    #          "7 zfs send other/x" -> match, then dropped (another pool)
+    # Regex (sed): s/^[[:space:]]*scan: //p
+    # Purpose: From zpool status, print the scrub or resilver line without
+    #          its label and indentation; nothing prints when there is none.
+    # Example: "  scan: scrub in progress since Fri" -> "scrub in progress since Fri"
+    while IFS= read -r _line; do
+        [[ -n "$_line" && "$_line" == *"$_pool/"* ]] || continue
+        echo "Transfer: ${_line#* } (PID ${_line%% *})"
+        _found=1
+    done < <(pgrep -af 'zfs (send|recv|receive)' 2>/dev/null || true)
+    _scan=$(zpool status "$_pool" 2>/dev/null \
+        | sed -n 's/^[[:space:]]*scan: //p' | head -1) || _scan=""
+    if [[ -n "$_scan" && "$_scan" != none* ]]; then
+        echo "Scan: $_scan"
+        _found=1
+    fi
+    if (( _found )); then
+        return 0
+    fi
+    echo "Hold process: PID $_hold_pid, state $(_zfshold_proc_state "$_hold_pid")," \
+        "kernel wait $(_zfshold_kernel_wait "$_hold_pid")"
+}
+
+function _zfshold_log_findings {
+    local _level="$1" _snap="$2"; shift 2
+    local _f
+    for _f in "$@"; do
+        log_msg "$_level: Hold on '$_snap' is waiting: $_f"
+    done
+}
+
+# A hold that outlived its patience: resolve it the way zfslock_wait_or_resolve
+# resolves a lock conflict.  Interactive: a prompt with the findings and a
+# choice.  Otherwise: a bounded wait (ZFSLOCK_HEADLESS_WAIT_SECONDS, the
+# lock manager's own knob), the findings logged when the wait starts and
+# again before giving up, then a FATAL abort.  Returns 0 to keep waiting
+# (REPLY holds the seconds to wait first), 2 to skip this hold, 1 to abort.
+function _zfshold_resolve {
+    local _tag="$1" _snap="$2" _hold_pid="$3" _waited="$4"
+    local -a _findings=()
+    mapfile -t _findings < <(_zfshold_blockers "${_snap%%/*}" "$_hold_pid")
+    # The findings are logged once when a headless wait starts (the run may
+    # still succeed after waiting) and again at abort, when they may have
+    # changed; the cycles between stay silent.
+    local _log_initial=0
+    (( _zfshold_wait_started )) || { _log_initial=1; _zfshold_wait_started=1; }
+    local _interval
+    _interval=$(_zfslock_sanitize_interval "${ZFSLOCK_WAIT_INTERVAL:-30}" 30)
+
+    if _zfslock_is_interactive; then
+        local _f
+        echo ""
+        echo "STALL: A hold on '$_snap' has not completed after ${_waited}s."
+        echo "  Tag: $_tag"
+        for _f in "${_findings[@]}"; do
+            echo "  $_f"
+        done
+        echo ""
+        echo "Options:"
+        echo "  [W] Wait and keep checking (checks every $_interval seconds)"
+        echo "  [S] Stop waiting for this hold and continue"
+        echo "  [A] Abort entire operation"
+        # An unrecognized answer asks again, as the lock manager's prompt
+        # does; an unanswered one (EOF) reads as Enter, which waits.
+        local _choice=""
+        while :; do
+            ask_line "Choice [W/S/A]: " _choice || _choice=""
+            case "${_choice^^}" in
+                S)
+                    log_msg "WARN: Stopped waiting for hold $_tag on $_snap after ${_waited}s"
+                    return 2
+                    ;;
+                A)
+                    log_msg "WARN: Abort chosen while waiting for hold $_tag on $_snap"
+                    _zfshold_abort=1
+                    return 1
+                    ;;
+                ""|W)
+                    break
+                    ;;
+                *)
+                    echo "Invalid choice. Please enter W, S or A."
+                    ;;
+            esac
+        done
+        echo "Waiting for the hold; checking every $_interval seconds." \
+            "Press Ctrl+C to stop waiting."
+        REPLY="$_interval"
+        return 0
+    fi
+
+    local _headless_wait="${ZFSLOCK_HEADLESS_WAIT_SECONDS:-0}"
+    [[ "$_headless_wait" =~ ^[0-9]+$ ]] || _headless_wait=0
+    # Fixed at the hold's first resolve: taken again at each later one, the
+    # wait would never run out.
+    if [[ -z "$_zfshold_headless_deadline" && "$_headless_wait" -gt 0 ]]; then
+        _zfshold_headless_deadline=$(($(date +%s) + _headless_wait))
+    fi
+    if [[ -n "$_zfshold_headless_deadline" ]] \
+            && (( $(date +%s) < _zfshold_headless_deadline )); then
+        if (( _log_initial )); then
+            _zfshold_log_findings INFO "$_snap" "${_findings[@]}"
+        fi
+        REPLY="$_interval"
+        return 0
+    fi
+    _zfshold_log_findings WARN "$_snap" "${_findings[@]}"
+    log_msg "FATAL: Hold on '$_snap' did not complete in non-interactive mode;" \
+        "waited ${_waited}s. Aborting."
+    _zfshold_abort=1
+    return 1
+}
+
+# Block for a number of seconds with a builtin read and no child process,
+# on a pipe that never delivers data.  A timer built on an external sleep
+# would outlive the kill that ends it.
+function _zfshold_timer {
+    read -t "$1" -u "$_zfshold_timer_fd" _ </dev/null
+}
+
+# Apply one hold.  A hold can sit for minutes inside the kernel, where no
+# signal reaches it; nothing here avoids that.  The hold is waited for
+# directly, so a fast hold costs no extra time.  A detached timer wakes
+# this shell (SIGUSR1, trapped) once the patience runs out, and the hold
+# is then resolved like a lock conflict.  No lock is involved: the
+# subtree's write lock was acquired before this function ran.
+function _zfshold_one {
+    local _tag="$1" _snap="$2" _rc=0 _timer="" _caller="$BASHPID"
+    local _after="${ZFSHOLD_RESOLVE_AFTER_SECONDS:-60}"
+    [[ "$_after" =~ ^[0-9]+$ ]] && (( _after >= 1 )) || _after=60
+    zfs hold "$_tag" "$_snap" 2>/dev/null &
+    local _hold_pid=$!
+    local _prev_usr1
+    _prev_usr1=$(trap -p USR1)
+    trap '_zfshold_expired=1' USR1
+    local _timer_for="$_after" _waited=0 _verdict=0
+    _zfshold_wait_started=0
+    _zfshold_headless_deadline=""
+    # The never-ending pipe the timer reads on; open for writing too, so
+    # no writer's exit can end the read early.
+    local _zfshold_timer_fd
+    exec {_zfshold_timer_fd}<> <(:)
+    while :; do
+        _zfshold_expired=0
+        if ! kill -0 "$_hold_pid" 2>/dev/null; then
+            wait "$_hold_pid"
+            _rc=$?
+            break
+        fi
+        (
+            # Detached: a timer outliving its hold holds no pipe open.
+            exec >/dev/null 2>&1 </dev/null
+            _zfshold_timer "$_timer_for"
+            kill -USR1 "$_caller" 2>/dev/null
+        ) &
+        _timer=$!
+        wait "$_hold_pid"
+        _rc=$?
+        kill "$_timer" 2>/dev/null
+        # Reaped only while it can still be seen. The interrupted wait above
+        # may already have collected a timer that exited right after it
+        # signalled, and for a job the shell no longer knows, wait stands
+        # until another child changes state: the hold itself, for as long as
+        # it takes.
+        if kill -0 "$_timer" 2>/dev/null; then
+            wait "$_timer" 2>/dev/null
+        fi
+        if (( ! _zfshold_expired )); then
+            break
+        fi
+        _waited=$((_waited + _timer_for))
+        _verdict=0
+        _zfshold_resolve "$_tag" "$_snap" "$_hold_pid" "$_waited" || _verdict=$?
+        case "$_verdict" in
+            0) _timer_for="$REPLY" ;;
+            *)
+                # Best effort: a hold stuck in the kernel ignores the signal
+                # and lands later or never. It is not waited for — the wait
+                # could hold this shell as long as the pool stays busy — and
+                # the shell collects it when it ends.
+                kill "$_hold_pid" 2>/dev/null
+                break
+                ;;
+        esac
+    done
+    if [[ -n "$_prev_usr1" ]]; then
+        # trap -p prints the caller's handler as a quoted trap command, the
+        # only form it can be restored in.
+        eval "$_prev_usr1" 2>/dev/null || true
+    else
+        trap - USR1
+    fi
+    exec {_zfshold_timer_fd}>&-
+    if (( _verdict == 0 )); then
+        return "$_rc"
+    fi
+    return "$_verdict"
+}
+
 function zfshold {
     if [[ -z "${3:-}" ]]; then
         log_msg "WARN: zfshold requires a snapshot pattern (\$3). Skipping."
         return 1
     fi
 
+    _zfshold_abort=0
     zfslock_init
     if ! zfslock_wait_or_resolve "$2" "w" "zfshold"; then
         log_msg "WARN: Could not acquire write lock on ${2}; aborting."
@@ -36,10 +283,19 @@ function zfshold {
     # other failure is real and fails the call. The snapshot enumeration
     # runs in a process substitution so an empty match just runs zero
     # iterations (the historical rc-0 behavior).
-    local _snap _failed=0
+    local _snap _failed=0 _zfshold_rc
     while IFS= read -r _snap; do
         [[ -z "$_snap" ]] && continue
-        if ! zfs hold "$1" "$_snap" 2>/dev/null; then
+        _zfshold_rc=0
+        _zfshold_one "$1" "$_snap" || _zfshold_rc=$?
+        if (( _zfshold_rc == 1 )) && (( _zfshold_abort )); then
+            zfslock_release "$zfslock_id"
+            log_msg "FATAL: Aborting hold operation on $2"
+            return 1
+        fi
+        if (( _zfshold_rc == 2 )); then
+            _failed=1
+        elif (( _zfshold_rc != 0 )); then
             if zfs holds -H "$_snap" 2>/dev/null | awk '{print $2}' | grep -qF -- "$1"; then
                 log_verb "Hold $1 already present on $_snap"
             else

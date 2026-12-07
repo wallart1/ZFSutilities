@@ -346,6 +346,91 @@ test_log_msg_silent_when_session_log_dir_removed() {
     rm -rf "$tmpdir"
 }
 
+test_paths_lib_follows_the_bashinit_being_sourced() {
+    # A GUI-shaped payload starts with `source ~/bashinit` and then sources
+    # the tree under test's script, whose header sources that tree's own
+    # bashinit.  When ~/bashinit is an older copy (the lab template's, a
+    # developer machine's deployed one), the first source used to pin
+    # PATHS_LIB to the older layout for the life of the shell, leaving every
+    # path variable added since silently unset.  A bashinit from another
+    # directory must bring its own paths.sh.
+    local tmpdir older wrapper output
+    tmpdir=$(mktemp -d)
+    older="$tmpdir/older"
+    mkdir -p "$older/bin" "$older/lib"
+    cp "$mydir/bin/bashinit" "$older/bin/bashinit"
+    printf '%s\n' 'ZFSUTILITIES_OLDER_LAYOUT=1' > "$older/lib/paths.sh"
+    wrapper="$tmpdir/wrapper.sh"
+    {
+        echo '#!/usr/bin/bash'
+        # The payload shape: ~/bashinit first, before $mydir exists; then
+        # the tree under test's script header, with $mydir set. The harness
+        # exports mydir and the marker directory, so drop both first.
+        echo 'unset mydir ZFSUTILITIES_CHECKAGAINST_MARKER_DIR'
+        echo "source \"$older/bin/bashinit\""
+        echo 'echo "FIRST=${ZFSUTILITIES_CHECKAGAINST_MARKER_DIR:-UNSET}"'
+        echo "mydir=\"$mydir/bin\""
+        echo "source \"$mydir/bin/bashinit\""
+        echo 'echo "SECOND=${ZFSUTILITIES_CHECKAGAINST_MARKER_DIR:-UNSET}"'
+    } > "$wrapper"
+    chmod +x "$wrapper"
+    output=$(env -u PATHS_LIB -u ZFSUTILITIES_CHECKAGAINST_MARKER_DIR "$wrapper" 2>&1)
+    test_start "a bashinit from another directory brings its own paths.sh"
+    local first second
+    first=$(grep '^FIRST=' <<< "$output")
+    second=$(grep '^SECOND=' <<< "$output")
+    if [[ "$first" == "FIRST=UNSET" && "$second" == SECOND=?* \
+        && "$second" != "SECOND=UNSET" ]]; then
+        test_pass
+    else
+        test_fail "output='$output'"
+    fi
+    rm -rf "$tmpdir"
+}
+
+test_paths_lib_supplied_to_the_shell_is_kept() {
+    # PATHS_LIB handed to the shell - a test's explicit layout - is kept
+    # whichever bashinit is sourced after it, and so is a value assigned by
+    # the caller between two sources.
+    local tmpdir older other wrapper wrapper_mid output
+    tmpdir=$(mktemp -d)
+    older="$tmpdir/older"
+    other="$tmpdir/other"
+    mkdir -p "$older/bin" "$older/lib" "$other/lib"
+    cp "$mydir/bin/bashinit" "$older/bin/bashinit"
+    printf '%s\n' 'ZFSUTILITIES_OLDER_LAYOUT=1' > "$older/lib/paths.sh"
+    printf '%s\n' 'ZFSUTILITIES_OTHER_LAYOUT=1' > "$other/lib/paths.sh"
+    wrapper="$tmpdir/wrapper.sh"
+    {
+        echo '#!/usr/bin/bash'
+        echo "source \"$mydir/bin/bashinit\""
+        echo 'echo "FIRST=${ZFSUTILITIES_OTHER_LAYOUT:-none}"'
+        echo "source \"$older/bin/bashinit\""
+        echo 'echo "SECOND=${ZFSUTILITIES_OTHER_LAYOUT:-none}"'
+    } > "$wrapper"
+    chmod +x "$wrapper"
+    wrapper_mid="$tmpdir/wrapper-mid.sh"
+    {
+        echo '#!/usr/bin/bash'
+        echo 'unset mydir'
+        echo "source \"$older/bin/bashinit\""
+        echo "PATHS_LIB=\"$other/lib/paths.sh\""
+        echo "source \"$mydir/bin/bashinit\""
+        echo 'echo "MID=${ZFSUTILITIES_OTHER_LAYOUT:-none}"'
+    } > "$wrapper_mid"
+    chmod +x "$wrapper_mid"
+    output=$(env PATHS_LIB="$other/lib/paths.sh" "$wrapper" 2>&1)
+    output+=" +"
+    output+=$(env -u PATHS_LIB "$wrapper_mid" 2>&1)
+    test_start "PATHS_LIB supplied to the shell is kept across later sources"
+    if [[ "$output" == "FIRST=1"$'\n'"SECOND=1 +MID=1" ]]; then
+        test_pass
+    else
+        test_fail "output='$output'"
+    fi
+    rm -rf "$tmpdir"
+}
+
 # =============================================================================
 # Run
 # =============================================================================
@@ -361,5 +446,7 @@ test_calledbybash_from_stdin_payload
 test_no_session_log_export_when_log_file_unwritable
 test_session_log_exported_when_writable
 test_log_msg_silent_when_session_log_dir_removed
+test_paths_lib_follows_the_bashinit_being_sourced
+test_paths_lib_supplied_to_the_shell_is_kept
 
 test_summary

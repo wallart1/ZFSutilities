@@ -22,8 +22,11 @@
 # exclusion set (properties the raw stream already carries or that cannot
 # be set post-create; keylocation is deliberately kept). Files are written
 # tmp+rename while the manifest dataset is temporarily mounted — mounted
-# at first capture, unmounted at propmanifest_finish and on EXIT, each
-# only when this library did the mounting.
+# at first use, unmounted at propmanifest_finish and on EXIT, each only
+# when this library did the mounting. Every use of the mount, and every
+# unmount of it, happens under the store's write lock: a mount one job
+# made is used by every job that finds the store mounted, so only that
+# lock keeps an unmount from taking it away mid-write or mid-read.
 #
 # The replay half restores captured settings: propmanifest_replay finds a
 # backup copy's manifest (exact generation first, newest available as the
@@ -61,7 +64,7 @@ fi
 # would create source_helper-local variables that vanish on return).
 _propmanifest_ok=""      # manifest dataset verified/created this process
 _propmanifest_skip=""    # manifest dataset that failed — skipped since
-_propmanifest_mounted="" # manifest dataset this library mounted
+_propmanifest_mounted="" # manifest dataset this library mounted (one per process)
 _propmanifest_mnt=""     # mountpoint of the current manifest dataset
 
 # Derive the manifest dataset that stores <fs>'s manifests when it is
@@ -160,7 +163,8 @@ function propmanifest_props {
 # refusal) latches a run-level skip. Mounts at most one manifest dataset
 # per process; the unmount is guaranteed by propmanifest_finish (normal
 # end) and an EXIT trap armed here (abnormal end), both only when this
-# function mounted it.
+# function mounted it. The caller holds the store's write lock, and keeps
+# it for as long as it reads or writes through the mount.
 # Usage: propmanifest_mount <manifest-ds>
 # Sets: $_propmanifest_mnt (mountpoint directory, empty on failure).
 function propmanifest_mount {
@@ -183,8 +187,10 @@ function propmanifest_mount {
         fi
         if [[ -z "$_propmanifest_mounted" ]]; then
             _propmanifest_mounted="$mds"
+            # An abnormal end puts the mount away without waiting for a
+            # lock: propmanifest_finish's own form for a dying process.
             if declare -f append_exit_trap >/dev/null 2>&1; then
-                append_exit_trap "zfs unmount '$mds' 2>/dev/null || true"
+                append_exit_trap "propmanifest_finish nowait"
             fi
         fi
     fi
@@ -298,6 +304,7 @@ function propmanifest_capture {
     # Write lock on the manifest dataset — same manager and discipline as
     # every other mutation. Any lock failure WARNs and skips only this
     # dataset's manifest.
+    propmanifest_release_other_store "$mds"
     lock_rc=0
     zfslock_wait_or_resolve "$mds" "w" \
         "property manifest capture: $fs -> $mds" || lock_rc=$?
@@ -381,17 +388,50 @@ function propmanifest_capture {
     return 0
 }
 
-# End-of-run cleanup: unmount the manifest dataset when this library
-# mounted it. The EXIT trap armed at mount time covers abnormal ends;
-# this covers the normal one so the store does not stay mounted through
-# the caller's later phases.
-# Usage: propmanifest_finish
+# Put away the store this library mounted: unmount it under the store's
+# own write lock. The mount is shared — propmanifest_mount leaves a store
+# another job mounted as it found it, and uses it — so only the lock that
+# protects every read and write through the mount protects the unmount.
+# A lock that cannot be had leaves the mount and the library's record in
+# place (the EXIT trap asks again); "nowait" is that trap's own form: a
+# dying process asks for the lock once and never waits for it. With no
+# lock manager loaded nothing uses the store through this discipline, and
+# the unmount is direct.
+# Usage: propmanifest_finish [nowait]
+# shellcheck disable=SC2120  # the EXIT trap passes "nowait" through append_exit_trap
 function propmanifest_finish {
-    if [[ -n "$_propmanifest_mounted" ]]; then
-        zfs unmount "$_propmanifest_mounted" 2>/dev/null || true
-        _propmanifest_mounted=""
+    local mds="$_propmanifest_mounted" lock_id=""
+    [[ -n "$mds" ]] || return 0
+    if declare -f zfslock_wait_or_resolve >/dev/null 2>&1 \
+            && declare -f zfslock_release >/dev/null 2>&1; then
+        local lock_rc=0
+        if [[ "${1:-}" == "nowait" ]] \
+                && declare -f zfslock_acquire >/dev/null 2>&1; then
+            zfslock_acquire "$mds" "w" "property manifest store unmount" || lock_rc=$?
+        else
+            zfslock_wait_or_resolve "$mds" "w" \
+                "property manifest store unmount" || lock_rc=$?
+        fi
+        [[ $lock_rc -eq 0 ]] || return 0
+        lock_id="$zfslock_id"
     fi
+    zfs unmount "$mds" 2>/dev/null || true
+    _propmanifest_mounted=""
+    [[ -n "$lock_id" ]] && zfslock_release "$lock_id"
     return 0
+}
+
+# Put away the store an earlier use of this library mounted when it is
+# not <mds>: one store stays mounted per process (a backup of two source
+# pools or a restore spanning them touches one store per pool). Runs
+# before <mds> is locked, so the earlier store is unmounted under its own
+# lock and never while this process holds another store's. Internal
+# helper.
+# Usage: propmanifest_release_other_store <manifest-ds>
+function propmanifest_release_other_store {
+    if [[ -n "$_propmanifest_mounted" && "$_propmanifest_mounted" != "$1" ]]; then
+        propmanifest_finish
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -621,18 +661,72 @@ function propmanifest_parse_warn {
     return 0
 }
 
-# Mount <mds> for replay, unmounting a different store this library
-# mounted earlier (a restore spanning several source pools touches one
-# store per pool; only one stays mounted at a time). Internal helper.
-# Usage: propmanifest_switch_mount <manifest-ds>
-# Sets: $_propmanifest_mnt via propmanifest_mount (empty on failure).
-function propmanifest_switch_mount {
-    local mds="$1"
-    if [[ -n "$_propmanifest_mounted" && "$_propmanifest_mounted" != "$mds" ]]; then
-        zfs unmount "$_propmanifest_mounted" 2>/dev/null || true
-        _propmanifest_mounted=""
+# Replay one dataset's properties from one store <mds> under <key>. The
+# caller holds the destination's write lock; this helper takes the
+# store's write lock for exactly as long as it reads through the store's
+# mount — the lock every unmount of the store waits for
+# (propmanifest_finish) — and lets it go before the properties are
+# applied. Internal helper.
+# Usage: propmanifest_replay_from_store <backup-copy-fs> <dest-fs> <manifest-ds> <key>
+# Returns: 0 when the lookup was decided in this store (replayed, or
+#          WARNed and skipped); otherwise the lock manager's own code for the
+#          store's lock — 1 when the wait was aborted on a conflict, 2 when
+#          the operator chose to skip it.
+function propmanifest_replay_from_store {
+    local fs="$1" dest="$2" mds="$3" key="$4"
+    local store_lock_rc=0 store_lock_id mnt snaps snap exact file body rc=0
+
+    zfslock_wait_or_resolve "$mds" "w" \
+        "property manifest replay: $fs -> $dest" || store_lock_rc=$?
+    if [[ $store_lock_rc -ne 0 ]]; then
+        return "$store_lock_rc"
     fi
+    store_lock_id="$zfslock_id"
+
     propmanifest_mount "$mds"
+    mnt="$_propmanifest_mnt"
+    if [[ -z "$mnt" ]]; then
+        zfslock_release "$store_lock_id"
+        return 0
+    fi
+
+    # Exact generation = the newest snapshot on the backup copy by
+    # creation time. A name sort would be prefix-blind across snapshot
+    # families: offsite-... outranks dailybackup-... regardless of date.
+    snaps=$(zfs list -t snapshot -H -o name -S creation "$fs" 2>/dev/null) || snaps=""
+    snap="${snaps%%$'\n'*}"
+    snap="${snap#*@}"
+    if [[ -z "$snap" ]]; then
+        log_msg "WARN: No snapshots on $fs — property replay skipped for $dest."
+        zfslock_release "$store_lock_id"
+        return 0
+    fi
+
+    exact="$mnt/$(propmanifest_escape "$key")@$snap"
+    file="$exact"
+    if [[ ! -f "$exact" ]]; then
+        file=$(propmanifest_newest_file "$mnt/$(propmanifest_escape "$key")@")
+        if [[ -z "$file" ]]; then
+            log_msg "WARN: No property manifest for $key in $mds — $dest" \
+                "keeps its inherited defaults."
+            zfslock_release "$store_lock_id"
+            return 0
+        fi
+        log_msg "WARN: Exact-generation manifest @$snap not found for" \
+            "$key — using the newest available (${file##*/})."
+    fi
+
+    body=$(propmanifest_parse "$file" "$key") || rc=$?
+    if [[ $rc -ne 0 ]]; then
+        propmanifest_parse_warn "$rc" "$file" "$key" "$dest"
+        zfslock_release "$store_lock_id"
+        return 0
+    fi
+
+    # The store is no longer read; the properties go onto the destination.
+    zfslock_release "$store_lock_id"
+    propmanifest_apply_body "$body" "$dest"
+    return 0
 }
 
 # Replay one dataset's captured local properties onto <dest> after it was
@@ -646,7 +740,7 @@ function propmanifest_switch_mount {
 # Usage: propmanifest_replay <backup-copy-fs> <dest-fs>
 function propmanifest_replay {
     local fs="$1" dest="$2"
-    local candidates store mds key lock_rc=0 lock_id mnt snaps snap exact file body rc=0
+    local candidates store mds key lock_rc=0 lock_id store_rc=0
 
     if [[ ${dryrun:-N} != 'N' ]]; then
         store=$(propmanifest_store_of "$fs" 2>/dev/null || true)
@@ -691,48 +785,22 @@ function propmanifest_replay {
             continue
         fi
 
-        propmanifest_switch_mount "$mds"
-        mnt="$_propmanifest_mnt"
-        if [[ -z "$mnt" ]]; then
+        # One store stays mounted per process: a restore spanning several
+        # source pools touches one store per pool.
+        propmanifest_release_other_store "$mds"
+        store_rc=0
+        propmanifest_replay_from_store "$fs" "$dest" "$mds" "$key" || store_rc=$?
+        if [[ $store_rc -eq 0 ]]; then
             zfslock_release "$lock_id"
             return 0
         fi
-
-        # Exact generation = the newest snapshot on the backup copy by
-        # creation time. A name sort would be prefix-blind across
-        # snapshot families: offsite-... outranks dailybackup-...
-        # regardless of date.
-        snaps=$(zfs list -t snapshot -H -o name -S creation "$fs" 2>/dev/null) || snaps=""
-        snap="${snaps%%$'\n'*}"
-        snap="${snap#*@}"
-        if [[ -z "$snap" ]]; then
-            log_msg "WARN: No snapshots on $fs — property replay skipped for $dest."
-            zfslock_release "$lock_id"
-            return 0
+        if [[ $store_rc -eq 2 ]]; then
+            # The lock manager logged the holder and the choice it put.
+            log_msg "WARN: Property replay for $dest skipped (operator" \
+                "skipped the store lock on $mds)."
+        else
+            log_msg "WARN: Property replay for $dest skipped (lock conflict on store $mds)."
         fi
-
-        exact="$mnt/$(propmanifest_escape "$key")@$snap"
-        file="$exact"
-        if [[ ! -f "$exact" ]]; then
-            file=$(propmanifest_newest_file "$mnt/$(propmanifest_escape "$key")@")
-            if [[ -z "$file" ]]; then
-                log_msg "WARN: No property manifest for $key in $mds — $dest" \
-                    "keeps its inherited defaults."
-                zfslock_release "$lock_id"
-                return 0
-            fi
-            log_msg "WARN: Exact-generation manifest @$snap not found for" \
-                "$key — using the newest available (${file##*/})."
-        fi
-
-        body=$(propmanifest_parse "$file" "$key") || rc=$?
-        if [[ $rc -ne 0 ]]; then
-            propmanifest_parse_warn "$rc" "$file" "$key" "$dest"
-            zfslock_release "$lock_id"
-            return 0
-        fi
-
-        propmanifest_apply_body "$body" "$dest"
         zfslock_release "$lock_id"
         return 0
     done <<< "$candidates"

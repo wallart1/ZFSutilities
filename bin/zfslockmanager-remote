@@ -6,10 +6,12 @@
 # subcommands needed to acquire, check, list, and release locks remotely.
 #
 # Subcommands:
-#   hold <dataset> <type> [description]
+#   hold <dataset> <type> [description] [caller]
 #       Acquire a lock and hold it until stdin closes or the process is
 #       terminated. Prints "LOCKED <lockfile>" on success, or "CONFLICT ..."
-#       and exits 1 if the lock cannot be acquired immediately.
+#       and exits 1 if the lock cannot be acquired immediately. The caller
+#       names the job the lock is taken for (recorded in the lock file); an
+#       older compute side sends no fourth argument.
 #   check <dataset> <type>
 #       Check whether a lock can be acquired. Prints JSON:
 #         {"available": true}
@@ -52,15 +54,17 @@ _remote_agent_cleanup() {
 # Print a JSON object describing a lock file.
 _remote_agent_lock_json() {
     local lockfile="$1"
-    local dataset type pid script acquired description
+    local dataset type pid script caller acquired description
     dataset=$(_zfslock_read_field "$lockfile" "dataset") || dataset=""
     type=$(_zfslock_read_field "$lockfile" "type") || type=""
     pid=$(_zfslock_read_field "$lockfile" "pid") || pid=""
     script=$(_zfslock_read_field "$lockfile" "script") || script=""
+    caller=$(_zfslock_read_field "$lockfile" "caller") || caller=""
     acquired=$(_zfslock_read_field "$lockfile" "acquired") || acquired=""
     description=$(_zfslock_read_field "$lockfile" "description") || description=""
     printf '  {"dataset":"%s","type":"%s","pid":"%s","script":"%s",' \
         "$dataset" "$type" "$pid" "$script"
+    [[ -n "$caller" ]] && printf '"caller":"%s",' "$caller"
     printf '"acquired":"%s","description":"%s"}' \
         "$acquired" "$description"
 }
@@ -69,24 +73,36 @@ cmd_hold() {
     local dataset="${1:-}"
     local type="${2:-}"
     local description="${3:-}"
+    local caller="${4:-}"
 
     if [[ -z "$dataset" || -z "$type" ]]; then
         echo "ERROR: hold requires dataset and type" >&2
         exit 2
     fi
 
+    # The job name arrives as an argument (the wire carries no environment);
+    # the lock manager reads it from the environment like any local launch.
+    if [[ -n "$caller" ]]; then
+        export ZFSLOCK_CALLER="$caller"
+    fi
     zfslock_init
 
     if ! zfslock_acquire "$dataset" "$type" "$description"; then
         local conflict=""
         conflict=${zfslock_conflict_info:-}
         if [[ -n "$conflict" ]]; then
-            local c_dataset c_type c_pid c_script
+            local c_dataset c_type c_pid c_script c_caller
             c_dataset=$(_zfslock_read_field "$conflict" "dataset") || c_dataset=""
             c_type=$(_zfslock_read_field "$conflict" "type") || c_type=""
             c_pid=$(_zfslock_read_field "$conflict" "pid") || c_pid=""
             c_script=$(_zfslock_read_field "$conflict" "script") || c_script=""
-            echo "CONFLICT dataset=$c_dataset type=$c_type pid=$c_pid script=$c_script"
+            c_caller=$(_zfslock_read_field "$conflict" "caller") || c_caller=""
+            local conflict_line="CONFLICT dataset=$c_dataset type=$c_type pid=$c_pid"
+            conflict_line+=" script=$c_script"
+            # The caller goes last: a job name may contain spaces, and the
+            # compute side takes everything after its key as the value.
+            [[ -n "$c_caller" ]] && conflict_line+=" caller=$c_caller"
+            echo "$conflict_line"
         else
             echo "CONFLICT"
         fi
@@ -95,9 +111,24 @@ cmd_hold() {
 
     echo "LOCKED $zfslock_id"
 
-    # Hold the lock until stdin closes or we receive a signal.
-    trap _remote_agent_cleanup EXIT INT TERM HUP
-    cat >/dev/null
+    # Hold the lock until stdin closes or we receive a signal. The compute
+    # side keeps the session's stdin open for as long as its lock holder
+    # lives (zfslockmanager, _zfslock_remote_spawn) and closes it at
+    # release. Nothing ever arrives on it: the read only times out, and
+    # each timeout writes one keepalive byte to the session, so a session
+    # whose client vanished without closing the connection (the compute
+    # node lost power) ends when that write fails instead of holding the
+    # lock until an operator clears it. PIPE is trapped so that failure is
+    # an ended hold with the lock released, never a death that leaves the
+    # lock file behind.
+    trap _remote_agent_cleanup EXIT INT TERM HUP PIPE
+    local rc hold_keepalive
+    hold_keepalive=$(_zfslock_sanitize_interval \
+        "${ZFSLOCK_REMOTE_HOLD_KEEPALIVE:-30}" 30 N)
+    # The read only times out; nothing ever arrives, so its line is discarded.
+    while read -r -t "$hold_keepalive" _; rc=$?; (( rc > 128 )); do
+        echo "." || break
+    done
 }
 
 cmd_check() {

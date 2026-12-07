@@ -265,20 +265,16 @@ test_journey_list_lists_committed_journeys() {
     test_start "journey list names every committed journey"
     run_itf journey list
     assert_rc 0 "$run_rc"
-    local j
-    for j in j01-fresh-install j02-uninstall-reinstall \
-        j03-install-over-leftovers j04-post-install-baseline \
-        j05-two-node-install j06-guest-probe-validator \
-        j07-unarchive-iscsi-rebuild j08-prereq-decline \
-        j09-prereq-apt-failure j10-release-upgrade \
-        j11-payload-e2e j12-interrupted-upgrade \
-        j13-iscsi-storage-restore j14-iscsi-fence-recover \
-        j15-iscsi-boot-keys j16-iscsi-total-loss \
-        j17-iscsi-interrupted-ops j18-compute-power-events \
-        j19-baseline-capture j20-property-manifest \
-        j21-zfs-probes j22-function-survey \
-        j23-two-node-release-upgrade j24-two-node-uninstall-reinstall \
-        j25-two-node-interrupted-upgrade-keys; do
+    # The journeys directory is the list's universe: a journey added later
+    # cannot slip past this check through a hand-kept copy of the names.
+    local j f
+    local -a journeys=("$mydir"/tests/integrated/journeys/*.journey)
+    if [[ ! -e "${journeys[0]}" ]]; then
+        test_fail "no journey files found under tests/integrated/journeys"
+        return
+    fi
+    for f in "${journeys[@]}"; do
+        j="$(basename "$f" .journey)"
         assert_contains "$run_out" "$j"
     done
 }

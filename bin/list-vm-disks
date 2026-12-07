@@ -760,25 +760,27 @@ parse_vm_data() {
     local data="$1"
     local record_type disk_id
 
+    # A record's last column may be empty, and `read -a` drops a trailing
+    # empty field: every column is read in defaulting form.
     while IFS='|' read -r -a fields; do
         record_type="${fields[0]:-}"
         disk_id="${fields[1]:-}"
         case "$record_type" in
             VM)
-                vm_map_vmid["$disk_id"]="${fields[2]}"
-                vm_map_name["$disk_id"]="${fields[3]}"
-                vm_map_key["$disk_id"]="${fields[4]}"
+                vm_map_vmid["$disk_id"]="${fields[2]:-}"
+                vm_map_name["$disk_id"]="${fields[3]:-}"
+                vm_map_key["$disk_id"]="${fields[4]:-}"
                 ;;
             HOST)
-                host_dev["$disk_id"]="${fields[2]}"
-                host_bypath["$disk_id"]="${fields[3]}"
+                host_dev["$disk_id"]="${fields[2]:-}"
+                host_bypath["$disk_id"]="${fields[3]:-}"
                 ;;
             RUNNING)
                 running_vm["$disk_id"]=1
                 ;;
             GUEST)
-                guest_dev["$disk_id"]="${fields[2]}"
-                guest_bypath["$disk_id"]="${fields[3]}"
+                guest_dev["$disk_id"]="${fields[2]:-}"
+                guest_bypath["$disk_id"]="${fields[3]:-}"
                 ;;
         esac
     done <<< "$data"
@@ -824,8 +826,10 @@ print_two_node_output() {
     while IFS='|' read -r -a fields; do
         [[ "${fields[0]:-}" == "LUN" ]] || continue
 
-        local targetshort="${fields[1]}" lun="${fields[2]}" bsname="${fields[3]}"
-        local size="${fields[5]}" clone_info="${fields[6]}"
+        # The Clone column is last and empty for most LUNs: `read -a` drops
+        # it then, so it is read in defaulting form like a short record.
+        local targetshort="${fields[1]:-}" lun="${fields[2]:-}" bsname="${fields[3]:-}"
+        local size="${fields[5]:-}" clone_info="${fields[6]:-}"
         local disk_id="${targetshort}:${lun}"
 
         if [[ "$current_target" != "$targetshort" ]]; then

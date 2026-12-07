@@ -4,7 +4,8 @@
 # Covers cmd_wait lock-type validation and ZFSLOCK_WAIT_INTERVAL semantics:
 # fractional values must reach the retry sleep, invalid or non-positive values
 # must fall back to 1 second, matching the shared _zfslock_sanitize_interval
-# implementation in zfslockmanager.
+# implementation in zfslockmanager. Also covers the caller column of cmd_list
+# and the caller line of cmd_status.
 # Uses a temporary lock directory so tests do not interfere with production
 # locks and do not require root.
 
@@ -285,6 +286,144 @@ test_wait_zero_interval_falls_back() {
 }
 
 # ---------------------------------------------------------------------------
+# cmd_list / cmd_status: the holder's caller
+# ---------------------------------------------------------------------------
+
+# Start a background holder whose lock records *2* as its caller. The
+# background script inherits the exported variable.
+# Usage: _start_caller_holder_or_fail <dataset> <caller> <test-label>
+_start_caller_holder_or_fail() {
+    local dataset="$1" caller="$2" label="$3"
+    export ZFSLOCK_CALLER="$caller"
+    _bg_lock_start "$dataset" "w" "holder" 3600
+    local bg_rc
+    bg_rc=$(_bg_lock_wait_rc)
+    unset ZFSLOCK_CALLER
+    if [[ "$bg_rc" -ne 0 ]]; then
+        _bg_lock_kill
+        test_start "$label"
+        test_fail "Background lock could not be acquired (rc=$bg_rc)"
+        return 1
+    fi
+    return 0
+}
+
+test_list_and_status_show_caller() {
+    echo ""
+    echo "=== cmd_list / cmd_status Caller Tests ==="
+    cleanup_test_locks
+
+    local label="list prints a CALLER column after SCRIPT"
+    _start_caller_holder_or_fail "unit/caller" "nightly-profile" "$label" || return
+
+    test_start "$label"
+    local output
+    output=$(cmd_list "unit/caller" 2>/dev/null)
+    _bg_lock_kill
+    # One verdict per test: header, then the value in column order
+    # (script, caller, host).
+    # Regex: bg_lock_[0-9]+_[0-9]+\.sh[[:space:]]+nightly-profile[[:space:]]
+    # Purpose: The list row names the holder's script, then the job it runs
+    #          for, in adjacent columns.
+    # Example: "bg_lock_1234_5678.sh  nightly-profile  host" -> match
+    #          "bg_lock_1234_5678.sh  other-job  host" -> no match
+    local row_shape='bg_lock_[0-9]+_[0-9]+\.sh[[:space:]]+nightly-profile[[:space:]]'
+    if [[ "$output" == *"SCRIPT"*"CALLER"*"HOST"* ]] \
+        && [[ "$output" =~ $row_shape ]]; then
+        test_pass
+    else
+        test_fail "list output: $(tr '\n' '|' <<< "$output")"
+    fi
+    cleanup_test_locks
+
+    label="status prints a Caller line for a lock that records one"
+    _start_caller_holder_or_fail "unit/status" "nightly-profile" "$label" || return
+
+    test_start "$label"
+    clear_test_log_file
+    cmd_status "unit/status" > /dev/null 2>&1
+    _bg_lock_kill
+    local log_file
+    log_file=$(get_test_log_file)
+    if grep -q "Script: bg_lock_" "$log_file" \
+        && grep -q "Caller: nightly-profile" "$log_file"; then
+        test_pass
+    else
+        test_fail "status output lacks Script/Caller lines: $(tr '\n' '|' < "$log_file")"
+    fi
+    cleanup_test_locks
+
+    label="status prints no Caller line for a lock without one"
+    _start_holder_or_fail "unit/nocaller" "$label" || return
+
+    test_start "$label"
+    clear_test_log_file
+    cmd_status "unit/nocaller" > /dev/null 2>&1
+    _bg_lock_kill
+    log_file=$(get_test_log_file)
+    if grep -q "Script: bg_lock_" "$log_file" && ! grep -q "Caller:" "$log_file"; then
+        test_pass
+    else
+        test_fail "status output: $(tr '\n' '|' < "$log_file")"
+    fi
+    cleanup_test_locks
+}
+
+# The remote agent's path is quoted for the storage node's shell, as the
+# command's arguments are: an installation directory with a space in it must
+# not split the command line.
+test_remote_commands_quote_the_agent_path() {
+    echo ""
+    echo "=== Remote Agent Path Tests ==="
+    test_start "remote commands name a quoted agent path"
+
+    local sent="$_mock_zfs_state_dir/remote_commands.txt"
+    : > "$sent"
+    # Stands in for the two-node wiring: this shell is the compute node, the
+    # installation directory holds a space, and the transport only records
+    # the command it is given.
+    local _orig_remote_exec
+    _orig_remote_exec=$(declare -f _zfslock_remote_exec)
+    ZFSLOCK_REMOTE_DISABLED=0
+    ZFSLOCK_REMOTE_HOST="remotehost"
+    ZFSLOCK_REMOTE_POOLS="tank"
+    ZFSLOCK_REMOTE_BIN="/opt/zfs utilities/bin"
+    ZFSLOCK_THIS_HOST="compute"
+    _zfslock_this_host=""
+    _zfslock_load_node_config
+    _zfslock_remote_exec() {
+        printf '%s\n' "$2" >> "$sent"
+    }
+    cmd_list >/dev/null 2>&1
+    cmd_status "tank/vm-100-disk-0" >/dev/null 2>&1
+    cmd_release "tank/vm-100-disk-0" >/dev/null 2>&1
+    cmd_cleanup >/dev/null 2>&1
+    eval "$_orig_remote_exec"
+
+    # Back to the single node this suite runs as.
+    unset ZFSLOCK_REMOTE_HOST ZFSLOCK_REMOTE_POOLS ZFSLOCK_REMOTE_BIN ZFSLOCK_THIS_HOST
+    ZFSLOCK_REMOTE_DISABLED=1
+    _zfslock_this_host=""
+    _zfslock_load_node_config
+
+    local agent
+    # The path as the storage node's shell reads it back: one word.
+    agent=$(printf '%q' "/opt/zfs utilities/bin/zfslockmanager-remote")
+    # Regex: ^<the quoted agent path> (list|check|release|cleanup)( |$)
+    # Purpose: Every remote command starts with the agent's path as one word.
+    # Example: "/opt/zfs\ utilities/bin/zfslockmanager-remote list" -> match
+    #          "/opt/zfs utilities/bin/zfslockmanager-remote list" -> no match
+    local command_shape="^${agent//\\/\\\\} (list|check|release|cleanup)( |\$)"
+    local matched
+    matched=$(grep -Ec "$command_shape" "$sent" || true)
+    if [[ "$(grep -c '' "$sent")" -eq 4 && "$matched" -eq 4 ]]; then
+        test_pass
+    else
+        test_fail "remote commands: $(tr '\n' '|' < "$sent")"
+    fi
+}
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -292,5 +431,7 @@ test_wait_validation_and_immediate_availability
 test_wait_fractional_interval_reaches_sleep
 test_wait_invalid_interval_falls_back
 test_wait_zero_interval_falls_back
+test_list_and_status_show_caller
+test_remote_commands_quote_the_agent_path
 
 test_summary

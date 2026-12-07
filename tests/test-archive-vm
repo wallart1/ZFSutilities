@@ -2559,15 +2559,157 @@ n"
         test_fail "Case-only difference announced as a save; output:\n$out"
         return
     fi
-    if ! grep -q '"archive_rate_limit": "50m"' \
+    if ! grep -qF '"archive_rate_limit": "50m"' \
             "$_mock_zfs_state_dir/zfsutilities.json"; then
-        test_fail "Saved rate was rewritten; content:" \
-            "$(cat "$_mock_zfs_state_dir/zfsutilities.json" 2>/dev/null)"
+        local saved
+        saved=$(cat "$_mock_zfs_state_dir/zfsutilities.json" 2>/dev/null)
+        test_fail "Saved rate was rewritten; content:\n$saved"
         return
     fi
     # The typed value still paces the copy.
     if [[ "$out" != *"PACE:50M --"* ]]; then
         test_fail "Typed rate not applied; output:\n$out"
+        return
+    fi
+
+    test_pass
+}
+
+test_saved_rate_enter_applies_saved_rate() {
+    reset_mocks
+    test_start "Rate limit: Enter with a saved rate runs at that rate, saves nothing"
+
+    local vmid="269"
+    local pve_dir="$_mock_zfs_state_dir/pve68"
+    local archive="$_mock_zfs_state_dir/archive68"
+    local mount="$_mock_zfs_state_dir/mount68"
+    mkdir -p "$archive" "$mount" "$mount/threeamigos/proxmox" \
+        "$(dirname "$mount/etc/pve/qemu-server")"
+    setup_pve_config "$pve_dir" "$vmid"
+    _mock_zvols_list="threeamigos/proxmox/vm-${vmid}-disk-0"
+    _mock_saved_rate="50M"
+    # Enter at the rate prompt (empty line), then proceed, then keep the VM.
+    _mock_read_response="${archive}
+
+y
+n"
+
+    local out rc
+    out=$(run_archive single-node existing "$pve_dir" "$archive" "$mount" "$vmid")
+    rc=$?
+
+    if [[ $rc -ne 0 ]]; then
+        test_fail "Unexpected exit code $rc; output:\n$out"
+        return
+    fi
+    if [[ "$out" != *"PACE:50M --"* ]]; then
+        test_fail "Enter did not apply the saved rate; output:\n$out"
+        return
+    fi
+    if [[ "$out" == *"Saved"*"transfer rate"* ]]; then
+        test_fail "Enter announced a save; output:\n$out"
+        return
+    fi
+    if ! grep -qF '"archive_rate_limit": "50M"' \
+            "$_mock_zfs_state_dir/zfsutilities.json"; then
+        local saved
+        saved=$(cat "$_mock_zfs_state_dir/zfsutilities.json" 2>/dev/null)
+        test_fail "Saved rate was rewritten; content:\n$saved"
+        return
+    fi
+
+    test_pass
+}
+
+test_saved_rate_none_runs_unlimited_and_clears() {
+    reset_mocks
+    test_start "Rate limit: none with a saved rate runs unlimited and clears it"
+
+    local vmid="271"
+    local pve_dir="$_mock_zfs_state_dir/pve69"
+    local archive="$_mock_zfs_state_dir/archive69"
+    local mount="$_mock_zfs_state_dir/mount69"
+    mkdir -p "$archive" "$mount" "$mount/threeamigos/proxmox" \
+        "$(dirname "$mount/etc/pve/qemu-server")"
+    setup_pve_config "$pve_dir" "$vmid"
+    _mock_zvols_list="threeamigos/proxmox/vm-${vmid}-disk-0"
+    _mock_saved_rate="50M"
+    _mock_read_response="${archive}
+none
+y
+n"
+
+    local out rc
+    out=$(run_archive single-node existing "$pve_dir" "$archive" "$mount" "$vmid")
+    rc=$?
+
+    if [[ $rc -ne 0 ]]; then
+        test_fail "Unexpected exit code $rc; output:\n$out"
+        return
+    fi
+    if [[ "$out" == *"PACE:"* ]]; then
+        test_fail "Pacer appeared in a run answered none; output:\n$out"
+        return
+    fi
+    # The archive itself still completed, through the unlimited pipeline.
+    local needle="DD:of=/dev/zvol/${archive}/threeamigos/proxmox/vm-${vmid}-disk-0"
+    if [[ "$out" != *"$needle"* ]]; then
+        test_fail "Sparse dd writer not used when unlimited; output:\n$out"
+        return
+    fi
+    if [[ "$out" != *"✓ Saved unlimited transfer rate to JSON config"* ]]; then
+        test_fail "Missing unlimited-saved message; output:\n$out"
+        return
+    fi
+    if grep -qF 'archive_rate_limit' "$_mock_zfs_state_dir/zfsutilities.json"; then
+        local saved
+        saved=$(cat "$_mock_zfs_state_dir/zfsutilities.json" 2>/dev/null)
+        test_fail "Saved rate was not cleared; content:\n$saved"
+        return
+    fi
+
+    test_pass
+}
+
+test_none_without_saved_rate_saves_nothing() {
+    reset_mocks
+    test_start "Rate limit: none with nothing saved runs unlimited and saves nothing"
+
+    local vmid="272"
+    local pve_dir="$_mock_zfs_state_dir/pve70"
+    local archive="$_mock_zfs_state_dir/archive70"
+    local mount="$_mock_zfs_state_dir/mount70"
+    mkdir -p "$archive" "$mount" "$mount/threeamigos/proxmox" \
+        "$(dirname "$mount/etc/pve/qemu-server")"
+    setup_pve_config "$pve_dir" "$vmid"
+    _mock_zvols_list="threeamigos/proxmox/vm-${vmid}-disk-0"
+    _mock_read_response="${archive}
+none
+y
+n"
+
+    local out rc
+    out=$(run_archive single-node existing "$pve_dir" "$archive" "$mount" "$vmid")
+    rc=$?
+
+    if [[ $rc -ne 0 ]]; then
+        test_fail "Unexpected exit code $rc; output:\n$out"
+        return
+    fi
+    if [[ "$out" == *"PACE:"* ]]; then
+        test_fail "Pacer appeared in a run answered none; output:\n$out"
+        return
+    fi
+    # Unlimited was already the default, so there is nothing to announce or
+    # persist.
+    if [[ "$out" == *"Saved"*"transfer rate"* ]]; then
+        test_fail "A no-change answer announced a save; output:\n$out"
+        return
+    fi
+    if grep -qF 'archive_rate_limit' "$_mock_zfs_state_dir/zfsutilities.json"; then
+        local saved
+        saved=$(cat "$_mock_zfs_state_dir/zfsutilities.json" 2>/dev/null)
+        test_fail "A rate was saved; content:\n$saved"
         return
     fi
 
@@ -2598,6 +2740,12 @@ wat
     fi
     if [[ "$out" != *"Invalid rate limit 'wat'"* ]]; then
         test_fail "Missing invalid-rate FATAL; output:\n$out"
+        return
+    fi
+    # The guidance names the unlimited keyword: with a saved rate, an empty
+    # answer is the saved rate, so "leave it empty" would be wrong advice.
+    if [[ "$out" != *"greater than zero, or none"* ]]; then
+        test_fail "Invalid-rate guidance does not name the none keyword; output:\n$out"
         return
     fi
 
@@ -3115,6 +3263,9 @@ test_progress_two_node_local_carries_mode
 test_progress_two_node_ssh_threads_mode
 test_rate_limit_paces_copy_path
 test_rate_case_change_is_not_a_save
+test_saved_rate_enter_applies_saved_rate
+test_saved_rate_none_runs_unlimited_and_clears
+test_none_without_saved_rate_saves_nothing
 test_invalid_rate_fatals
 test_zero_rate_fatals
 test_missing_pacer_fatals_instead_of_running_unlimited

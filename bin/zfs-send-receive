@@ -716,7 +716,11 @@ function send-receive {
                         pvcommand='N'
                     fi
                     sendoptions="-t $resumetoken"
-                    receiveoptions=""
+                    # Always resumable: a token exists only because the
+                    # interrupted receive was. Without -s here a second
+                    # interruption discards the whole partial dataset seconds
+                    # later, and the next run starts that dataset over.
+                    receiveoptions="-u -s"
                     log_msg "INFO: zfs send $sendoptions"
                     log_msg "INFO: zfs receive $receiveoptions $destfs$restorefs"
                     do_transfer "$sendoptions" "$receiveoptions" "$pvcommand" "$datatosend" \

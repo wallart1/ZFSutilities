@@ -171,6 +171,11 @@ run_unarchive() {
             printf '{"archive_path": "%s"}\n' "$archive_base" > "$JSON_CONFIG"
         else
             printf '{}\n' > "$JSON_CONFIG"
+            # A test can pre-seed the saved transfer rate (the prompt default).
+            if [[ -n "${_mock_saved_rate:-}" ]]; then
+                printf '{"archive_rate_limit": "%s"}\n' "$_mock_saved_rate" \
+                    > "$JSON_CONFIG"
+            fi
         fi
         export _capture_dir="$capture_dir"
         export _mock_hash_dst="${_mock_hash_dst:-}"
@@ -602,7 +607,7 @@ ${_arc_ds3}"
 reset_unretire_mocks() {
     unset _mock_old_config_present _mock_orphan_zvols \
         _mock_new_config_present _mock_read_response _mock_hash_dst \
-        _mock_sha_fail \
+        _mock_sha_fail _mock_saved_rate \
         _mock_dest_zvol_present _mock_dest_zvol_marked _mock_two_node \
         _mock_iqn_prefix _mock_live_targets \
         _mock_extra_archived_zvols _mock_empty_archive _mock_archive_send_size \
@@ -1367,6 +1372,93 @@ y"
     fi
     if [[ "$out" != *"✓ Copy verified (sha256 match)"* ]]; then
         test_fail "Paced verification missing; output:\n$out"
+        return
+    fi
+
+    test_pass
+}
+
+test_saved_rate_enter_paces_restore_at_saved_rate() {
+    reset_unretire_mocks
+    test_start "Rate limit: Enter with a saved rate restores at that rate, saves nothing"
+
+    _mock_orig_vmid="904"
+    _mock_saved_rate="50M"
+    # Enter at the rate prompt (empty line), then proceed.
+    _mock_read_response="
+y"
+    local pve_dir="$_mock_zfs_state_dir/pve_savedrate"
+    local archive="$_mock_zfs_state_dir/archive_savedrate"
+    mkdir -p "$pve_dir"
+    setup_archive "$archive" "904" "$pve_dir" copy
+
+    local out rc
+    out=$(run_unarchive "$pve_dir" "$archive" 904)
+    rc=$?
+
+    if [[ $rc -ne 0 ]]; then
+        test_fail "Unexpected exit code $rc; output:\n$out"
+        return
+    fi
+    local arc="${archive}/threeamigos/proxmox/vm-904-disk-0"
+    local needle="PACE:50M -- /dev/zvol/${arc}@snap1"
+    if [[ "$out" != *"$needle"* ]]; then
+        test_fail "Enter did not apply the saved rate; output:\n$out"
+        return
+    fi
+    if [[ "$out" == *"Saved"*"transfer rate"* ]]; then
+        test_fail "Enter announced a save; output:\n$out"
+        return
+    fi
+    if ! grep -qF '"archive_rate_limit": "50M"' \
+            "$_mock_zfs_state_dir/zfsutilities.json"; then
+        local saved
+        saved=$(cat "$_mock_zfs_state_dir/zfsutilities.json" 2>/dev/null)
+        test_fail "Saved rate was rewritten; content:\n$saved"
+        return
+    fi
+
+    test_pass
+}
+
+test_saved_rate_none_restores_unlimited_and_clears() {
+    reset_unretire_mocks
+    test_start "Rate limit: none with a saved rate restores unlimited and clears it"
+
+    _mock_orig_vmid="904"
+    _mock_saved_rate="50M"
+    _mock_read_response="none
+y"
+    local pve_dir="$_mock_zfs_state_dir/pve_none"
+    local archive="$_mock_zfs_state_dir/archive_none"
+    mkdir -p "$pve_dir"
+    setup_archive "$archive" "904" "$pve_dir" copy
+
+    local out rc
+    out=$(run_unarchive "$pve_dir" "$archive" 904)
+    rc=$?
+
+    if [[ $rc -ne 0 ]]; then
+        test_fail "Unexpected exit code $rc; output:\n$out"
+        return
+    fi
+    if [[ "$out" == *"PACE:"* ]]; then
+        test_fail "Pacer appeared in a restore answered none; output:\n$out"
+        return
+    fi
+    # The restore itself still completed, through the unlimited pipeline.
+    if [[ "$out" != *"✓ Copy verified (sha256 match)"* ]]; then
+        test_fail "Unlimited restore did not verify; output:\n$out"
+        return
+    fi
+    if [[ "$out" != *"✓ Saved unlimited transfer rate to JSON config"* ]]; then
+        test_fail "Missing unlimited-saved message; output:\n$out"
+        return
+    fi
+    if grep -qF 'archive_rate_limit' "$_mock_zfs_state_dir/zfsutilities.json"; then
+        local saved
+        saved=$(cat "$_mock_zfs_state_dir/zfsutilities.json" 2>/dev/null)
+        test_fail "Saved rate was not cleared; content:\n$saved"
         return
     fi
 
@@ -2315,6 +2407,8 @@ test_backup_chain_orphan_does_not_block_restore
 test_extra_disk_orphan_does_not_block_restore
 test_copy_method_restores_reblocked
 test_rate_limit_paces_restore_copy
+test_saved_rate_enter_paces_restore_at_saved_rate
+test_saved_rate_none_restores_unlimited_and_clears
 test_enclosure_cap_paces_restore_without_prompted_rate
 test_restore_resolver_failure_fails_open
 test_restore_hashes_source_in_flight

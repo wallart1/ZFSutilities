@@ -1905,6 +1905,11 @@ sudo zfslockctl <command> [args]
 
 Lock types: `r` (shared read), `w` (exclusive write), `x` (exclusive destroy).
 
+`list` prints a `CALLER` column and `status` a `Caller:` line for a lock that
+records the job it was taken for. A lock records a caller when a profile run
+or a GUI job started the process that holds it. See
+[Lock Caller](../developer-guide/lock-manager.md#lock-caller).
+
 `wait` polls for availability every `ZFSLOCK_WAIT_INTERVAL` seconds (default
 30). Positive fractional values are accepted; invalid or non-positive values
 fall back to 1 second. See
@@ -3310,9 +3315,13 @@ sudo archive-vm <vmid>
    that match the VM ID but are not referenced in the config are noted at gated `VERB` level
    (off the terminal unless `ZFSUTILITIES_MSG_LEVEL=VERB` is set; always in the session log)
    and are not archived.
-5. **Archive zvols** — Prompts for a transfer rate limit (a rate value
-   such as `100M`, empty = unlimited; the answer is saved as the default in
-   the JSON config key `archive_rate_limit`, shared with `unarchive-vm`).
+5. **Archive zvols** — Prompts for a transfer rate limit. Enter accepts the
+   saved default: the rate in the JSON config key `archive_rate_limit`
+   (shared with `unarchive-vm`), or unlimited when the key holds no rate.
+   The prompt says which. A typed rate such as `100M` runs at that rate,
+   and `none` (or `unlimited`) runs with no limit. Every answer becomes
+   the saved default: a typed rate is saved as typed, and `none` removes
+   the saved rate, so the next prompt offers Enter = unlimited.
    When set, every data movement — device copy, hash verification, raw
    send/receive — passes through the deadline pacer `lib/pace_stream.py`,
    which caps the stream flat (a stalled pipeline forfeits the missed
@@ -3428,9 +3437,11 @@ Restores an archived VM from archive: recreates zvols with their original
 `volblocksize`, rebuilds iSCSI infrastructure (two-node), and restores the Proxmox
 config with updated disk lines. Runs wherever it was invoked (storage-side and
 compute-side work route through the `on_storage`/`on_compute` transports; no
-delegate-to-compute bounce). Prompts for a transfer rate limit (rate value,
-shared JSON default `archive_rate_limit`, enforced by the pacer
-`lib/pace_stream.py`) so a restore cannot saturate a small storage host. Re-runs are idempotent: restored disks carry a `RESTORED_AS`
+delegate-to-compute bounce). Prompts for a transfer rate limit with the
+same prompt as `archive-vm`: Enter accepts the saved default (shared JSON
+key `archive_rate_limit`), `none` runs unlimited, and every answer becomes
+the saved default. The pacer `lib/pace_stream.py` enforces the rate, so a
+restore cannot saturate a small storage host. Re-runs are idempotent: restored disks carry a `RESTORED_AS`
 completion marker in their `.disk_info` sidecar, so a re-run skips verified
 disks, offers a confirmed destroy-and-redo for unmarked leftovers, and exits
 cleanly when the whole restore is already complete. Every data movement

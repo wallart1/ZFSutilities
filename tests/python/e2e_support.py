@@ -27,6 +27,8 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import importlib
+import json
 import os
 import pty
 import re
@@ -41,6 +43,9 @@ import termios
 import time
 import uuid as uuidlib
 from dataclasses import dataclass, field
+
+import process_control
+import session_log
 
 # ---------------------------------------------------------------------------
 # Repo layout (works from pytest and from the guest driver alike)
@@ -462,6 +467,8 @@ class StepResult:
     timed_out: bool = False
     prompts: list = field(default_factory=list)
     duration: float = 0.0
+    # The step's process group id (RunnerExecutor only), for survivor checks.
+    pgid: int | None = None
 
     def tail(self, lines=25):
         return "\n".join(self.output.splitlines()[-lines:])
@@ -508,20 +515,25 @@ class PtyExecutor:
         if not os.path.exists(link):
             os.symlink(os.path.join(BIN_DIR, "bashinit"), link)
 
-    def _child_env(self):
+    def _child_env(self, msg_level=None):
         env = os.environ.copy()
         env["ZFSUTILITIES_LOG_INHERIT"] = "Y"
         if self.input_hold:
             env["ZFSUTILITIES_INPUT_HOLD"] = "Y"
         else:
             env.pop("ZFSUTILITIES_INPUT_HOLD", None)
+        if msg_level:
+            env["ZFSUTILITIES_MSG_LEVEL"] = msg_level
         prior = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = os.pathsep.join([self.python_dir, prior]) if prior else self.python_dir
         return env
 
     # -- execution ---------------------------------------------------------
 
-    def run_step(self, step, timeout=None, prefeed=""):
+    def run_step(self, step, timeout=None, prefeed="", msg_level=None):
+        """Run *step*; *msg_level* opens the child's stderr message-level
+        gate (ZFSUTILITIES_MSG_LEVEL) for the run, so a line the product
+        logs below the default WARN floor reaches the output."""
         self.ensure_bashinit()
         timeout = timeout or self.timeout
 
@@ -547,7 +559,7 @@ class PtyExecutor:
                 stdin=slave_fd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
-                env=self._child_env(),
+                env=self._child_env(msg_level),
                 start_new_session=True,
             )
         finally:
@@ -640,6 +652,193 @@ class PtyExecutor:
             timed_out=timed_out,
             prompts=prompts,
             duration=time.monotonic() - started,
+        )
+
+
+# ---------------------------------------------------------------------------
+# The real-engine executor: the GUI's own BackupRunner
+# ---------------------------------------------------------------------------
+
+
+class SkipScenario(Exception):
+    """A scenario cannot run in this context; the matrix records a SKIP."""
+
+
+@contextlib.contextmanager
+def real_glib_bound():
+    """Yield the BackupRunner module with the real GLib bound, for one run.
+
+    Needs no display, only the GLib binding: GLib.timeout_add drives the
+    step watcher.  The module is the one every suite shares — ``br`` to
+    test_backup_runner, ``backup_runner`` to the suites that patch it by
+    name — and it is never replaced.  A copy imported under another
+    suite's mock_gtk carries a mock GLib, so the real binding is swapped
+    in here and the previous one restored after the run.  (Evicting and
+    re-importing the module instead left every earlier holder referring to
+    another object: a patch applied by name then never reached the code
+    under test.)
+    """
+    try:
+        import gi
+
+        gi.require_version("GLib", "2.0")
+        from gi.repository import GLib
+    except (ImportError, ValueError) as exc:
+        raise SkipScenario(f"the GLib binding is unavailable ({exc})") from exc
+    backup_runner = importlib.import_module("backup_runner")
+    previous = backup_runner.GLib
+    backup_runner.GLib = GLib
+    try:
+        yield backup_runner, GLib
+    finally:
+        backup_runner.GLib = previous
+
+
+class RunnerExecutor:
+    """Runs one BashStep through the real BackupRunner, headless.
+
+    The GUI's exact execution semantics: GLib main loop, pty stdin with echo
+    off, the input-hold protocol, rc propagation, the 250 ms step check.
+    Only this executor can exercise a GUI cancel, so every cancel scenario
+    runs on it.  Every input-hold REQ is answered with the configured reply
+    and recorded, exactly like an operator's dialog.
+    """
+
+    def __init__(self, label="Offsite backup", timeout=300, answer="n"):
+        self.label = label
+        self.timeout = timeout
+        self.answer = answer
+
+    def run_step(self, step, timeout=None, prefeed="", msg_level=None):
+        """Run *step*; cancel the run once the output satisfies step.cancel_when.
+
+        ``step.cancel_when(lines)`` is called with the output lines so far
+        after each new line; its first True cancels the run the way the
+        GUI's Cancel button does.  With ``step.cancel_delay`` (seconds) the
+        cancel lands that long after the trigger line instead. The result
+        carries the step's process group id as ``pgid`` for the survivor
+        checks. *msg_level* opens the child's stderr message-level gate
+        (ZFSUTILITIES_MSG_LEVEL) for the run; the step inherits this
+        process's environment, so the gate is set here and restored after.
+        """
+        with real_glib_bound() as (backup_runner, GLib):
+            return self._run(backup_runner, GLib, step, timeout, prefeed, msg_level)
+
+    def _run(self, backup_runner, GLib, step, timeout, prefeed, msg_level):
+        timeout = timeout or self.timeout
+        cancel_when = getattr(step, "cancel_when", None)
+        cancel_delay = getattr(step, "cancel_delay", 0.0)
+        captured = []
+        prompts = []
+        done = {}
+        watchdog = {"hit": False}
+        pgid = {}
+        armed = {}
+
+        def cancel_now():
+            if done:
+                return
+            pgid.setdefault("value", runner.process.pid if runner.process else None)
+            runner.cancel()
+
+        def on_input_event(runner, event, uuid, text=None):
+            if str(event).lower() == "req":
+                prompts.append((uuid, text or ""))
+                runner.send_input(self.answer)
+
+        runner = backup_runner.BackupRunner(
+            log_func=captured.append,
+            set_stdin_enabled_func=lambda enabled: None,
+            label=self.label,
+            input_event_func=on_input_event,
+        )
+        runner.set_steps([step])
+        # Session logs go to a scratch directory and the rsync-log truncate
+        # stays off: a run must not add to the host's own log set, and the
+        # truncate is not what these scenarios test.
+        log_dir = tempfile.mkdtemp(prefix="e2e-runner-")
+
+        def _create_session_log_file():
+            runner._session_log_file = session_log.create_session_log_file(
+                runner._get_tab_type(), session_log_dir=log_dir
+            )
+            return runner._session_log_file
+
+        runner._create_session_log_file = _create_session_log_file
+
+        def _no_truncate():
+            return None
+
+        # start() calls the module's own truncate, not a method on the
+        # runner: the name is replaced for exactly that call, and put back.
+        saved_truncate = backup_runner._truncate_rsync_log
+        backup_runner._truncate_rsync_log = _no_truncate
+
+        def on_line(line):
+            captured.append(line)
+            if cancel_when is not None and not done and not armed and cancel_when(list(captured)):
+                if cancel_delay <= 0:
+                    cancel_now()
+                else:
+                    armed["at"] = time.monotonic()
+
+        def on_cancel_tick():
+            # A delayed cancel lands a fixed time after its trigger line, so
+            # it hits a transfer that prints no progress of its own.
+            if "at" in armed and time.monotonic() - armed["at"] >= cancel_delay:
+                cancel_now()
+                return False
+            return True
+
+        loop = GLib.MainLoop()
+
+        def on_complete(cancelled=False, rc=None):
+            done.update(cancelled=cancelled, rc=rc)
+            if loop.is_running():
+                loop.quit()
+
+        def on_timeout():
+            if not done:
+                watchdog["hit"] = True
+                cancel_now()
+            return False
+
+        started = time.monotonic()
+        GLib.timeout_add(int(timeout * 1000), on_timeout)
+        GLib.timeout_add(250, on_cancel_tick)
+        runner.log = on_line
+        runner.prepare_session_log()
+        # The runner drops the path when the run ends; keep it for the log.
+        log_path = runner._session_log_file
+        had_gate = "ZFSUTILITIES_MSG_LEVEL" in os.environ
+        saved_gate = os.environ.get("ZFSUTILITIES_MSG_LEVEL")
+        if msg_level:
+            os.environ["ZFSUTILITIES_MSG_LEVEL"] = msg_level
+        try:
+            runner.start(on_complete=on_complete)
+            if prefeed:
+                runner.send_input(prefeed.strip())
+            if not done:
+                loop.run()
+        finally:
+            backup_runner._truncate_rsync_log = saved_truncate
+            if msg_level:
+                if had_gate:
+                    os.environ["ZFSUTILITIES_MSG_LEVEL"] = saved_gate
+                else:
+                    os.environ.pop("ZFSUTILITIES_MSG_LEVEL", None)
+            if log_path and os.path.exists(log_path):
+                with open(log_path) as fh:
+                    captured.append(fh.read())
+            shutil.rmtree(log_dir, ignore_errors=True)
+        return StepResult(
+            rc=done.get("rc"),
+            output="\n".join(captured),
+            cancelled=bool(done.get("cancelled")),
+            timed_out=watchdog["hit"],
+            prompts=prompts,
+            duration=time.monotonic() - started,
+            pgid=pgid.get("value"),
         )
 
 
@@ -865,8 +1064,17 @@ class Harness:
         self.registry = registry
         self.last_output = ""
 
-    def run(self, step, expect_rc=0, timeout=None, prefeed="", allow_prompts=False):
-        result = self.executor.run_step(step, timeout=timeout, prefeed=prefeed)
+    def run(self, step, expect_rc=0, timeout=None, prefeed="", allow_prompts=False, msg_level=None):
+        """Run *step* and enforce the matrix's assertions on the result.
+
+        A cancelled run fails here by design; a scenario whose subject is a
+        cancel reads ``executor.run_step`` directly instead. *msg_level*
+        opens the step's stderr message-level gate for the run: a scenario
+        asserting on a line the product logs at VERB names ``"VERB"``,
+        because the default gate keeps that line off the terminal (the
+        session log always keeps it).
+        """
+        result = self.executor.run_step(step, timeout=timeout, prefeed=prefeed, msg_level=msg_level)
         self.last_output = result.output
         if result.timed_out:
             raise E2EError(f"step timed out (watchdog kill); output tail:\n{result.tail()}")
@@ -908,7 +1116,7 @@ SCENARIOS = []
 def scenario(name, level="mutation", engine="gui"):
     if level not in ("none", "read", "mutation"):
         raise ValueError(f"bad scenario level: {level}")
-    if engine not in ("gui", "cli"):
+    if engine not in ("gui", "cli", "runner"):
         raise ValueError(f"bad scenario engine: {engine}")
 
     def decorator(fn):
@@ -953,11 +1161,15 @@ def run_matrix(executor_factory, prefixes=None, levels=("none", "read", "mutatio
             registry.cleanup()
             log(f"FAIL  {name} ({time.monotonic() - started:.1f}s): {exc}")
             results.append((name, False, str(exc)))
+        except SkipScenario as exc:
+            registry.cleanup()
+            log(f"SKIP  {name} (runner engine unavailable: {exc})")
+            results.append((name, None, str(exc)))
         except Exception as exc:  # unexpected harness error — still a failure
             registry.cleanup()
             log(f"FAIL  {name} (harness error {type(exc).__name__}): {exc}")
             results.append((name, False, f"{type(exc).__name__}: {exc}"))
-    failed = [name for name, ok, _ in results if not ok]
+    failed = [name for name, ok, _ in results if ok is False]
     return results, failed
 
 
@@ -1329,6 +1541,226 @@ def offsite_resume_token(h):
     assert_guid_match(src, dst, target)
 
 
+def _marked_by(marker):
+    """Pids whose command line carries *marker* (this process left out)."""
+    pids = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit() or int(entry) == os.getpid():
+            continue
+        try:
+            with open(f"/proc/{entry}/cmdline", "rb") as fh:
+                if marker.encode() in fh.read():
+                    pids.append(int(entry))
+        except OSError:
+            continue
+    return pids
+
+
+def _cancel_left_nothing(h, result, what):
+    """Assert a cancelled step left no process behind, in its group or out."""
+    if not result.cancelled:
+        raise E2EError(f"{what}: the run did not end as cancelled: {result.tail()}")
+    if result.timed_out:
+        raise E2EError(f"{what}: the cancel never ended the run (watchdog): {result.tail()}")
+    if result.pgid is None:
+        raise E2EError(f"{what}: the step's process group was never identified")
+    members = process_control.group_members(result.pgid)
+    if members:
+        raise E2EError(f"{what}: processes outlived the cancel: {members}")
+    if "# END: cancelled" not in result.output:
+        raise E2EError(f"{what}: the session log has no cancelled trailer")
+
+
+@scenario("runner-cancel-stops-pipeline", level="none", engine="runner")
+def runner_cancel_stops_pipeline(h):
+    """A GUI cancel ends the step shell and every process it started.
+
+    No pools needed: a three-member pipeline in a transfer's shape (send,
+    pacer, receive) blocks on an empty file, each member marked in argv.
+    A 2026-12-04 production incident in miniature: cancel used to end the
+    shell alone and leave the pipeline running.
+    """
+    marker = f"e2e-cancel-{uuidlib.uuid4().hex}"
+    blocker = os.path.join(tempfile.mkdtemp(prefix="e2e-blocker-"), "blocker")
+    with open(blocker, "w"):
+        pass
+    script = (
+        f"echo pipeline-start; exec -a {marker}-send tail -f '{blocker}'"
+        f" | exec -a {marker}-pace cat | exec -a {marker}-recv cat"
+    )
+    step = BashStep(["bash", "-c", script], "cancel: blocked pipeline")
+    step.cancel_when = lambda lines: "pipeline-start" in lines
+    # Harness.run treats a cancelled run as a failure; here it is the subject.
+    result = h.executor.run_step(step)
+    h.last_output = result.output
+    try:
+        _cancel_left_nothing(h, result, "cancel of a blocked pipeline")
+        if _marked_by(marker):
+            raise E2EError("pipeline members survived the cancel")
+    finally:
+        for pid in _marked_by(marker):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        shutil.rmtree(os.path.dirname(blocker), ignore_errors=True)
+
+
+@scenario("runner-lock-caller", level="none", engine="runner")
+def runner_lock_caller(h):
+    """A step's dataset lock names the job that ran the step.
+
+    No pools needed: a plain bash step sources the real lock manager, takes
+    one lock in a private lock directory and prints the lock file it wrote.
+    The real BackupRunner launched the step, so the file must carry the
+    runner's job name as ``caller`` — the name the Dashboard's Held by
+    column shows — beside the script name stale detection matches.
+    """
+    lock_root = tempfile.mkdtemp(prefix="e2e-lock-caller-")
+    try:
+        script = (
+            # A private lock directory and local-only locking keep the
+            # host's real locks and node configuration out of the exercise.
+            f"export ZFSLOCK_DIR='{lock_root}' ZFSLOCK_REMOTE_DISABLED=1; "
+            f'mydir="{BIN_DIR}"; source "$mydir/bashinit"; bashinit; '
+            "source_helper zfslockmanager; "
+            "zfslock_init && "
+            'zfslock_acquire "e2e/runner-lock-caller" w "e2e caller check" && '
+            'cat -- "$zfslock_id"'
+        )
+        step = BashStep(["bash", "-c", script], "lock caller: the job name in the lock file")
+        result = h.run(step)
+        record = next((line for line in result.output.splitlines() if '"caller"' in line), "")
+        if not record:
+            raise E2EError(f"no lock record in the step's output; {result.tail()}")
+        data = json.loads(record)
+        if data.get("caller") != h.executor.label:
+            raise E2EError(
+                f"lock caller is {data.get('caller')!r}, expected {h.executor.label!r}; "
+                f"record: {record}"
+            )
+        # The script name stays in the record: stale detection matches it.
+        if not data.get("script"):
+            raise E2EError(f"lock record lost its script name: {record}")
+    finally:
+        shutil.rmtree(lock_root, ignore_errors=True)
+
+
+@scenario("offsite-gui-cancel-stops-transfer", engine="runner")
+def offsite_gui_cancel_stops_transfer(h):
+    """Cancelling a GUI offsite mid-transfer stops zfs send, pacer and receive.
+
+    A 2026-12-04 production incident: a cancelled offsite kept receiving for
+    hours with the dataset lock gone.  Here a first, resumable transfer is
+    paced slowly and cancelled from the GUI runner ten seconds in.  It must
+    leave no process and a live resume token, and the rerun must resume the
+    interrupted receive to completion.  (A resumed transfer cancelled again
+    is F-055: the payload resumes without the resumable flag.)
+    """
+    src = h.registry.create_volume("zfstest1", "cancel", size="16M")
+    voldev = f"/dev/zvol/{src}"
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline and not os.path.exists(voldev):
+        time.sleep(0.5)
+    if not os.path.exists(voldev):
+        raise E2EError(f"zvol device {voldev} did not appear")
+    _run(["dd", "if=/dev/urandom", f"of={voldev}", "bs=1M", "count=4"])
+    target = fresh_snap()
+    h.registry.snapshot(src, target.lstrip("@"))
+    dst = h.registry.register(dest_path_for("zfstest2", src))
+    dst_parent = dst.rsplit("/", 1)[0]
+    zfs("create", "-p", "-o", "canmount=off", dst_parent)
+    h.registry.register(dst_parent)
+
+    # 64 KiB/s paces the 4 MiB stream over about a minute, so a cancel ten
+    # seconds after the transfer's announcement lands mid-stream: the
+    # transfer prints no progress lines of its own.
+    slow = offsite_variables(transfer_rate_limit="64K")
+    step = build_offsite_step(src, "zfstest2", slow, target)
+    # The full-copy path announces "Doing a full copy"; only the resume
+    # path prints a "zfs receive" line.
+    step.cancel_when = lambda lines: any(
+        "INFO: zfs receive " in line or "INFO: Doing a full copy" in line for line in lines
+    )
+    step.cancel_delay = 10
+    result = h.executor.run_step(step, timeout=120)
+    h.last_output = result.output
+    _cancel_left_nothing(h, result, "cancel of a paced offsite transfer")
+    if _marked_by("pace_stream.py"):
+        raise E2EError("a pacer survived the cancel")
+    token = zfs("get", "-Hpo", "value", "receive_resume_token", dst).stdout.strip()
+    if not token or token == "-":
+        raise E2EError("the cancelled receive left no resume token")
+    if dataset_exists(f"{dst}{target}"):
+        raise E2EError("the cancelled transfer completed its snapshot anyway")
+
+    # The rerun resumes the interrupted receive to a complete copy.
+    rerun = h.run(build_offsite_step(src, "zfstest2", offsite_variables(), target))
+    h.require_output(rerun, "resume token")
+    assert_snapshot(f"{dst}{target}")
+    assert_guid_match(src, dst, target)
+
+
+@scenario("offsite-gui-cancel-stops-resumed-transfer", engine="runner")
+def offsite_gui_cancel_stops_resumed_transfer(h):
+    """A cancelled RESUMED transfer keeps its partial receive (F-055).
+
+    The payload used to resume without the resumable flag, so an interrupted
+    resume lost the whole partial dataset seconds later.  A partial receive
+    is seeded, the resumed transfer is paced and cancelled ten seconds in,
+    and the token must survive for the rerun to resume to completion.
+    """
+    src = h.registry.create_volume("zfstest1", "rcancel", size="16M")
+    voldev = f"/dev/zvol/{src}"
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline and not os.path.exists(voldev):
+        time.sleep(0.5)
+    if not os.path.exists(voldev):
+        raise E2EError(f"zvol device {voldev} did not appear")
+    _run(["dd", "if=/dev/urandom", f"of={voldev}", "bs=1M", "count=4"])
+    base_snap = "@offsite-2020-01-01T00:00Z-s"
+    h.registry.snapshot(src, base_snap.lstrip("@"))
+    target = fresh_snap()
+    h.registry.snapshot(src, target.lstrip("@"))
+    dst = h.registry.register(dest_path_for("zfstest2", src))
+    dst_parent = dst.rsplit("/", 1)[0]
+    zfs("create", "-p", "-o", "canmount=off", dst_parent)
+    h.registry.register(dst_parent)
+    _run(
+        [
+            "bash",
+            "-c",
+            "zfs send -cw {snap} | head -c 65536 | zfs receive -s -u {dst}".format(
+                snap=shlex.quote(f"{src}{base_snap}"), dst=shlex.quote(dst)
+            ),
+        ],
+        check=False,
+    )
+    token = zfs("get", "-Hpo", "value", "receive_resume_token", dst).stdout.strip()
+    if not token or token == "-":
+        raise E2EError("no resume token after partial receive")
+
+    slow = offsite_variables(transfer_rate_limit="64K")
+    step = build_offsite_step(src, "zfstest2", slow, target)
+    step.cancel_when = lambda lines: any("INFO: zfs receive -u" in line for line in lines)
+    step.cancel_delay = 10
+    result = h.executor.run_step(step, timeout=120)
+    h.last_output = result.output
+    _cancel_left_nothing(h, result, "cancel of a paced resumed transfer")
+    # ZFS discards a non-resumable interrupted resume about two seconds
+    # later; give it that long to prove the dataset is here to stay.
+    time.sleep(3)
+    token_after = zfs("get", "-Hpo", "value", "receive_resume_token", dst).stdout.strip()
+    if not token_after or token_after == "-":
+        raise E2EError("the cancelled resumed transfer lost its partial receive")
+    if dataset_exists(f"{dst}{target}"):
+        raise E2EError("the cancelled resumed transfer completed its snapshot anyway")
+    rerun = h.run(build_offsite_step(src, "zfstest2", offsite_variables(), target))
+    h.require_output(rerun, "resume token")
+    assert_snapshot(f"{dst}{target}")
+    assert_guid_match(src, dst, target)
+
+
 @scenario("offsite-negative-control", level="none")
 def offsite_negative_control(h):
     """Harness red-proof: a deliberately broken payload must be caught."""
@@ -1483,8 +1915,9 @@ def restore_manifest_replay(h):
     step = build_restore_step(copy, dst, restore_variables())
     # Part 1 of the restore payload runs autoproceed="N" — the GUI's
     # deliberate operator gate before the destructive full copy; the
-    # scenario answers it like the GUI runner would.
-    result = h.run(step, allow_prompts=True)
+    # scenario answers it like the GUI runner would. The replay line is a
+    # VERB one, off the terminal under the default gate.
+    result = h.run(step, allow_prompts=True, msg_level="VERB")
     h.require_output(result, "VERB: Replayed")
     restored = h.registry.register(dst)
     assert_snapshot(f"{restored}{snap}")
@@ -1523,7 +1956,8 @@ def restore_receive_encrypted(h):
                 receive_keylocation=f"file://{key_path}",
             ),
         )
-        result = h.run(step, allow_prompts=True)
+        # The receive command line is logged at VERB.
+        result = h.run(step, allow_prompts=True, msg_level="VERB")
     finally:
         os.unlink(key_path)
     h.require_output(result, "receive -o encryption=on -o keyformat=raw")
@@ -1648,7 +2082,8 @@ def holds_roundtrip(h):
     step = _orchestrator_step("zfshold", "source_helper zfsholds; " + body, "holds roundtrip")
     # NOTE: zfshold must be sourced first (it is a library, not a runner):
     # _orchestrator_step sources "$mydir/zfshold" via the script literal.
-    result = h.run(step)
+    # The duplicate-hold line is logged at VERB.
+    result = h.run(step, msg_level="VERB")
     h.require_output(result, "already present")
     assert_hold(f"{ds}{snap}", tag)
     zfs("release", tag, f"{ds}{snap}")

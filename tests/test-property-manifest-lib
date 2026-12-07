@@ -34,6 +34,8 @@ _zfs_capture_file="$_mock_zfs_state_dir/propmanifest_zfs_calls"
 _pmock_props_file="$_mock_zfs_state_dir/propmanifest_props"
 _pmock_snaps_file="$_mock_zfs_state_dir/propmanifest_snaps"
 _pmock_store=$(mktemp -d "${TMPDIR:-/tmp}/propmanifest_store.XXXXXX")
+declare -gA _pmock_mountpoint_ds=()
+declare -gA _pmock_mounted_ds=()
 
 zfs() {
     echo "zfs $*" >> "$_zfs_capture_file"
@@ -67,10 +69,15 @@ zfs() {
                 return 0
             fi
             # Single-value property query (mountpoint/mounted/lifecycle).
+            # A dataset named in the per-dataset maps (a test that models
+            # two stores) answers from them; everything else answers from
+            # the single-store knobs.
             value="-"
             case "$prop" in
-                mountpoint) value="${_pmock_mountpoint:-}" ;;
-                mounted) value="${_pmock_mounted:-no}" ;;
+                mountpoint)
+                    value="${_pmock_mountpoint_ds[$dataset]:-${_pmock_mountpoint:-}}" ;;
+                mounted)
+                    value="${_pmock_mounted_ds[$dataset]:-${_pmock_mounted:-no}}" ;;
                 *)
                     hit=$(awk -F'\t' -v ds="$dataset" -v p="$prop" \
                         '$1 == ds && $2 == p {print $3; exit}' \
@@ -112,13 +119,15 @@ zfs() {
             ;;
         mount)
             if [[ "${_pmock_mount_rc:-0}" != "0" ]]; then
-                return "${_pmock_mount_rc}"
+                return "$_pmock_mount_rc"
             fi
             _pmock_mounted="yes"
+            _pmock_mounted_ds["$2"]="yes"
             return 0
             ;;
         unmount)
             _pmock_mounted="no"
+            _pmock_mounted_ds["$2"]="no"
             return 0
             ;;
         snapshot)
@@ -174,6 +183,8 @@ reset_state() {
     _pmock_get_rc=0
     _pmock_mountpoint="$_pmock_store"
     _pmock_mounted="no"
+    _pmock_mountpoint_ds=()
+    _pmock_mounted_ds=()
     dryrun="N"
     _propmanifest_ok=""
     _propmanifest_skip=""
@@ -759,6 +770,29 @@ test_finish_unmounts_what_we_mounted() {
     test_pass
 }
 
+test_finish_unmounts_directly_without_a_lock_manager() {
+    test_start "finish unmounts directly when no lock manager is loaded"
+
+    reset_state
+    _propmanifest_mounted="backup/tank/zfsutilities-manifests"
+    # A caller that never loaded the lock manager: nothing is asked for and
+    # nothing released. The stubs go, and come back for the tests after this.
+    local saved_wait saved_release
+    saved_wait=$(declare -f zfslock_wait_or_resolve)
+    saved_release=$(declare -f zfslock_release)
+    unset -f zfslock_wait_or_resolve zfslock_release
+    propmanifest_finish
+    eval "$saved_wait"
+    eval "$saved_release"
+    local unmounts
+    unmounts=$(grep -c 'zfs unmount backup/tank/zfsutilities-manifests' "$_zfs_capture_file")
+    if [[ "$unmounts" != "1" || -n "$_propmanifest_mounted" ]]; then
+        test_fail "unmounts=$unmounts mounted='$_propmanifest_mounted'"
+        return
+    fi
+    test_pass
+}
+
 test_finish_skips_preexisting_mount() {
     test_start "a mount this library did not make is left mounted"
 
@@ -779,8 +813,207 @@ test_mount_arms_exit_trap() {
     reset_state
     propmanifest_capture tank/src/data backup '@daily-20261102T0500Z-d' || true
     if ! declare -p _EXIT_TRAP_HANDLERS 2>/dev/null | grep -q \
-        "zfs unmount 'backup/tank/zfsutilities-manifests'"; then
+        "propmanifest_finish nowait"; then
         test_fail "EXIT trap missing the unmount backstop: $(declare -p _EXIT_TRAP_HANDLERS)"
+        return
+    fi
+    test_pass
+}
+
+# Lock mocks that record their calls, for call-order assertions.
+_lock_mocks_record() {
+    zfslock_wait_or_resolve() {
+        echo "zfslock_wait_or_resolve $1 $2" >> "$_zfs_capture_file"
+        zfslock_id="mock-lock-$1"
+        return 0
+    }
+    zfslock_acquire() {
+        echo "zfslock_acquire $1 $2" >> "$_zfs_capture_file"
+        zfslock_id="mock-lock-$1"
+        return 0
+    }
+    zfslock_release() {
+        echo "zfslock_release $1" >> "$_zfs_capture_file"
+    }
+}
+
+# test-lib's own lock stubs, restorable: a test that replaces them puts
+# these back, so no mock outlives the test that needs it.
+_lock_mocks_default() {
+    zfslock_wait_or_resolve() { zfslock_id="/tmp/mock_lock_$$"; return 0; }
+    zfslock_acquire() { zfslock_id="/tmp/mock_lock_$$"; return 0; }
+    zfslock_release() { true; }
+}
+
+# Lock mocks that grant nothing: every ask is refused the way a conflict
+# refuses it.
+_lock_mocks_refuse() {
+    zfslock_wait_or_resolve() { return 2; }
+    zfslock_acquire() { return 1; }
+    zfslock_release() {
+        echo "zfslock_release $1" >> "$_zfs_capture_file"
+    }
+}
+
+# Line number of a match of <text> in the zfs call capture: the first
+# when <which> is 1, the last when it is -1. Empty when there is none.
+_capture_line_of() {
+    local matches
+    matches=$(grep -n -F -- "$1" "$_zfs_capture_file" | cut -d: -f1)
+    if [[ "$2" == 1 ]]; then
+        printf '%s\n' "${matches%%$'\n'*}"
+    else
+        printf '%s\n' "${matches##*$'\n'}"
+    fi
+}
+
+test_finish_unmounts_under_the_store_lock() {
+    test_start "finish takes the store's write lock before it unmounts"
+
+    reset_state
+    _lock_mocks_record
+    propmanifest_capture tank/src/data backup '@daily-20261102T0500Z-d' || true
+    propmanifest_finish
+    local store="backup/tank/zfsutilities-manifests"
+    local lock_at unmount_at release_at
+    lock_at=$(_capture_line_of "zfslock_wait_or_resolve $store w" -1)
+    unmount_at=$(_capture_line_of "zfs unmount $store" -1)
+    release_at=$(_capture_line_of "zfslock_release mock-lock-$store" -1)
+    # The recording mocks are read; nothing below needs them.
+    _lock_mocks_default
+    if [[ -z "$lock_at" || -z "$unmount_at" || -z "$release_at" ]]; then
+        test_fail "finish must lock, unmount and release: $(cat "$_zfs_capture_file")"
+        return
+    fi
+    if (( lock_at >= unmount_at || unmount_at >= release_at )); then
+        test_fail "the unmount must sit between the store lock and its release \
+(lock=$lock_at unmount=$unmount_at release=$release_at)"
+        return
+    fi
+    test_pass
+}
+
+test_finish_leaves_the_mount_when_the_lock_is_refused() {
+    test_start "a refused store lock leaves the mount and the record for the EXIT trap"
+
+    reset_state
+    propmanifest_capture tank/src/data backup '@daily-20261102T0500Z-d' || true
+    local store="backup/tank/zfsutilities-manifests"
+    _lock_mocks_refuse
+    propmanifest_finish
+    local failed=0
+    if grep -q -F -- "zfs unmount $store" "$_zfs_capture_file"; then
+        failed=1
+        echo "    unmounted without the lock"
+    fi
+    if [[ -z "$_propmanifest_mounted" ]]; then
+        failed=1
+        echo "    the record of the mount was dropped"
+    fi
+    _lock_mocks_default
+    # The lock can be had again: the same call now puts the store away.
+    propmanifest_finish
+    if [[ "$(grep -c -F -- "zfs unmount $store" "$_zfs_capture_file")" != "1" \
+            || -n "$_propmanifest_mounted" ]]; then
+        failed=1
+        echo "    the unmount did not happen once the lock was granted"
+    fi
+    if (( failed )); then
+        test_fail "refused store lock"
+    else
+        test_pass
+    fi
+}
+
+test_finish_nowait_asks_once() {
+    test_start "the EXIT-trap form asks for the store lock once and never waits"
+
+    reset_state
+    propmanifest_capture tank/src/data backup '@daily-20261102T0500Z-d' || true
+    local store="backup/tank/zfsutilities-manifests"
+    _lock_mocks_record
+    propmanifest_finish nowait
+    propmanifest_finish nowait
+    local capture
+    capture=$(cat "$_zfs_capture_file")
+    # The recording mocks are read; nothing below needs them.
+    _lock_mocks_default
+    if grep -q -F -- "zfslock_wait_or_resolve $store w" <<< "$capture"; then
+        test_fail "the EXIT-trap form waited for the lock: $capture"
+        return
+    fi
+    if [[ "$(grep -c -F -- "zfslock_acquire $store w" "$_zfs_capture_file")" != "1" \
+            || "$(grep -c -F -- "zfs unmount $store" "$_zfs_capture_file")" != "1" ]]; then
+        test_fail "expected one non-waiting ask and one unmount: $capture"
+        return
+    fi
+    test_pass
+}
+
+test_finish_nowait_leaves_a_refused_mount() {
+    test_start "the EXIT-trap form leaves the mount when the lock is refused at once"
+
+    reset_state
+    propmanifest_capture tank/src/data backup '@daily-20261102T0500Z-d' || true
+    local store="backup/tank/zfsutilities-manifests"
+    _lock_mocks_refuse
+    propmanifest_finish nowait
+    local failed=0
+    if grep -q -F -- "zfs unmount $store" "$_zfs_capture_file"; then
+        failed=1
+        echo "    unmounted although the lock was refused"
+    fi
+    if [[ -z "$_propmanifest_mounted" ]]; then
+        failed=1
+        echo "    the record of the mount was dropped"
+    fi
+    _lock_mocks_default
+    if (( failed )); then
+        test_fail "refused non-waiting ask"
+    else
+        test_pass
+    fi
+}
+
+test_capture_puts_an_earlier_store_away_first() {
+    test_start "a second store: the first is put away before the second is locked"
+
+    reset_state
+    local first="backup/tank/zfsutilities-manifests"
+    local second="backup/nvme/zfsutilities-manifests"
+    mkdir -p "$_pmock_store/tank" "$_pmock_store/nvme"
+    _pmock_mountpoint_ds=(
+        ["$first"]="$_pmock_store/tank"
+        ["$second"]="$_pmock_store/nvme"
+    )
+    _lock_mocks_record
+    propmanifest_capture tank/src/data backup '@daily-20261102T0500Z-d' || true
+    propmanifest_capture nvme/dsk/b backup '@daily-20261102T0500Z-d' || true
+    propmanifest_finish
+    local first_unmount first_lock second_mount second_lock second_unmount
+    first_lock=$(_capture_line_of "zfslock_wait_or_resolve $first w" 1)
+    first_unmount=$(_capture_line_of "zfs unmount $first" 1)
+    second_lock=$(_capture_line_of "zfslock_wait_or_resolve $second w" 1)
+    second_mount=$(_capture_line_of "zfs mount $second" 1)
+    second_unmount=$(_capture_line_of "zfs unmount $second" -1)
+    _lock_mocks_default
+    if [[ -z "$first_lock" || -z "$first_unmount" || -z "$second_lock" \
+            || -z "$second_mount" || -z "$second_unmount" ]]; then
+        test_fail "every store must be locked, mounted and put away: $(cat "$_zfs_capture_file")"
+        return
+    fi
+    if (( first_unmount >= second_lock )); then
+        test_fail "the first store must be unmounted before the second is locked \
+(unmount=$first_unmount second lock=$second_lock)"
+        return
+    fi
+    if (( second_unmount <= second_mount )); then
+        test_fail "the second store must be put away too \
+(unmount=$second_unmount mount=$second_mount)"
+        return
+    fi
+    if [[ -n "$_propmanifest_mounted" ]]; then
+        test_fail "a store is still recorded as mounted"
         return
     fi
     test_pass
@@ -810,8 +1043,14 @@ test_capture_write_failure_fails_open
 test_capture_mount_refusal_latches_skip
 test_capture_legacy_mountpoint_latches_skip
 test_finish_unmounts_what_we_mounted
+test_finish_unmounts_directly_without_a_lock_manager
 test_finish_skips_preexisting_mount
 test_mount_arms_exit_trap
+test_finish_unmounts_under_the_store_lock
+test_finish_leaves_the_mount_when_the_lock_is_refused
+test_finish_nowait_asks_once
+test_finish_nowait_leaves_a_refused_mount
+test_capture_puts_an_earlier_store_away_first
 test_prune_files_removes_only_stale
 test_prune_files_dry_run_deletes_nothing
 test_prune_files_keeps_all_when_all_live
