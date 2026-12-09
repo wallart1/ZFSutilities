@@ -1541,7 +1541,9 @@ class TestBackupTrackerMirrorButton(unittest.TestCase):
     """The Backup dirty tracker mirrors its styling onto Add Profile."""
 
     def test_tracker_constructed_with_mirror_attr(self):
-        with temp_config_dir(), mock_gtk():
+        # Fresh: the stand-in widget classes are set on this context's own
+        # toolkit mock. A shared one would hand them to every later suite.
+        with temp_config_dir(), mock_gtk(fresh=True):
             import backup_page
             import gui_helpers
 

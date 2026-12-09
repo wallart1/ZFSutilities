@@ -2085,21 +2085,42 @@ class TestValidateDestMountChain(unittest.TestCase):
             "before writing to /tank/proxmox/backup",
         )
 
-    def test_never_mounted_dataset_with_mounted_children_keeps_the_plain_refusal(self):
-        # canmount=off: ZFS can never mount it and the Dashboard does not
-        # report it, so a Repair Mount Order pointer would lead nowhere.
+    def test_never_mounted_dataset_with_mounted_children_is_not_in_the_way(self):
+        # canmount=off: ZFS can never mount it, so it can never cover the
+        # child. The destination sits on the child and nothing is refused.
         rows = [("tank", "/tank", "yes"), ("tank/media", "/tank/media", "no")]
         rows += [("tank/media/x", "/tank/media/x", "yes")]
         with mock_subprocess() as m, _real_mountpoints("/tank", "/tank/media/x"):
             self._fake_mount_rows(m, rows)
             _canmount(m, lambda dataset: "off" if dataset == "tank/media" else "on")
-            ok, message, _ = validate_dest_mount_chain("/tank/media/x/backup")
+            ok, message, mount_base = validate_dest_mount_chain("/tank/media/x/backup")
+        self.assertTrue(ok)
+        self.assertEqual(message, "")
+        self.assertEqual(mount_base, "/tank/media/x")
+
+    def test_destination_on_a_never_mounted_dataset_lands_on_the_dataset_above(self):
+        # No child is mounted under it: the files land on the next mounted
+        # dataset up, and that is the base a missing directory hangs from.
+        rows = [("tank", "/tank", "yes"), ("tank/media", "/tank/media", "no")]
+        with mock_subprocess() as m, _real_mountpoints("/tank"):
+            self._fake_mount_rows(m, rows)
+            _canmount(m, lambda dataset: "off" if dataset == "tank/media" else "on")
+            ok, message, mount_base = validate_dest_mount_chain("/tank/media/backup")
+        self.assertTrue(ok)
+        self.assertEqual(message, "")
+        self.assertEqual(mount_base, "/tank")
+
+    def test_unmounted_dataset_whose_canmount_is_unreadable_is_refused(self):
+        # Whether ZFS can mount it is unknown, so the destination is not
+        # trusted to it.
+        rows = [("tank", "/tank", "yes"), ("tank/media", "/tank/media", "no")]
+        with mock_subprocess() as m, _real_mountpoints("/tank"):
+            self._fake_mount_rows(m, rows)
+            _canmount(m, lambda dataset: "" if dataset == "tank/media" else "on")
+            ok, message, mount_base = validate_dest_mount_chain("/tank/media/backup")
         self.assertFalse(ok)
-        self.assertEqual(
-            message,
-            "dataset tank/media covers /tank/media but is not mounted; "
-            "mount it before writing to /tank/media/x/backup",
-        )
+        self.assertIsNone(mount_base)
+        self.assertIn("dataset tank/media covers /tank/media but is not mounted", message)
 
     def test_unreadable_canmount_with_mounted_children_never_asks_for_the_mount(self):
         # A canmount that could not be read leaves it unknown whether ZFS can

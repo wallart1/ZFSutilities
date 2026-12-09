@@ -125,6 +125,18 @@
   column, because the table's unrendered id column shifted the lookup.
   They now copy the cell under the pointer and the row's visible cells.
 
+- **Copy on every table gives plain text, and only what the table
+  shows.** A cell drawn with formatting (a color, bold text) was copied
+  with its formatting characters. **Copy row** also appended the
+  table's internal columns, which no visible column shows. The copied
+  text is now plain and ends with the row's last visible cell.
+
+- **An ancestor that never mounts no longer stops a destination.** The
+  check of a destination's mount chain counted every dataset above the
+  destination that was not mounted, including ones set never to mount
+  (`canmount=off`). Such a dataset is stepped over now, and the mount
+  points are based on the deepest ancestor that is mounted.
+
 ### Added
 
 - **A lock names the job it was taken for.** A lock record carries a
@@ -196,6 +208,17 @@
   unmounted, the dataset is mounted first, and the children are mounted
   again on top. A dataset with `canmount=off` is never reported, because
   ZFS cannot mount it.
+
+- **A node task sets the LVM device filter.** `node-fixups-0.145.3`
+  gains the `lvm-filter` task, for a compute node whose root
+  filesystem is on a logical volume. It sets the LVM device filter in
+  `/etc/lvm/lvm.conf` to an allow-list of the devices behind the root
+  volume group, so the host's LVM stops reading the volume groups
+  inside VM disks. The task proves the new filter with LVM before it
+  writes, refreshes every initramfs image, and restores the previous
+  file when a step fails. It has nothing to do on any other node. See
+  the installation guide, *Node follow-up tasks after activating
+  0.145.3*.
 
 - **Two settings bound the wait for a running receive.**
   `$resume_live_receive_wait_seconds` (default 120) is how long a resumed
@@ -312,6 +335,13 @@
   `test_run_now_input_realized`.
 - The documented ShellCheck command also lints the staging and
   GUI-driver scripts under `tests/integrated/survey/`.
+- The prompt that `zfshold` shows for a stalled hold is written through
+  `log_msg` like the lock manager's conflict menu: the stall is a
+  `WARN` line, the findings and the choices are `INFO` lines, and an
+  unrecognized answer is a `WARN` line that asks again.
+- `profile_runner` uses the line-end marker that `input_channel`
+  defines, instead of a copy of its own. An unused remote-exec setting
+  is removed from `zfslockmanager`.
 
 ### Tests
 
@@ -331,6 +361,19 @@
   refused while a receive is still live. The pools suite gains the full
   copy with and without intermediates. A realized-window check drives the
   in-place enclosure editing on a private display.
+
+- **The payload e2e suites name the tree they skip for (test
+  framework).** Every payload starts with `source ~/bashinit`. When
+  that link serves another checkout than the tree under test, the
+  scenarios now skip with a reason that names both trees, and the
+  end-to-end driver refuses the same way. The `j11-payload-e2e`
+  journey links `~/bashinit` to the tree under test before the matrix
+  runs, and runs the real-pool integration suite in its guest
+  afterwards.
+
+- A realized-window check for the treeview **Copy** menu drives the
+  copy on real GTK: formatted text is copied plain, and the table's
+  internal columns stay out of the copied row.
 
 ### Documentation
 

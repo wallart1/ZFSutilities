@@ -1,5 +1,14 @@
 # Repair plan 055 — a resumed receive is not resumable again
 
+Status: **EXECUTED 2026-12-05 and VERIFIED 2026-12-08.** The resume branch
+of `bin/zfs-send-receive` now builds the resumed receive as `-u -s`, and
+the logged `zfs receive` line shows that command. The second scenario the
+plan asks for is `offsite-gui-cancel-stops-resumed-transfer`, and it
+passed in `results/run-20261208-220238-j11-payload-e2e` together with
+`offsite-gui-cancel-stops-transfer`. The message reference and the user
+guide sentence the plan names are in place. The plan is closed and is
+pruned when its release publishes.
+
 - **Finding**: F-055, found by `j11-payload-e2e`, run
   `results/run-20261205-170637-j11-payload-e2e` (the
   `offsite-gui-cancel-stops-transfer` scenario).

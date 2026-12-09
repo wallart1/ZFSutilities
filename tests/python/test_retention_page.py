@@ -417,6 +417,25 @@ class TestRetentionPageLabelDirtyState(unittest.TestCase):
             app._ret_store._rows[0][2] = 99
             self.assertTrue(rp._is_dirty(app))
 
+    def test_min_age_on_a_zero_retain_bucket_is_no_warning(self):
+        # zfsretain hands that age to delsnap whatever the retain count is,
+        # so the setting delays deletion; the status line has nothing to say.
+        with temp_config_dir():
+            rp = self._fresh_module()
+            app = self._make_app(
+                rp,
+                buckets=[["d", "Daily", 0, 30]],
+            )
+            app._ret_original = {"default": [{"name": "d", "retain": 0, "minage": 30}]}
+
+            with patch.object(rp, "set_button_markup_red") as mock_red:
+                rp._update_ret_status(app)
+
+            self.assertEqual(app._ret_status_label._markup, "")
+            self.assertEqual(app._ret_status_label._text, "")
+            # Nothing to save: the Save button is not marked.
+            self.assertFalse(any(call.args[1] for call in mock_red.call_args_list))
+
     def test_update_status_styles_save_button_when_label_changes(self):
         with temp_config_dir():
             rp = self._fresh_module()

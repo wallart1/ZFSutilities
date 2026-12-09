@@ -198,7 +198,9 @@ the offsite source/includes (for example, back up `NVME1/proxmox` instead of
   Mount Order**, so fixing the condition is one approved action rather than a
   shell session. When the unmounted dataset on a destination path has mounted
   children, the WARN points at that repair instead of at a manual mount,
-  which would cover the children.
+  which would cover the children. A dataset with `canmount=off` is never
+  mounted by design and refuses nothing: it can cover no other dataset, so
+  the files land on the dataset mounted beneath it, or on the one above it.
 - A run cancelled from the Dashboard (or by SIGTERM/SIGINT to the runner)
   finishes with `rc=125`, a `cancelled` history entry, and a `# END: cancelled`
   session trailer — distinct from a failure. The in-flight step is terminated

@@ -5,11 +5,12 @@
 # 0.145.3 deploy.
 #
 # The script runs as a subprocess with stand-ins on PATH for the commands
-# that change the node (systemctl, systemd-analyze, setfacl) and for the
-# ones that report its state (ps, getfacl). The root gate is lifted with
-# the script's own NODE_FIXUPS_SKIP_ROOT knob; every path it touches is
-# under a temporary directory. One test ends a real process, so the stop
-# is proven rather than assumed.
+# that change the node (systemctl, systemd-analyze, setfacl, lvmconfig,
+# update-initramfs) and for the ones that report its state (ps, getfacl,
+# findmnt, dmsetup, lvs, pvs, vgs). The root gate is lifted with the
+# script's own NODE_FIXUPS_SKIP_ROOT knob; every path it touches is under
+# a temporary directory. One test ends a real process, so the stop is
+# proven rather than assumed.
 
 # shellcheck source=tests/test-lib.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/test-lib.sh"
@@ -33,6 +34,20 @@ _mock_result="success"
 _mock_start_rc=0
 _mock_verify_rc=0
 _mock_zfslockctl_rc=0
+# The LVM task's world: a root filesystem on a logical volume, or none.
+_lvm_src=""
+_lvm_conf=""
+_boot_dir=""
+_mapper_dir=""
+_dm_dir=""
+_mock_pvs_wide=""
+_mock_pvs_filtered=""
+_mock_pvs_filtered_rc=0
+_mock_vgs_out=""
+_mock_vgs_partial=""
+_mock_lvmconfig_rc=0
+_mock_initramfs_rc=0
+_mock_initramfs_refresh=Y
 
 make_world() {
     _scratch=$(mktemp -d /tmp/zc-fixups.XXXXXX)
@@ -40,16 +55,35 @@ make_world() {
     _mock_start_rc=0
     _mock_verify_rc=0
     _mock_zfslockctl_rc=0
+    _mock_pvs_filtered_rc=0
+    _mock_lvmconfig_rc=0
+    _mock_initramfs_rc=0
+    _mock_initramfs_refresh=Y
     _mock_bin="$_scratch/bin"
     _unit_dir="$_scratch/etc"
     _log_dir="$_scratch/logdir"
     _ps_table="$_scratch/ps.txt"
     _getacl_out="$_scratch/getfacl.txt"
     _mock_log="$_scratch/calls.log"
-    mkdir -p "$_mock_bin" "$_unit_dir" "$_log_dir/sessions"
+    # Absent until a test writes them: the LVM task then finds no root
+    # volume and has nothing to do, like on a node without the task.
+    _lvm_src=""
+    _lvm_conf="$_scratch/lvm.conf"
+    _boot_dir="$_scratch/boot"
+    _mapper_dir="$_scratch/mapper"
+    _dm_dir="$_scratch/dm"
+    mkdir -p "$_mock_bin" "$_unit_dir" "$_log_dir/sessions" "$_dm_dir"
     : > "$_ps_table"
     : > "$_getacl_out"
     : > "$_mock_log"
+    : > "$_scratch/lvs.txt"
+    _mock_pvs_wide="$_scratch/pvs-wide.txt"
+    _mock_pvs_filtered="$_scratch/pvs-filtered.txt"
+    _mock_vgs_out="$_scratch/vgs.txt"
+    _mock_vgs_partial="$_scratch/vgs-partial.txt"
+    : > "$_mock_vgs_partial"
+    : > "$_mock_pvs_wide"
+    : > "$_mock_pvs_filtered"
 
     cat > "$_mock_bin/ps" <<'EOF'
 #!/usr/bin/bash
@@ -82,6 +116,63 @@ EOF
 printf 'zfslockctl %s\n' "$*" >> "$MOCK_LOG"
 exit "${MOCK_ZFSLOCKCTL_RC:-0}"
 EOF
+    # The LVM stand-ins report what the test wrote; every call is logged,
+    # so a test can tell a scan from a change.
+    cat > "$_mock_bin/findmnt" <<'EOF'
+#!/usr/bin/bash
+printf '%s\n' "${MOCK_LVM_SRC:-}"
+EOF
+    cat > "$_mock_bin/dmsetup" <<'EOF'
+#!/usr/bin/bash
+printf 'dmsetup %s\n' "$*" >> "$MOCK_LOG"
+[[ -f "$MOCK_DM_DIR/$2" ]] || exit 1
+cat "$MOCK_DM_DIR/$2"
+EOF
+    cat > "$_mock_bin/lvs" <<'EOF'
+#!/usr/bin/bash
+printf 'lvs %s\n' "$*" >> "$MOCK_LOG"
+cat "$MOCK_LVS_OUT"
+EOF
+    cat > "$_mock_bin/pvs" <<'EOF'
+#!/usr/bin/bash
+printf 'pvs %s\n' "$*" >> "$MOCK_LOG"
+if [[ "$*" == *--config* ]]; then
+    cat "$MOCK_PVS_FILTERED"
+    exit "${MOCK_PVS_FILTERED_RC:-0}"
+fi
+cat "$MOCK_PVS_WIDE"
+EOF
+    cat > "$_mock_bin/vgs" <<'EOF'
+#!/usr/bin/bash
+printf 'vgs %s\n' "$*" >> "$MOCK_LOG"
+if [[ "$*" == *vg_partial* ]]; then
+    cat "$MOCK_VGS_PARTIAL"
+else
+    cat "$MOCK_VGS_OUT"
+fi
+EOF
+    cat > "$_mock_bin/lvmconfig" <<'EOF'
+#!/usr/bin/bash
+printf 'lvmconfig %s\n' "$*" >> "$MOCK_LOG"
+exit "${MOCK_LVMCONFIG_RC:-0}"
+EOF
+    # An image is a file holding the copy of lvm.conf it was built with.
+    cat > "$_mock_bin/update-initramfs" <<'EOF'
+#!/usr/bin/bash
+printf 'update-initramfs %s\n' "$*" >> "$MOCK_LOG"
+[[ "${MOCK_INITRAMFS_RC:-0}" == 0 ]] || exit "${MOCK_INITRAMFS_RC}"
+[[ "${MOCK_INITRAMFS_REFRESH:-Y}" == Y ]] || exit 0
+for image in "$MOCK_BOOT_DIR"/initrd.img-*; do
+    cp "$MOCK_LVM_CONF" "$image"
+done
+exit 0
+EOF
+    cat > "$_mock_bin/unmkinitramfs" <<'EOF'
+#!/usr/bin/bash
+printf 'unmkinitramfs %s\n' "$*" >> "$MOCK_LOG"
+mkdir -p "$2/etc/lvm" || exit 1
+cat "$1" > "$2/etc/lvm/lvm.conf"
+EOF
     chmod +x "$_mock_bin"/* "$_scratch/zfslockctl"
 }
 
@@ -106,6 +197,23 @@ run_script() {
         MOCK_START_RC="$_mock_start_rc" \
         MOCK_VERIFY_RC="$_mock_verify_rc" \
         MOCK_ZFSLOCKCTL_RC="$_mock_zfslockctl_rc" \
+        MOCK_LVM_SRC="$_lvm_src" \
+        MOCK_LVM_CONF="$_lvm_conf" \
+        MOCK_LVS_OUT="$_scratch/lvs.txt" \
+        MOCK_DM_DIR="$_dm_dir" \
+        MOCK_PVS_WIDE="$_mock_pvs_wide" \
+        MOCK_PVS_FILTERED="$_mock_pvs_filtered" \
+        MOCK_PVS_FILTERED_RC="$_mock_pvs_filtered_rc" \
+        MOCK_VGS_OUT="$_mock_vgs_out" \
+        MOCK_BOOT_DIR="$_boot_dir" \
+        MOCK_VGS_PARTIAL="$_mock_vgs_partial" \
+        MOCK_LVMCONFIG_RC="$_mock_lvmconfig_rc" \
+        MOCK_INITRAMFS_RC="$_mock_initramfs_rc" \
+        MOCK_INITRAMFS_REFRESH="$_mock_initramfs_refresh" \
+        NODE_FIXUPS_LVM_CONF="$_lvm_conf" \
+        NODE_FIXUPS_BOOT_DIR="$_boot_dir" \
+        NODE_FIXUPS_MAPPER_DIR="$_mapper_dir" \
+        NODE_FIXUPS_SYS_DIR="$_scratch/sys" \
         bash "$script" "$@" < /dev/null 2>&1)
     rc=$?
 }
@@ -120,7 +228,15 @@ documented_exec() {
 }
 
 # The earlier unit: it removed the mirrored files before it copied.
-old_exec="ExecStart=/bin/sh -c 'umask 027; src=/etc/pve/nodes/<node>/qemu-server; dst=/var/local/pve-guest-configs; mkdir -p \"\$\$dst\" && chown root:<reader> \"\$\$dst\" && chmod 750 \"\$\$dst\" && rm -f \"\$\$dst\"/*.conf && for f in \"\$\$src\"/*.conf; do [ -e \"\$\$f\" ] || continue; install -m 0640 -o root -g <reader> \"\$\$f\" \"\$\$dst/\" || exit 1; done'"
+old_exec=$(
+    printf '%s' \
+        "ExecStart=/bin/sh -c 'umask 027; src=/etc/pve/nodes/<node>/qemu-server; " \
+        "dst=/var/local/pve-guest-configs; mkdir -p \"\$\$dst\" && chown " \
+        "root:<reader> \"\$\$dst\" && chmod 750 \"\$\$dst\" && rm -f " \
+        "\"\$\$dst\"/*.conf && for f in \"\$\$src\"/*.conf; do [ -e \"\$\$f\" ] || " \
+        "continue; install -m 0640 -o root -g <reader> \"\$\$f\" \"\$\$dst/\" || exit " \
+        "1; done'"
+)
 
 # write_units <old|new> <node> <reader>
 write_units() {
@@ -131,11 +247,17 @@ write_units() {
         exec_line=${old_exec//<node>/$2}
         exec_line=${exec_line//<reader>/$3}
     fi
-    printf '[Unit]\nDescription=Mirror PVE guest configs to a %s-readable directory\n\n[Service]\nType=oneshot\n%s\n' \
+    printf '[Unit]\nDescription=Mirror PVE guest configs to a %s-readable directory\n'\
+'\n[Service]\nType=oneshot\n%s\n' \
         "$3" "$exec_line" > "$_unit_dir/pve-guest-config-mirror.service"
-    printf '[Unit]\nDescription=Watch PVE guest configs for changes\n\n[Path]\nPathModified=/etc/pve/nodes/%s/qemu-server\nPathChanged=/etc/pve/nodes/%s/qemu-server\n\n[Install]\nWantedBy=multi-user.target\n' \
+    printf '[Unit]\nDescription=Watch PVE guest configs for changes\n'\
+'\n[Path]\nPathModified=/etc/pve/nodes/%s/qemu-server\n'\
+'PathChanged=/etc/pve/nodes/%s/qemu-server\n\n[Install]\n'\
+'WantedBy=multi-user.target\n' \
         "$2" "$2" > "$_unit_dir/pve-guest-config-mirror.path"
-    printf '[Unit]\nDescription=Hourly safety refresh of the PVE guest config mirror\n\n[Timer]\nOnCalendar=hourly\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n' \
+    printf '[Unit]\nDescription=Hourly safety refresh of the PVE guest config mirror\n'\
+'\n[Timer]\nOnCalendar=hourly\nPersistent=true\n\n[Install]\n'\
+'WantedBy=timers.target\n' \
         > "$_unit_dir/pve-guest-config-mirror.timer"
 }
 
@@ -254,7 +376,8 @@ test_locks_dry_run_names_only_the_leftovers() {
 EOF
     run_script --dry-run --only locks
     local want
-    for want in "would end PID 102 (holder agent" "would end PID 103 (SSH lock client" "would end PID 106 (lock feeder whose job, PID 999999"; do
+    for want in "would end PID 102 (holder agent" "would end PID 103 (SSH lock client" \
+            "would end PID 106 (lock feeder whose job, PID 999999"; do
         if [[ "$out" != *"$want"* ]]; then
             test_fail "missing '$want'; output:\n$out"
             destroy_world
@@ -315,7 +438,8 @@ test_locks_apply_runs_the_lock_cleanup() {
     run_script --yes --only locks
     local calls
     calls=$(cat "$_mock_log")
-    if [[ $rc -ne 0 || "$out" != *"would remove the locks of dead holders"* || "$calls" != *"zfslockctl cleanup"* ]]; then
+    if [[ $rc -ne 0 || "$out" != *"would remove the locks of dead holders"* \
+            || "$calls" != *"zfslockctl cleanup"* ]]; then
         test_fail "rc=$rc; output:\n$out\ncalls:\n$calls"
         destroy_world
         return
@@ -405,7 +529,9 @@ test_mirror_old_unit_is_rewritten() {
         destroy_world
         return
     fi
-    if [[ "$(grep -c '^Description=Mirror PVE guest configs to a acct9-readable directory$' "$svc")" -ne 1 ]]; then
+    local kept
+    kept=$(grep -c '^Description=Mirror PVE guest configs to a acct9-readable directory$' "$svc")
+    if [[ "$kept" -ne 1 ]]; then
         test_fail "the installed Description was not kept; unit:\n$(cat "$svc")"
         destroy_world
         return
@@ -447,7 +573,8 @@ test_mirror_dry_run_rewrites_nothing() {
     local before
     before=$(md5sum < "$svc")
     run_script --dry-run --only mirror
-    if [[ $rc -ne 0 || "$out" != *"would rewrite ExecStart"* || "$out" != *"node n7, reader acct9"* ]]; then
+    if [[ $rc -ne 0 || "$out" != *"would rewrite ExecStart"* \
+            || "$out" != *"node n7, reader acct9"* ]]; then
         test_fail "rc=$rc; output:\n$out"
         destroy_world
         return
@@ -512,7 +639,8 @@ test_mirror_failed_first_run_restores_the_unit() {
     before=$(md5sum < "$svc")
     _mock_start_rc=1
     run_script --yes --only mirror
-    if [[ $rc -eq 0 || "$out" != *"failed its first run"* || "$out" != *"the previous unit is restored"* ]]; then
+    if [[ $rc -eq 0 || "$out" != *"failed its first run"* \
+            || "$out" != *"the previous unit is restored"* ]]; then
         test_fail "rc=$rc; output:\n$out"
         destroy_world
         return
@@ -541,7 +669,8 @@ test_mirror_unsuccessful_result_restores_the_unit() {
     before=$(md5sum < "$svc")
     _mock_result=exit-code
     run_script --yes --only mirror
-    if [[ $rc -eq 0 || "$out" != *"Result=exit-code"* || "$out" != *"the previous unit is restored"* ]]; then
+    if [[ $rc -eq 0 || "$out" != *"Result=exit-code"* \
+            || "$out" != *"the previous unit is restored"* ]]; then
         test_fail "rc=$rc; output:\n$out"
         destroy_world
         return
@@ -641,7 +770,8 @@ EOF
 }
 
 test_acl_dry_run_names_the_entries() {
-    test_start "a dry run names the inherited entry and the entries on files, not the one on the directory"
+    test_start "a dry run names the inherited entry and the entries on files," \
+        "not the one on the directory"
 
     make_world
     write_acl_world
@@ -689,13 +819,16 @@ test_acl_apply_removes_the_named_entries() {
             return
         fi
     done
-    if [[ "$(grep -c '^setfacl ' "$_mock_log")" -ne 3 || "$calls" == *"setfacl -x u:acct9 -- $_log_dir
-"* ]]; then
+    local removed_count stayed_call
+    removed_count=$(grep -c '^setfacl ' "$_mock_log")
+    stayed_call="setfacl -x u:acct9 -- $_log_dir"$'\n'
+    if [[ "$removed_count" -ne 3 || "$calls" == *"$stayed_call"* ]]; then
         test_fail "an entry that stays was removed; calls:\n$calls"
         destroy_world
         return
     fi
-    if [[ $rc -ne 0 || "$out" != *"default entry removed from 1 directory"* || "$out" != *"entry removed from 2 file(s)"* ]]; then
+    if [[ $rc -ne 0 || "$out" != *"default entry removed from 1 directory"* \
+            || "$out" != *"entry removed from 2 file(s)"* ]]; then
         test_fail "rc=$rc; output:\n$out"
         destroy_world
         return
@@ -775,6 +908,419 @@ test_acl_other_accounts_are_untouched() {
 }
 
 # ------------------------------------------------------------------
+# Task: lvm-filter
+# ------------------------------------------------------------------
+
+# A compute node whose host LVM sees a guest's volume group: the root
+# filesystem is on pve-root, backed by one partition; the wide scan also
+# lists a guest's group and an unassigned device. Two initramfs images
+# hold the old configuration.
+lvm_old_line='    global_filter=["r|/dev/zd.*|","r|/dev/rbd.*|"]'
+lvm_new_line='    global_filter=["a|^/dev/nvme0n1p3$|","r|.*|"]'
+lvm_old_conf="config {
+}
+
+devices {
+    dir = \"/dev\"
+$lvm_old_line
+}
+
+activation {
+}
+"
+
+write_lvm_world() {
+    _lvm_src="/dev/mapper/pve-root"
+    mkdir -p "$_mapper_dir" "$_boot_dir" "$_scratch/sys/dev/block/nvme0n1p3"
+    ln -s nvme0n1p3 "$_scratch/sys/dev/block/259:3"
+    touch "$_mapper_dir/pve-root" "$_mapper_dir/pve-swap"
+    printf '  pve root twi-aotz-- 4.00g\n  pve swap twi-aotz-- 1.00g\n' \
+        > "$_scratch/lvs.txt"
+    printf 'pve-root: 0 100 linear 259:3 0\n' > "$_dm_dir/pve-root"
+    printf 'pve-swap: 0 100 linear 259:3 2048\n' > "$_dm_dir/pve-swap"
+    printf '%s\n' '  /dev/nvme0n1p3 pve' '  /dev/sda guestvg' '  /dev/sdb ' \
+        > "$_mock_pvs_wide"
+    printf '  /dev/nvme0n1p3\n' > "$_mock_pvs_filtered"
+    printf '  pve 1 2 wz--n- <1.00g\n' > "$_mock_vgs_out"
+    printf '%s' "$lvm_old_conf" > "$_lvm_conf"
+    local image
+    for image in "$_boot_dir"/initrd.img-6.8.0 "$_boot_dir"/initrd.img-6.14.0; do
+        printf '%s' "$lvm_old_conf" > "$image"
+    done
+}
+
+# lvm_text_is <file> <text>: true when <file> holds exactly <text>.
+lvm_text_is() { [[ -f "$1" ]] && printf '%s' "$2" | cmp -s - "$1"; }
+
+# lvm_conf_is <text>: true when the configuration file is exactly <text>.
+lvm_conf_is() { lvm_text_is "$_lvm_conf" "$1"; }
+
+# Set lvm_state to "kept" while the configuration file is exactly <text>
+# and every image's copy of lvm.conf sets exactly <line>; to "changed"
+# otherwise. A condition reads the variable: a command cannot run inside
+# [[ ]].
+lvm_state() {
+    lvm_state=changed
+    lvm_conf_is "$1" && images_hold "$2" && lvm_state=kept
+    return 0
+}
+
+# images_hold <line>: true when every image's copy of lvm.conf sets exactly
+# <line> as its global_filter.
+images_hold() {
+    local image
+    for image in "$_boot_dir"/initrd.img-*; do
+        [[ "$(grep '^[[:space:]]*global_filter' "$image")" == "$1" ]] || return 1
+        [[ "$(grep -c '^[[:space:]]*global_filter' "$image")" == 1 ]] || return 1
+    done
+}
+
+test_lvm_filter_without_a_root_volume_is_nothing_to_do() {
+    test_start "a root filesystem that is not on a logical volume leaves the task" \
+        "with nothing to do"
+
+    make_world
+    run_script --dry-run --only lvm-filter
+    if [[ $rc -ne 0 || "$out" != *"the root filesystem is not on a logical volume;"* \
+            || "$out" != *"nothing to do here"* ]]; then
+        test_fail "rc=$rc; output:\n$out"
+        destroy_world
+        return
+    fi
+    if grep -qE '^(lvs|pvs|vgs|dmsetup|lvmconfig) ' "$_mock_log"; then
+        test_fail "LVM was asked about a node the task is not for:\n$(cat "$_mock_log")"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+test_lvm_filter_dry_run_names_the_candidate() {
+    test_start "a dry run names what the candidate filter hides, the setting it" \
+        "would write and the images it would rebuild"
+
+    make_world
+    write_lvm_world
+    run_script --dry-run --only lvm-filter
+    local want
+    for want in "would hide the volume group guestvg on /dev/sda" \
+        "would hide the unassigned physical volume /dev/sdb" \
+        "would set global_filter in $_lvm_conf to admit only /dev/nvme0n1p3" \
+        "would rebuild 2 initramfs image(s)"; do
+        if [[ "$out" != *"$want"* ]]; then
+            test_fail "missing '$want'; rc=$rc; output:\n$out"
+            destroy_world
+            return
+        fi
+    done
+    lvm_state "$lvm_old_conf" "$lvm_old_line"
+    if [[ $rc -ne 0 || $lvm_state == changed ]] \
+            || grep -qE '^(lvmconfig|update-initramfs|unmkinitramfs) ' "$_mock_log"; then
+        test_fail "the dry run changed something; rc=$rc; calls:\n$(cat "$_mock_log")"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+test_lvm_filter_apply_rewrites_the_file_and_the_images() {
+    test_start "applying rewrites the setting, has LVM check the file, rebuilds" \
+        "the images and reads each copy back"
+
+    make_world
+    write_lvm_world
+    run_script --yes --only lvm-filter
+    local want_conf
+    want_conf=${lvm_old_conf//"$lvm_old_line"/"$lvm_new_line"}
+    local calls
+    calls=$(cat "$_mock_log")
+    local want
+    for want in "lvmconfig --type full --validate" "update-initramfs -u -k all"; do
+        if [[ "$calls" != *"$want"* ]]; then
+            test_fail "missing '$want'; rc=$rc; calls:\n$calls\noutput:\n$out"
+            destroy_world
+            return
+        fi
+    done
+    local kept
+    kept=$(ls "$_lvm_conf".bak-[0-9]* 2> /dev/null | wc -l)
+    lvm_state "$want_conf" "$lvm_new_line"
+    local backup_ok=0
+    lvm_text_is "$_lvm_conf".bak-* "$lvm_old_conf" && backup_ok=1
+    if [[ $rc -ne 0 || $lvm_state == changed || "$kept" -ne 1 || "$backup_ok" -ne 1 \
+            || "$out" != *"global_filter now admits only /dev/nvme0n1p3"* \
+            || "$out" != *"2 initramfs image(s) rebuilt"* \
+            || "$out" != *"reboot in a window"* ]]; then
+        test_fail "rc=$rc; kept=$kept; output:\n$out\ncalls:\n$calls\nfile:\n$(cat "$_lvm_conf")"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+test_lvm_filter_adds_a_missing_setting() {
+    test_start "a configuration file without the setting gets its line in the" \
+        "devices section"
+
+    make_world
+    write_lvm_world
+    local plain
+    plain=${lvm_old_conf//"$lvm_old_line"/}
+    printf '%s' "$plain" > "$_lvm_conf"
+    run_script --yes --only lvm-filter
+    local want_conf
+    want_conf=${plain//"devices {
+"/"devices {
+$lvm_new_line
+"}
+    lvm_state "$want_conf" "$lvm_new_line"
+    if [[ $rc -ne 0 || $lvm_state == changed ]]; then
+        test_fail "rc=$rc; output:\n$out\nfile:\n$(cat "$_lvm_conf")"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+test_lvm_filter_two_settings_are_refused() {
+    test_start "a file that sets global_filter twice is refused"
+
+    make_world
+    write_lvm_world
+    local doubled
+    doubled=$(printf '%s\n%s' "$lvm_old_conf" "$lvm_old_line")
+    printf '%s\n' "$doubled" > "$_lvm_conf"
+    run_script --yes --only lvm-filter
+    lvm_state "$doubled"$'\n' "$lvm_old_line"
+    if [[ $rc -eq 0 || "$out" != *"sets global_filter 2 times"* || $lvm_state == changed ]] \
+            || grep -qE '^(lvmconfig|update-initramfs) ' "$_mock_log"; then
+        test_fail "rc=$rc; output:\n$out\ncalls:\n$(cat "$_mock_log")"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+test_lvm_filter_active_hidden_group_is_refused() {
+    test_start "a guest's volume group that is active on the host is never hidden"
+
+    make_world
+    write_lvm_world
+    touch "$_mapper_dir/guestvg-disk0"
+    run_script --yes --only lvm-filter
+    lvm_state "$lvm_old_conf" "$lvm_old_line"
+    lvm_state "$lvm_old_conf" "$lvm_old_line"
+    if [[ $rc -eq 0 || "$out" != *"a volume group the candidate filter hides is active"* \
+            || $lvm_state == changed ]] \
+            || grep -qE '^(lvmconfig|update-initramfs) ' "$_mock_log"; then
+        test_fail "rc=$rc; output:\n$out\ncalls:\n$(cat "$_mock_log")"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+test_lvm_filter_wrong_filtered_scan_is_refused() {
+    test_start "a candidate filter that does not make LVM list exactly the root's" \
+        "devices is refused"
+
+    make_world
+    write_lvm_world
+    printf '  /dev/nvme0n1p3\n  /dev/sda\n' > "$_mock_pvs_filtered"
+    run_script --yes --only lvm-filter
+    lvm_state "$lvm_old_conf" "$lvm_old_line"
+    if [[ $rc -eq 0 || "$out" != *"did not make LVM list exactly"* \
+            || $lvm_state == changed ]] \
+            || grep -qE '^(lvmconfig|update-initramfs) ' "$_mock_log"; then
+        test_fail "rc=$rc; output:\n$out\ncalls:\n$(cat "$_mock_log")"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+test_lvm_filter_partial_root_group_is_refused() {
+    test_start "a candidate filter that leaves the root's volume group partial is refused"
+
+    make_world
+    write_lvm_world
+    printf '  partial\n' > "$_mock_vgs_partial"
+    run_script --yes --only lvm-filter
+    lvm_state "$lvm_old_conf" "$lvm_old_line"
+    if [[ $rc -eq 0 || "$out" != *"is partial; the filter is left as it is"* ]] \
+            || [[ $lvm_state == changed ]] \
+            || grep -qE '^(lvmconfig|update-initramfs) ' "$_mock_log"; then
+        test_fail "rc=$rc; output:\n$out\ncalls:\n$(cat "$_mock_log")"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+test_lvm_filter_unread_layout_is_refused() {
+    test_start "a root volume laid out across devices in a way the script does not read is" \
+        "refused"
+
+    make_world
+    write_lvm_world
+    printf 'pve-root: 0 100 striped 2 8:3 0 8:16 0\n' > "$_dm_dir/pve-root"
+    run_script --yes --only lvm-filter
+    lvm_state "$lvm_old_conf" "$lvm_old_line"
+    if [[ $rc -eq 0 || "$out" != *"laid out in a way this script does not read"* ]] \
+            || [[ $lvm_state == changed ]] \
+            || grep -qE '^(lvmconfig|update-initramfs) ' "$_mock_log"; then
+        test_fail "rc=$rc; output:\n$out\ncalls:\n$(cat "$_mock_log")"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+test_lvm_filter_duplicate_group_warning_is_refused() {
+    test_start "a candidate filter that still leaves two volume groups of one name" \
+        "visible is refused"
+
+    make_world
+    write_lvm_world
+    printf '%s\n' 'WARNING: VG name guestvg is used by VGs guestvg guestvg' \
+        '  pve 1 2 wz--n- <1.00g' > "$_mock_vgs_out"
+    run_script --yes --only lvm-filter
+    lvm_state "$lvm_old_conf" "$lvm_old_line"
+    if [[ $rc -eq 0 || "$out" != *"still leaves two volume groups of one name"* \
+            || $lvm_state == changed ]] \
+            || grep -qE '^(lvmconfig|update-initramfs) ' "$_mock_log"; then
+        test_fail "rc=$rc; output:\n$out\ncalls:\n$(cat "$_mock_log")"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+test_lvm_filter_current_setting_is_untouched() {
+    test_start "a file that already admits only the root's devices is left as it is"
+
+    make_world
+    write_lvm_world
+    local current
+    current=${lvm_old_conf//"$lvm_old_line"/"$lvm_new_line"}
+    printf '%s' "$current" > "$_lvm_conf"
+    # A node where the task ran before: the images hold the same setting.
+    local image
+    for image in "$_boot_dir"/initrd.img-*; do
+        printf '%s' "$current" > "$image"
+    done
+    run_script --yes --only lvm-filter
+    lvm_state "$current" "$lvm_new_line"
+    if [[ $rc -ne 0 || "$out" != *"already admits only /dev/nvme0n1p3"* \
+            || $lvm_state == changed ]] \
+            || grep -qE '^(lvmconfig|update-initramfs) ' "$_mock_log"; then
+        test_fail "rc=$rc; output:\n$out\ncalls:\n$(cat "$_mock_log")"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+test_lvm_filter_no_other_group_is_nothing_to_do() {
+    test_start "a host whose LVM sees no volume group but the root's is left as it is"
+
+    make_world
+    write_lvm_world
+    printf '  /dev/nvme0n1p3 pve\n' > "$_mock_pvs_wide"
+    run_script --dry-run --only lvm-filter
+    if [[ $rc -ne 0 || "$out" != *"no volume group other than the root's is visible"* \
+            || "$out" == *"would set global_filter"* ]]; then
+        test_fail "rc=$rc; output:\n$out"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+test_lvm_filter_rejected_file_is_restored() {
+    test_start "a file LVM refuses is restored and the images are built from the" \
+        "restored file"
+
+    make_world
+    write_lvm_world
+    _mock_lvmconfig_rc=5
+    run_script --yes --only lvm-filter
+    lvm_state "$lvm_old_conf" "$lvm_old_line"
+    if [[ $rc -eq 0 || "$out" != *"LVM refused the rewritten"* || $lvm_state == changed ]]; then
+        test_fail "rc=$rc; output:\n$out\ncalls:\n$(cat "$_mock_log")"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+test_lvm_filter_failed_rebuild_is_restored() {
+    test_start "a failed image rebuild restores the previous file"
+
+    make_world
+    write_lvm_world
+    _mock_initramfs_rc=1
+    run_script --yes --only lvm-filter
+    lvm_state "$lvm_old_conf" "$lvm_old_line"
+    if [[ $rc -eq 0 || "$out" != *"the initramfs images could not be rebuilt"* \
+            || $lvm_state == changed ]]; then
+        test_fail "rc=$rc; output:\n$out\ncalls:\n$(cat "$_mock_log")"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+test_lvm_filter_stale_image_is_restored() {
+    test_start "an image whose copy of the setting was not refreshed restores the" \
+        "previous file and is built again from it"
+
+    make_world
+    write_lvm_world
+    _mock_initramfs_refresh=N
+    run_script --yes --only lvm-filter
+    lvm_state "$lvm_old_conf" "$lvm_old_line"
+    if [[ $rc -eq 0 || "$out" != *"inside $_boot_dir/initrd.img-6.14.0 was not refreshed"* \
+            && "$out" != *"inside $_boot_dir/initrd.img-6.8.0 was not refreshed"* ]] \
+            || [[ $lvm_state == changed ]]; then
+        test_fail "rc=$rc; output:\n$out\ncalls:\n$(cat "$_mock_log")"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+test_lvm_filter_plain_full_run_is_clean() {
+    test_start "the default run on a node without the task's condition still ends well"
+
+    make_world
+    run_script --dry-run --acl-user acct9
+    if [[ $rc -ne 0 || "$out" != *"lvm-filter: the root filesystem is not on a logical volume"* \
+            || "$out" != *"Dry run: nothing was changed."* ]]; then
+        test_fail "rc=$rc; output:\n$out"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+# ------------------------------------------------------------------
 # The unit the script writes is the documented one
 # ------------------------------------------------------------------
 
@@ -782,9 +1328,18 @@ test_mirror_template_is_the_documented_unit() {
     test_start "the service line the script writes is the installation guide's, word for word"
 
     local template
-    template=$(eval "$(grep -m1 '^fix_exec_template=' "$script")"; printf '%s' "$fix_exec_template")
-    if [[ "$template" != "$(grep -m1 '^ExecStart=' "$guide")" ]]; then
-        test_fail "the script's template and the guide differ:\nscript: $template\nguide:  $(grep -m1 '^ExecStart=' "$guide")"
+    # The script keeps the line as an array of pieces and joins them; both
+    # definitions are read, so the comparison judges the joined value.
+    template=$(eval "$(sed -n '/^_fix_exec_template_parts=(/,/^)/p' "$script")"
+        eval "$(grep -m1 '^fix_exec_template=' "$script")"
+        printf '%s' "$fix_exec_template")
+    local guide_line
+    guide_line=$(grep -m1 '^ExecStart=' "$guide")
+    if [[ "$template" != "$guide_line" ]]; then
+        local report
+        report=$(printf "the script's template and the guide differ:\nscript: %s\nguide:  %s" \
+            "$template" "$guide_line")
+        test_fail "$report"
         return
     fi
     test_pass
@@ -819,6 +1374,22 @@ test_acl_bad_account_name_is_refused
 test_acl_with_nothing_to_remove_is_nothing_to_do
 test_acl_other_accounts_are_untouched
 test_mirror_template_is_the_documented_unit
+test_lvm_filter_without_a_root_volume_is_nothing_to_do
+test_lvm_filter_dry_run_names_the_candidate
+test_lvm_filter_apply_rewrites_the_file_and_the_images
+test_lvm_filter_adds_a_missing_setting
+test_lvm_filter_two_settings_are_refused
+test_lvm_filter_active_hidden_group_is_refused
+test_lvm_filter_wrong_filtered_scan_is_refused
+test_lvm_filter_partial_root_group_is_refused
+test_lvm_filter_unread_layout_is_refused
+test_lvm_filter_duplicate_group_warning_is_refused
+test_lvm_filter_current_setting_is_untouched
+test_lvm_filter_no_other_group_is_nothing_to_do
+test_lvm_filter_rejected_file_is_restored
+test_lvm_filter_failed_rebuild_is_restored
+test_lvm_filter_stale_image_is_restored
+test_lvm_filter_plain_full_run_is_clean
 
 # ------------------------------------------------------------------
 # Summary

@@ -54,9 +54,11 @@ MASS_DELETE_VARIABLES = ["includes", "excludes", "startwith", "endwith"]
 # One-line tooltips for the mass-delete variable rows, set on both the
 # label and the input widget (gui_helpers.add_var_row).
 _RETENTION_MASS_DELETE_TOOLTIPS = {
-    "includes": "Mass-delete only datasets matching at least one of these patterns; empty matches all.",
+    "includes": "Mass-delete only datasets matching at least one of these patterns; "
+    "empty matches all.",
     "excludes": "Never mass-delete datasets matching any of these patterns.",
-    "startwith": "Skip everything before the first dataset matching this pattern (the match is kept).",
+    "startwith": "Skip everything before the first dataset matching this pattern "
+    "(the match is kept).",
     "endwith": "Skip everything after the first dataset matching this pattern (the match is kept).",
     "snapshot_has": "Only snapshots whose full name contains this substring are matched.",
     "releaseholds": (
@@ -713,27 +715,18 @@ def _is_dirty(app):
 
 
 def _update_ret_status(app):
-    warnings = []
-    for row in app._ret_store:
-        name, _, retain, minage = row[0], row[1], row[2], row[3]
-        if minage > 0 and retain == 0:
-            warnings.append(
-                f"Bucket '{name}': Min Age {minage}d has no effect when Retain Count is 0."
-            )
-    if _is_dirty(app):
-        dirty = "Unsaved changes."
-        if warnings:
-            dirty += "\n" + "\n".join(warnings)
-        app._ret_status_label.set_markup(f"<span foreground='orange'>{dirty}</span>")
-    elif warnings:
-        app._ret_status_label.set_markup(
-            "<span foreground='orange'>" + "\n".join(warnings) + "</span>"
-        )
+    # A Min Age on a bucket whose Retain Count is 0 is a setting, not a
+    # warning: zfsretain hands that age to delsnap whatever the retain
+    # count is, so every snapshot of the bucket is deleted only once it is
+    # that old.
+    dirty = _is_dirty(app)
+    if dirty:
+        app._ret_status_label.set_markup("<span foreground='orange'>Unsaved changes.</span>")
     else:
         app._ret_status_label.set_text("")
 
     # Also update Save button styling
-    _style_retention_buttons(app, _is_dirty(app))
+    _style_retention_buttons(app, dirty)
 
 
 def _style_retention_buttons(app, dirty):

@@ -8,7 +8,9 @@
 # resume tokens, scrub pause, backup/prune/rsync payloads, and the
 # strict-mode-flipped leaf orchestrators — executed against real pools as
 # real root.  This is the full-matrix context: unprivileged containers see
-# the pools read-only and run only the dry-run layer.
+# the pools read-only and run only the dry-run layer.  The journey then
+# runs the engine's own real-pool suite,
+# tests/integration/test-zfs-send-receive-pools, on the same lab.
 #
 # Guest state required: the selected baseline profile's post-install template
 # (--template; storage by default).
@@ -59,6 +61,20 @@ journey_main() {
     # TODAY's tree (release or dev tarball), exactly as the GUI would run it.
     itf_journey_stage_download "$guest_ip" || return 1
 
+    # Every payload opens with `source ~/bashinit`. The clone's link names
+    # the installed product's helper library, so left alone the matrix runs
+    # today's scripts with the baseline's functions — a mix the driver
+    # refuses. Point the link at the tree under test, as a developer machine
+    # does.
+    if itf_guest_exec "$guest_ip" \
+            'ln -sfn /root/ZFSutilities/bin/bashinit /root/bashinit'; then
+        itf_step pass "bashinit linked" "/root/bashinit names the tree under test"
+    else
+        itf_step fail "bashinit linked" \
+            "/root/bashinit could not be pointed at the tree under test"
+        return 1
+    fi
+
     # ------------------------------------------------------------------
     # Stage E: the payload e2e matrix
     # ------------------------------------------------------------------
@@ -78,21 +94,47 @@ journey_main() {
         return 1
     fi
 
-    # The matrix must leave nothing behind in the pools it borrowed.
+    # ------------------------------------------------------------------
+    # Stage P: the engine's real-pool integration suite
+    # ------------------------------------------------------------------
+
+    # The payload matrix drives zfs-send-receive through the GUI builders.
+    # The integration suite drives the engine itself and names its
+    # destination state; it is run directly because the test runner keeps
+    # a suite with root and test-pool requirements out of its default set.
+    local pools_log
+    pools_log="$ITF_RUN_DIR/guest-pools-suite.log"
+    itf_step_start "real-pool integration suite" "tests/integration/test-zfs-send-receive-pools"
+    if itf_guest_exec "$guest_ip" \
+            'cd /root/ZFSutilities && tests/integration/test-zfs-send-receive-pools' \
+            > "$pools_log" 2>&1; then
+        itf_step pass "real-pool integration suite" \
+            "every scenario passed (see guest-pools-suite.log)"
+        itf_artifact "pools-suite" "$pools_log"
+    else
+        itf_step fail "real-pool integration suite" "see guest-pools-suite.log"
+        itf_artifact "pools-suite" "$pools_log"
+        return 1
+    fi
+
+    # The matrix and the suite must leave nothing behind in the pools.
     local leftover_log
     leftover_log="$ITF_RUN_DIR/guest-pool-residue.log"
     # shellcheck disable=SC2016  # the $ expansions run in the guest
     if itf_guest_exec "$guest_ip" \
-            'zfs list -H -o name -r zfstest1 zfstest2 zfstest3 | grep -q "test-e2e-"' \
+            'zfs list -H -o name -r zfstest1 zfstest2 zfstest3 | grep -qE "test-(e2e|sendrecv)-"' \
             > "$leftover_log" 2>&1; then
-        itf_step fail "pool residue check" "test-e2e-* datasets left behind"
+        itf_step fail "pool residue check" \
+            "test-e2e-* or test-sendrecv-* datasets left behind"
         itf_artifact "pool-residue" "$leftover_log"
         return 1
     else
-        itf_step pass "pool residue check" "no test-e2e-* datasets remain"
+        itf_step pass "pool residue check" \
+            "no test-e2e-* or test-sendrecv-* datasets remain"
     fi
 
     itf_step info "journey stage reached" \
-        "payload e2e matrix green: offsite/backup/prune/rsync/orchestrators"
+        "payload e2e matrix and real-pool integration suite green:" \
+        "offsite/backup/prune/rsync/orchestrators and the send-receive engine"
     return 0
 }

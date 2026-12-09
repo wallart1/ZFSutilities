@@ -200,9 +200,14 @@ OFFSITE_SCENARIOS = [
 ]
 
 
+# Evaluated at import: when the home-folder link serves another checkout's
+# helper functions, the reason names both trees.
+_PAYLOAD_SKIP_REASON = e2e.payload_skip_reason()
+
+
 @pytest.mark.skipif(
-    not e2e.read_capable(),
-    reason="needs root + zfstest1/2/3 online (dev container or sudo)",
+    _PAYLOAD_SKIP_REASON is not None,
+    reason=_PAYLOAD_SKIP_REASON or "payload scenarios can run here",
 )
 class TestOffsitePayloadScenarios:
     @pytest.fixture(autouse=True)
@@ -299,3 +304,47 @@ class TestMatrixAccounting:
         assert rc == 1
         assert "payload e2e: 1 passed, 0 failed, 2 total (1 skipped)" in out
         assert "skipped scenarios: b" in out
+
+    @staticmethod
+    def _link(tmp_path, monkeypatch, served):
+        """Point `~/bashinit` at a file holding *served*; this checkout's
+        helpers are a file beside it holding one definition."""
+        home = tmp_path / "home"
+        checkout = tmp_path / "checkout"
+        home.mkdir()
+        checkout.mkdir()
+        (home / "bashinit").write_text(served)
+        (checkout / "bashinit").write_text("helper_one() { :; }\n")
+        monkeypatch.setattr(e2e.os.path, "expanduser", lambda name: str(home / "bashinit"))
+        monkeypatch.setattr(e2e, "BIN_DIR", str(checkout))
+        return home / "bashinit", checkout / "bashinit"
+
+    def test_a_link_serving_this_checkouts_helpers_is_no_problem(self, tmp_path, monkeypatch):
+        link, here = self._link(tmp_path, monkeypatch, "helper_one() { :; }\n")
+        assert e2e.bashinit_link_problem() is None
+        e2e.ensure_bashinit()
+        assert os.path.lexists(link) and os.path.exists(here)
+
+    def test_a_link_serving_another_checkout_names_both_trees(self, tmp_path, monkeypatch):
+        link, here = self._link(tmp_path, monkeypatch, "helper_two() { :; }\n")
+        problem = e2e.bashinit_link_problem()
+        assert str(link) in problem and str(here) in problem
+        # The comparison is by content: the name it points at is not read.
+        monkeypatch.setattr(e2e.os.path, "realpath", lambda path: "/elsewhere/bashinit")
+        assert "/elsewhere/bashinit" in e2e.bashinit_link_problem()
+
+    def test_a_run_through_a_foreign_link_is_refused_not_mixed(self, tmp_path, monkeypatch):
+        self._link(tmp_path, monkeypatch, "helper_two() { :; }\n")
+        with pytest.raises(e2e.BashinitMismatch) as raised:
+            e2e.PtyExecutor().run_step(BashStep(["bash", "-c", "echo payload"], "echo"))
+        assert "bin/bashinit" in str(raised.value)
+
+    def test_the_driver_fails_the_run_when_the_link_serves_another_checkout(
+        self, monkeypatch, tmp_path, capsys
+    ):
+        link, here = self._link(tmp_path, monkeypatch, "helper_two() { :; }\n")
+        rc = self._drive(monkeypatch, [], [])
+        captured = capsys.readouterr()
+        assert rc == 2
+        assert str(link) in captured.err and str(here) in captured.err
+        assert "payload e2e:" not in captured.out

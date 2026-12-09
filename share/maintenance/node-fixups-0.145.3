@@ -15,6 +15,10 @@
 #   log-acl  A named account's ACL entries on the log directory: the
 #            default entry (inherited by every new log, where it denies the
 #            account the file) and the entries already on the log files.
+#   lvm-filter  The host's LVM device filter, on a node whose VM disks it
+#            logs in itself: an allow-list of the devices that back the
+#            active volumes of the root filesystem's group, proven with LVM
+#            before the file is written, the initramfs copies refreshed.
 #
 # Safety model:
 #   - Refused per item, with evidence (the run continues with the rest).
@@ -25,10 +29,11 @@
 #   - A run without --dry-run shows the findings and asks before changing
 #     anything. --yes skips the question.
 #
-# Usage: sudo node-fixups-0.145.3 [--dry-run] [--yes] [--only <task>] [--acl-user <account>]
+# Usage: sudo node-fixups-0.145.3 [--dry-run] [--yes] [--only <task>]
+#                                   [--acl-user <account>]
 #   --dry-run          Report the findings; change nothing
 #   --yes              Apply without the interactive confirmation
-#   --only <task>      Run one task: locks, mirror or log-acl
+#   --only <task>      Run one task: locks, mirror, log-acl or lvm-filter
 #   --acl-user <acct>  The account the log-acl task is for
 #
 # share/ ships with every deployed version, so after the deploy this script
@@ -47,10 +52,12 @@ bashinit
 source_helper rootcheck
 
 usage() {
-    log_msg "INFO: Usage: node-fixups-0.145.3 [--dry-run] [--yes] [--only <task>] [--acl-user <account>]"
+    log_msg "INFO: Usage: node-fixups-0.145.3 [--dry-run] [--yes] [--only <task>]" \
+        "[--acl-user <account>]"
     log_msg "INFO:   --dry-run          Report the findings; change nothing"
     log_msg "INFO:   --yes              Apply without the interactive confirmation"
-    log_msg "INFO:   --only <task>      Run one task: locks, mirror or log-acl"
+    log_msg "INFO:   --only <task>      Run one task: locks, mirror, log-acl" \
+        " or lvm-filter"
     log_msg "INFO:   --acl-user <acct>  The account the log-acl task is for"
     exit "${1:-0}"
 }
@@ -79,9 +86,9 @@ parse_cli_args() {
 parse_cli_args "$@"
 
 case "$only" in
-    ""|locks|mirror|log-acl) ;;
+    ""|locks|mirror|log-acl|lvm-filter) ;;
     *)
-        log_msg "FATAL: Unknown task: $only (locks, mirror or log-acl)"
+        log_msg "FATAL: Unknown task: $only (locks, mirror, log-acl or lvm-filter)"
         usage 1
         ;;
 esac
@@ -106,7 +113,18 @@ fix_stop_interval="${NODE_FIXUPS_STOP_INTERVAL:-0.2}"
 # The service unit the installation guide documents (its guest-config
 # mirror setup block). <node> and <reader> are the guide's placeholders;
 # $$ is systemd's own escaping and stays as written.
-fix_exec_template="ExecStart=/bin/sh -c 'umask 027; src=/etc/pve/nodes/<node>/qemu-server; dst=/var/local/pve-guest-configs; stage=/var/local/pve-guest-configs.staging; mkdir -p \"\$\$dst\" \"\$\$stage\" && chown root:<reader> \"\$\$dst\" && chmod 750 \"\$\$dst\" && [ -d \"\$\$src\" ] && rm -f \"\$\$stage\"/*.conf && for f in \"\$\$src\"/*.conf; do [ -e \"\$\$f\" ] || continue; install -m 0640 -o root -g <reader> \"\$\$f\" \"\$\$stage/\" || exit 1; done && rm -f \"\$\$dst\"/*.conf && for f in \"\$\$stage\"/*.conf; do [ -e \"\$\$f\" ] || continue; mv \"\$\$f\" \"\$\$dst/\"; done'"
+# The line in pieces that each fit on a line of their own; the pieces are
+# joined with single spaces, so the template must hold no double space.
+_fix_exec_template_parts=(
+    "ExecStart=/bin/sh -c 'umask 027; src=/etc/pve/nodes/<node>/qemu-server;"
+    "dst=/var/local/pve-guest-configs; stage=/var/local/pve-guest-configs.staging; mkdir -p"
+    "\"\$\$dst\" \"\$\$stage\" && chown root:<reader> \"\$\$dst\" && chmod 750 \"\$\$dst\" &&"
+    "[ -d \"\$\$src\" ] && rm -f \"\$\$stage\"/*.conf && for f in \"\$\$src\"/*.conf; do [ -e"
+    "\"\$\$f\" ] || continue; install -m 0640 -o root -g <reader> \"\$\$f\" \"\$\$stage/\" ||"
+    "exit 1; done && rm -f \"\$\$dst\"/*.conf && for f in \"\$\$stage\"/*.conf; do [ -e"
+    "\"\$\$f\" ] || continue; mv \"\$\$f\" \"\$\$dst/\"; done'"
+)
+fix_exec_template="${_fix_exec_template_parts[*]}"
 
 # -----------------------------------------------------------------------------
 # Reporting
@@ -264,7 +282,9 @@ _mirror_plan() {
     [[ "$exec_line" =~ chown\ root:([A-Za-z0-9_.-]+)\  ]] && reader="${BASH_REMATCH[1]}"
     [[ "$exec_line" =~ -g\ ([A-Za-z0-9_.-]+)\  ]] && reader2="${BASH_REMATCH[1]}"
     if [[ -z "$exec_line" || -z "$node" || -z "$reader" || "$reader" != "$reader2" ]]; then
-        _refuse "mirror: $svc is not a unit this script can read with certainty (node, chown reader and -g reader must agree); update it by hand from the installation guide"
+        _refuse "mirror: $svc is not a unit this script can read with certainty" \
+            "(node, chown reader and -g reader must agree);" \
+            "update it by hand from the installation guide"
         return 0
     fi
     want="${fix_exec_template//<node>/$node}"
@@ -274,7 +294,8 @@ _mirror_plan() {
         return 0
     fi
     fix_mirror_new_exec="$want"
-    _note "mirror: would rewrite ExecStart in $svc (node $node, reader $reader); the installed line is:"
+    _note "mirror: would rewrite ExecStart in $svc (node $node, reader $reader);" \
+        "the installed line is:"
     _note "mirror:   $exec_line"
 }
 
@@ -284,12 +305,15 @@ _mirror_apply() {
     local svc="$fix_unit_dir/$fix_unit.service"
     local backup result=""
     backup="$svc.bak-$(date +%Y%m%d-%H%M%S)"
-    cp -p "$svc" "$backup" || { _fail "mirror: could not back up $svc; the unit is unchanged"; return 0; }
-    awk -v repl="$fix_mirror_new_exec" '/^ExecStart=/ { print repl; next } { print }' "$backup" > "$svc.node-fixups" \
+    cp -p "$svc" "$backup" \
+        || { _fail "mirror: could not back up $svc; the unit is unchanged"; return 0; }
+    awk -v repl="$fix_mirror_new_exec" '/^ExecStart=/ { print repl; next } { print }' \
+        "$backup" > "$svc.node-fixups" \
         && cat "$svc.node-fixups" > "$svc" && rm -f "$svc.node-fixups"
     if ! systemd-analyze verify "$svc"; then
         cp -p "$backup" "$svc"
-        _fail "mirror: the rewritten unit did not pass systemd-analyze verify; the previous unit is restored"
+        _fail "mirror: the rewritten unit did not pass systemd-analyze verify;" \
+            "the previous unit is restored"
         return 0
     fi
     if ! systemctl daemon-reload || ! systemctl start "$fix_unit.service"; then
@@ -300,7 +324,8 @@ _mirror_apply() {
     if [[ "$result" != "success" ]]; then
         cp -p "$backup" "$svc"
         systemctl daemon-reload
-        _fail "mirror: the rewritten unit failed its first run (Result=${result:-none}); the previous unit is restored"
+        _fail "mirror: the rewritten unit failed its first run (Result=${result:-none});" \
+            "the previous unit is restored"
         return 0
     fi
     _note "mirror: unit updated and run; the previous unit is kept at $backup"
@@ -361,7 +386,8 @@ _log_acl_changes() { ((${#_acl_dirs[@]} > 0 || ${#_acl_files[@]} > 0)); }
 _log_acl_apply() {
     local cur
     for cur in "${_acl_dirs[@]}"; do
-        setfacl -d -x "u:$acl_user" -- "$cur" || _fail "log-acl: could not remove the default entry from $cur"
+        setfacl -d -x "u:$acl_user" -- "$cur" \
+            || _fail "log-acl: could not remove the default entry from $cur"
     done
     for cur in "${_acl_files[@]}"; do
         setfacl -x "u:$acl_user" -- "$cur" || _fail "log-acl: could not remove the entry from $cur"
@@ -377,6 +403,317 @@ _log_acl_apply() {
 }
 
 # -----------------------------------------------------------------------------
+# lvm-filter: the host's LVM device filter
+# -----------------------------------------------------------------------------
+# A compute node logs in the LUNs it hands to its VMs, and its own LVM scan
+# then reads the volume groups inside those VMs' disks: "WARNING: VG name
+# <name> is used by VGs ..." at every kernel install, and a group that must
+# never be active on the host is within reach of an LVM command there. The
+# disks arrive under plain /dev/sd* names, side by side with any other
+# disk, so they cannot be rejected by name. The filter is therefore an
+# allow-list: the host's LVM scans only the devices that back the ACTIVE
+# logical volumes of the group holding the root filesystem. An active
+# volume is the host's own beyond doubt.
+#
+# Nothing is written until the candidate is proven on the node, with LVM
+# itself: the devices the filtered scan lists are exactly those devices,
+# the filtered scan prints no duplicate-group warning, and nothing the
+# filter would hide is active. The initramfs carries its own copy of
+# lvm.conf and root is a logical volume, so the images are rebuilt and
+# their copy read back before the task reports success; any failure
+# restores the previous file and rebuilds again. The reboot that proves
+# the boot path is the operator's: the task never reboots the node.
+fix_lvm_conf="${NODE_FIXUPS_LVM_CONF:-/etc/lvm/lvm.conf}"
+fix_boot_dir="${NODE_FIXUPS_BOOT_DIR:-/boot}"
+fix_mapper_dir="${NODE_FIXUPS_MAPPER_DIR:-/dev/mapper}"
+fix_sys_dir="${NODE_FIXUPS_SYS_DIR:-/sys}"
+
+declare -a _lvm_root_pvs=() _lvm_initrds=()
+_lvm_new_line=""
+# How many times the installed file sets global_filter: the apply step
+# replaces that line, or adds one to the devices section when there is none.
+_lvm_filter_count=0
+
+# Print the devices that back <name>'s table: one per linear segment.
+# A segment names its device as major:minor (resolved through sysfs, where
+# the number pair is a link to the device's own entry) or as a device file.
+# A segment of another kind (striped, mirrored) names its devices on lines
+# of its own; the word "unsupported" is printed for it instead.
+_lvm_backing_devices() {
+    local target device
+    while read -r _ _ _ target device _; do
+        [[ "$target" == "linear" ]] || { printf 'unsupported\n'; continue; }
+        if [[ "$device" == *:* ]]; then
+            device=$(readlink -f "$fix_sys_dir/dev/block/$device") || device=""
+            printf '/dev/%s\n' "${device##*/}"
+        else
+            printf '%s\n' "$device"
+        fi
+    done < <(dmsetup table "$1" 2>/dev/null)
+    return 0
+}
+
+# Print the uncommented global_filter setting of <file>, or nothing. Two
+# settings cannot be told apart, so the plan refuses on a second one.
+# Regex: ^[[:space:]]*global_filter[[:space:]]*=
+# Purpose: The start of the global_filter line of an lvm.conf, whatever
+#          its indentation; comment lines and other settings do not match.
+# Example: '    global_filter=["r|/dev/zd.*|"]' -> the whole line.
+_lvm_filter_lines() {
+    grep '^[[:space:]]*global_filter[[:space:]]*=' "$1" 2>/dev/null || true
+}
+
+# A refusal of this task: recorded like any other, and remembered so the
+# plan can drop the change the scan may have prepared before it.
+_lvm_refused=0
+_lvm_refuse() { _lvm_refused=1; _refuse "$@"; }
+
+_lvm_filter_plan() {
+    _lvm_new_line=""
+    _lvm_refused=0
+    _lvm_filter_scan
+    ((_lvm_refused == 0)) || _lvm_new_line=""
+}
+
+_lvm_filter_scan() {
+    local root_src vg lv dm pv filtered wide pv_name vg_name active=0 hidden=0
+    local body partial
+    local -a segments
+    # Not this task's node: the root filesystem is not a logical volume
+    # (or is a device-mapper device LVM does not own). Nothing is wrong.
+    root_src=$(findmnt -no SOURCE / 2>/dev/null) || root_src=""
+    case "$root_src" in
+        /dev/mapper/*-*) ;;
+        *)
+            _note "lvm-filter: the root filesystem is not on a logical volume;" \
+                "nothing to do here"
+            return
+            ;;
+    esac
+    [[ -r "$fix_lvm_conf" ]] || {
+        _lvm_refuse "lvm-filter: $fix_lvm_conf is not readable; the filter is left as it is"
+        return
+    }
+    # The device-mapper name is <group>-<volume>; the volume is the part
+    # after the last hyphen and the group the part before it. The group
+    # must be listed with a volume of that name: the device name alone
+    # cannot say where a hyphen in a name was doubled.
+    vg="${root_src#/dev/mapper/}"
+    lv="${vg##*-}"
+    vg="${vg%-*}"
+    if ! lvs --noheadings -o vg_name,lv_name 2>/dev/null \
+            | awk '{ print $1, $2 }' | grep -qxF -- "$vg $lv"; then
+        _note "lvm-filter: $root_src is not an LVM volume; nothing to do here"
+        return
+    fi
+
+    _lvm_root_pvs=()
+    for dm in "$fix_mapper_dir/$vg"-*; do
+        [[ -e "$dm" ]] || continue
+        mapfile -t segments < <(_lvm_backing_devices "${dm##*/}")
+        for pv in "${segments[@]}"; do
+            [[ -n "$pv" ]] || continue
+            if [[ "$pv" == unsupported ]]; then
+                _lvm_refuse "lvm-filter: ${dm##*/} is laid out in a way this script does not" \
+                    "read; the filter is left as it is"
+                return
+            fi
+            [[ " ${_lvm_root_pvs[*]:-} " == *" $pv "* ]] || _lvm_root_pvs+=("$pv")
+        done
+    done
+    if ((${#_lvm_root_pvs[@]} == 0)); then
+        _lvm_refuse "lvm-filter: no device backs the active volumes of $vg;" \
+            "the filter is left as it is"
+        return
+    fi
+    mapfile -t _lvm_root_pvs < <(sort -u <<< "${_lvm_root_pvs[*]}")
+
+    # What the filter would hide: every physical volume LVM now sees that
+    # is not one of those devices. The wide scan names the group each one
+    # belongs to, the groups inside VM disks included.
+    wide=$(pvs --noheadings -o pv_name,vg_name 2>/dev/null | tr -d '[]') || wide=""
+    while read -r pv_name vg_name _; do
+        [[ -n "$pv_name" ]] || continue
+        [[ " ${_lvm_root_pvs[*]} " == *" $pv_name "* ]] && continue
+        hidden=1
+        if [[ -z "$vg_name" ]]; then
+            _note "lvm-filter: would hide the unassigned physical volume $pv_name" \
+                "from the host's LVM"
+            continue
+        fi
+        [[ "$vg_name" != "$vg" ]] || vg_name="$vg (another group of that name)"
+        _note "lvm-filter: would hide the volume group $vg_name on $pv_name" \
+            "from the host's LVM"
+        # An active group has device-mapper volumes of its own name.
+        if compgen -G "$fix_mapper_dir/${vg_name%% *}-*" > /dev/null; then
+            active=1
+        fi
+    done <<< "$wide"
+    if (( ! hidden )); then
+        _note "lvm-filter: no volume group other than the root's is visible to the" \
+            "host's LVM; the filter is left as it is"
+        return
+    fi
+    if (( active )); then
+        _lvm_refuse "lvm-filter: a volume group the candidate filter hides is active on" \
+            "this host; the filter is left as it is"
+        return
+    fi
+
+    # The candidate: each of those devices is admitted, then every other
+    # device is rejected.
+    body="["
+    for pv in "${_lvm_root_pvs[@]}"; do
+        body+="\"a|^${pv}$|\","
+    done
+    body+='"r|.*|"]'
+    _lvm_new_line="    global_filter=$body"
+
+    # Proof 1: the filtered scan lists exactly the admitted devices.
+    filtered=$(pvs --noheadings -o pv_name --config "devices{global_filter=$body}" \
+        2>/dev/null | tr -d ' ' | sort -u) || filtered=""
+    if [[ "$filtered" != "$(sort -u <<< "${_lvm_root_pvs[*]}")" ]]; then
+        _lvm_refuse "lvm-filter: the candidate filter did not make LVM list exactly" \
+            "${_lvm_root_pvs[*]} (it listed: ${filtered:-nothing}); the filter is left as it is"
+        return
+    fi
+    # Proof 2: under the candidate, the root's group is whole. A volume
+    # with a device the filter hides would leave the group partial.
+    partial=$(vgs --noheadings -o vg_partial --config "devices{global_filter=$body}" \
+        "$vg" 2>/dev/null | tr -d ' ') || partial="partial"
+    if [[ -n "$partial" ]]; then
+        _lvm_refuse "lvm-filter: under the candidate filter the root's volume group $vg is" \
+            "partial; the filter is left as it is"
+        return
+    fi
+    # Proof 3: the filtered scan prints no duplicate-group warning.
+    # Regex: VG name .* is used by VGs
+    # Purpose: LVM's own warning that two visible volume groups share a
+    #          name; any such line means a guest's group is still scanned.
+    # Example: "WARNING: VG name pve is used by VGs pve pve" -> match.
+    if vgs --config "devices{global_filter=$body}" 2>&1 \
+            | grep -q 'VG name .* is used by VGs'; then
+        _lvm_refuse "lvm-filter: the candidate filter still leaves two volume groups of" \
+            "one name visible; the filter is left as it is"
+        return
+    fi
+
+    _lvm_filter_count=$(grep -c '^[[:space:]]*global_filter[[:space:]]*=' "$fix_lvm_conf" \
+        || true)
+    if (( _lvm_filter_count > 1 )); then
+        _lvm_refuse "lvm-filter: $fix_lvm_conf sets global_filter ${_lvm_filter_count} times;" \
+            "keep one setting by hand, then run this task again"
+        return
+    fi
+    if (( _lvm_filter_count == 1 )) \
+            && [[ "$(_lvm_filter_lines "$fix_lvm_conf")" == "$_lvm_new_line" ]]; then
+        _note "lvm-filter: $fix_lvm_conf already admits only ${_lvm_root_pvs[*]}"
+        _lvm_new_line=""
+        return
+    fi
+    # A file without the setting gets its line in the devices section, so
+    # that section must be there to receive it.
+    # Regex: ^[[:space:]]*devices[[:space:]]*\{
+    # Purpose: The line that opens the devices section of an lvm.conf.
+    # Example: "devices {" -> match; "devices {" indented -> match too.
+    if (( _lvm_filter_count == 0 )) \
+            && ! grep -q '^[[:space:]]*devices[[:space:]]*{' "$fix_lvm_conf"; then
+        _lvm_refuse "lvm-filter: $fix_lvm_conf has no global_filter setting and no devices" \
+            "section; add the setting by hand"
+        return
+    fi
+    _note "lvm-filter: would set global_filter in $fix_lvm_conf to admit only" \
+        "${_lvm_root_pvs[*]} and reject every other device"
+    _lvm_initrds=("$fix_boot_dir"/initrd.img-*)
+    if [[ ! -e "${_lvm_initrds[0]}" ]]; then
+        _lvm_initrds=()
+        _note "lvm-filter: no initramfs image under $fix_boot_dir; none to rebuild"
+    else
+        _note "lvm-filter: would rebuild ${#_lvm_initrds[@]} initramfs image(s) and read" \
+            "their copy of lvm.conf back"
+    fi
+}
+
+
+_lvm_filter_changes() { [[ -n "$_lvm_new_line" ]]; }
+
+# Put <backup> back as the configuration and rebuild the images once more.
+_lvm_filter_restore() {
+    cp -p "$1" "$fix_lvm_conf"
+    ((${#_lvm_initrds[@]} == 0)) || update-initramfs -u -k all > /dev/null 2>&1 || true
+}
+
+_lvm_filter_apply() {
+    local backup tmp initrd dir copy line
+    backup="${fix_lvm_conf}.bak-$(date +%Y%m%d)"
+    cp -p "$fix_lvm_conf" "$backup" || {
+        _fail "lvm-filter: could not back up $fix_lvm_conf; the file is unchanged"
+        return
+    }
+    # Regex: ^[[:space:]]*global_filter[[:space:]]*=
+    # Purpose: Replace the global_filter line of lvm.conf, and only that
+    #          line; every other line is printed as it was.
+    tmp=$(mktemp "${fix_lvm_conf}.node-fixups.XXXXXX") || {
+        _fail "lvm-filter: could not write beside $fix_lvm_conf; the file is unchanged"
+        return
+    }
+    # With no setting in the file the line goes right after the one that
+    # opens the devices section (see the regex above).
+    awk -v repl="$_lvm_new_line" -v count="$_lvm_filter_count" -f /dev/stdin "$fix_lvm_conf" \
+        > "$tmp" <<'AWK'
+        /^[[:space:]]*global_filter[[:space:]]*=/ { print repl; next }
+        count == "0" && /^[[:space:]]*devices[[:space:]]*\{/ && !added {
+            print
+            print repl
+            added = 1
+            next
+        }
+        { print }
+AWK
+    chmod --reference="$fix_lvm_conf" "$tmp"
+    chown --reference="$fix_lvm_conf" "$tmp"
+    mv "$tmp" "$fix_lvm_conf"
+    if ! lvmconfig --type full --validate > /dev/null 2>&1; then
+        _lvm_filter_restore "$backup"
+        _fail "lvm-filter: LVM refused the rewritten $fix_lvm_conf; the previous file" \
+            "is restored"
+        return
+    fi
+    if ((${#_lvm_initrds[@]})) && ! update-initramfs -u -k all > /dev/null 2>&1; then
+        _lvm_filter_restore "$backup"
+        _fail "lvm-filter: the initramfs images could not be rebuilt; the previous" \
+            "$fix_lvm_conf is restored and the images are rebuilt from it"
+        return
+    fi
+    for initrd in "${_lvm_initrds[@]}"; do
+        dir=$(mktemp -d "${TMPDIR:-/tmp}/node-fixups-initrd.XXXXXX") || dir=""
+        if [[ -z "$dir" ]] || ! unmkinitramfs "$initrd" "$dir" 2>/dev/null; then
+            [[ -n "$dir" ]] && rm -rf "$dir"
+            _lvm_filter_restore "$backup"
+            _fail "lvm-filter: $initrd could not be read back; the previous" \
+                "$fix_lvm_conf is restored and the images are rebuilt from it"
+            return
+        fi
+        copy=$(find "$dir" -path '*/etc/lvm/lvm.conf' -print -quit)
+        line=""
+        [[ -n "$copy" ]] && line=$(_lvm_filter_lines "$copy")
+        rm -rf "$dir"
+        if [[ "$line" != "$_lvm_new_line" ]]; then
+            _lvm_filter_restore "$backup"
+            _fail "lvm-filter: the copy of lvm.conf inside $initrd was not refreshed;" \
+                "the previous $fix_lvm_conf is restored and the images are rebuilt from it"
+            return
+        fi
+    done
+    _note "lvm-filter: global_filter now admits only ${_lvm_root_pvs[*]}; the" \
+        "previous file is kept as $backup"
+    ((${#_lvm_initrds[@]} == 0)) \
+        || _note "lvm-filter: ${#_lvm_initrds[@]} initramfs image(s) rebuilt; each" \
+        "holds the new setting"
+    _note "lvm-filter: reboot in a window to prove the boot path with the new filter"
+}
+
+# -----------------------------------------------------------------------------
 # Main
 # -----------------------------------------------------------------------------
 # The function-name form of a task: log-acl -> log_acl.
@@ -384,7 +721,7 @@ task_function() { printf '%s' "${1//-/_}"; }
 
 declare -a _run_tasks=()
 if [[ -z "$only" ]]; then
-    _run_tasks=(locks mirror log-acl)
+    _run_tasks=(locks mirror log-acl lvm-filter)
 else
     _run_tasks=("$only")
 fi

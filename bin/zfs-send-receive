@@ -544,7 +544,7 @@ function send-receive {
                         log_msg "INFO: Skipping $fs (rollback declined)."
                         return 1
                     fi
-                    echo "Please enter 'y' or 'n'."
+                    log_msg "WARN: Please enter 'y' or 'n'."
                 done
             fi
             if [[ $do_rollback = 'Y' ]]; then
@@ -790,8 +790,8 @@ function send-receive {
                                         log_msg "WARN: No interactive input — skipping $fs" \
                                             "(resume token error)"
                                         zfslock_release "$lock_source"
-                            zfslock_release "$lock_dest"
-                            continue 2
+                                        zfslock_release "$lock_dest"
+                                        continue 2
                                     fi
                                     continue
                                 fi
@@ -811,7 +811,7 @@ function send-receive {
                                     zfslock_release "$lock_dest"
                                     exit 8
                                 fi
-                                echo "Please enter A, S, or Q."
+                                log_msg "WARN: Please enter A, S, or Q."
                             done
                         fi
                     fi

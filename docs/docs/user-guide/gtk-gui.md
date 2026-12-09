@@ -1209,11 +1209,11 @@ The editor table has four columns:
   exceeds this count, older snapshots become candidates for deletion.
 - **Min Age** — minimum age in **days** before a snapshot in this bucket can be
   pruned. A snapshot younger than this is protected even if the bucket is over
-  its Retain Count. Setting Min Age > 0 while Retain Count is 0 has no effect;
-  the status line warns you when this happens.
+  its Retain Count. The age applies when Retain Count is 0 as well: no snapshot
+  of that bucket is kept by count, and each one is pruned only once it is this
+  old.
 
-The status line below the table turns **orange** when there are unsaved changes
-or when a Min Age is set on a bucket whose Retain Count is 0.
+The status line below the table turns **orange** when there are unsaved changes.
 
 ### Policy actions
 
@@ -2113,7 +2113,8 @@ refused rate leaves the setting as it was and explains the reason in an
 error dialog.
 
 Right-click a cell for **Copy** (that cell) or **Copy row** (the row's
-visible cells, tab-separated).
+visible cells, tab-separated). The copied text is plain text: formatting
+shown in a cell, such as color or bold, is not part of it.
 
 Select an enclosure and click **Set Max I/O Rate…** to give it a name and a
 rate cap in one dialog. The rate field accepts the pacer grammar — digits

@@ -78,7 +78,7 @@ from feature_config import (
     pool_name_from_endpoint,
     remove_snapfile,
 )
-from input_channel import ACK_REASON_UNANSWERED, REQ, parse_marker
+from input_channel import ACK_REASON_UNANSWERED, LINE_END_RE, REQ, parse_marker
 from logging_config import get_log_hostname, log_msg, session_log_context
 from notifications import notify_run_finished
 from offsite_runner import build_offsite_step_command, detect_offsite_pool, detect_offsite_pools
@@ -150,13 +150,6 @@ _lock_caller = None
 # SIGKILL has followed.  _read_step_output watches the step from there.
 _cancel_at = None
 _kill_sent = False
-
-# Regex: \r\n|\r|\n
-# Purpose: Split step output into lines at any terminator, so each pv
-#          carriage-return update is one line, as text-mode iteration had it.
-# Group: none
-# Example: "a\r\nb\rc" -> ["a", "b", "c"]
-_LINE_END_RE = re.compile(r"\r\n|\r|\n")
 
 
 def _handle_cancel_signal(signum, frame):
@@ -257,7 +250,7 @@ def _read_step_output(process, step, session_log_file):
                 break
             if not data:
                 break
-            lines = _LINE_END_RE.split(pending + decoder.decode(data))
+            lines = LINE_END_RE.split(pending + decoder.decode(data))
             pending = lines.pop()
             for line in lines:
                 emit(line)

@@ -34,7 +34,9 @@ Each bucket in a retention policy has two parameters:
   not mean snapshots are deleted after 65 days; it means they cannot be deleted
   until they are at least 65 days old. A snapshot older than `minage` is still
   kept if it is within the `retain` count (or is the most recent snapshot and
-  `retain > 0`).
+  `retain > 0`). With `retain=0` no snapshot is kept by count, and `minage`
+  still applies: each snapshot of the bucket is deleted only once it is that
+  old.
 
 For example, an offsite (`s`) bucket configured as `retain=4 minage=65` keeps
 up to four offsite snapshots and never deletes any of them until it is at

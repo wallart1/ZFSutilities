@@ -168,7 +168,8 @@ if [[ $step4 = 'Y' ]]; then
     destfs="$onlineoffsitepool"
     # shellcheck disable=SC2034
     # Intentionally set for sourced zfs-send-receive helper.
-    includes=('threeamigos/proxmox' 'threeamigos/zfsutilities-manifests' 'NVME1/proxmox' 'NVME1/zfsutilities-manifests')
+    includes=('threeamigos/proxmox' 'threeamigos/zfsutilities-manifests' \
+        'NVME1/proxmox' 'NVME1/zfsutilities-manifests')
     # shellcheck disable=SC2034
     excludes=()
     # shellcheck disable=SC2034

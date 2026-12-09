@@ -124,17 +124,17 @@ function _zfshold_resolve {
 
     if _zfslock_is_interactive; then
         local _f
+        # Every line of the prompt is an operator message, so it goes through
+        # log_msg like the lock manager's conflict menu does in the engines.
         echo ""
-        echo "STALL: A hold on '$_snap' has not completed after ${_waited}s."
-        echo "  Tag: $_tag"
+        log_msg "WARN: A hold on '$_snap' has not completed after ${_waited}s."
+        log_msg "INFO:   Hold tag: $_tag"
         for _f in "${_findings[@]}"; do
-            echo "  $_f"
+            log_msg "INFO:   $_f"
         done
-        echo ""
-        echo "Options:"
-        echo "  [W] Wait and keep checking (checks every $_interval seconds)"
-        echo "  [S] Stop waiting for this hold and continue"
-        echo "  [A] Abort entire operation"
+        log_msg "INFO: Options:" "\t[W] Wait and keep checking (checks every $_interval seconds)" \
+            "\t[S] Stop waiting for this hold and continue" \
+            "\t[A] Abort entire operation"
         # An unrecognized answer asks again, as the lock manager's prompt
         # does; an unanswered one (EOF) reads as Enter, which waits.
         local _choice=""
@@ -154,11 +154,11 @@ function _zfshold_resolve {
                     break
                     ;;
                 *)
-                    echo "Invalid choice. Please enter W, S or A."
+                    log_msg "WARN: Invalid choice. Please enter W, S or A."
                     ;;
             esac
         done
-        echo "Waiting for the hold; checking every $_interval seconds." \
+        log_msg "INFO: Waiting for the hold; checking every $_interval seconds." \
             "Press Ctrl+C to stop waiting."
         REPLY="$_interval"
         return 0

@@ -333,8 +333,7 @@ _zfslock_remote_spawn() {
     exec {feed_fd}< <(tail --pid="$$" -f /dev/null)
     _zfslock_remote_feed_pid=$!
     _zfslock_remote_session_fd="$feed_fd"
-    _zfslock_remote_exec_mode="exec" \
-        _zfslock_remote_exec "$host" "$remote_cmd" > "$outfile" 2>/dev/null &
+    _zfslock_remote_exec "$host" "$remote_cmd" > "$outfile" 2>/dev/null &
     _zfslock_remote_ssh_pid=$!
     # Only the session keeps the pipe: this shell, and every child it
     # starts later, drops its copy, so nothing else can hold the lock open.

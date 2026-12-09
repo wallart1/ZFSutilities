@@ -118,16 +118,18 @@ def validate_dest_mount_chain(dest):
     that is not mounted while children are mounted beneath it gets a
     message pointing at Repair Mount Order instead of "mount it": mounting
     it would be what covers the children. That message names a repair the
-    Dashboard offers only for a dataset ZFS can mount; one with
-    ``canmount=off`` keeps the plain refusal, and one whose ``canmount``
-    cannot be read is refused without asking for the mount.
+    Dashboard offers only for a dataset ZFS can mount; one whose
+    ``canmount`` cannot be read is refused without asking for the mount.
+    A dataset with ``canmount=off`` is never mounted and never refused: it
+    can cover nothing, so the destination lands on the dataset mounted
+    beneath it or on the one above it.
 
     Returns a tuple ``(ok, message, base_mountpoint)``. When *ok* is False,
     *message* names the offending dataset and the reason. *base_mountpoint*
-    is the deepest dataset mountpoint lying on the path (None when the
-    destination is not on any ZFS filesystem, in which case the chain is
-    unfenced and *ok* is True). A failing ``zfs list`` refuses the chain:
-    an unverifiable destination must not be written to.
+    is the mountpoint of the deepest MOUNTED dataset lying on the path
+    (None when the destination is not on any ZFS filesystem, in which case
+    the chain is unfenced and *ok* is True). A failing ``zfs list`` refuses
+    the chain: an unverifiable destination must not be written to.
     """
     if not dest or not dest.strip():
         return False, "destination path is empty", None
@@ -138,18 +140,24 @@ def validate_dest_mount_chain(dest):
 
     chain = _covering_datasets(abs_path, rows)
 
+    base = None
     for name, mountpoint, mounted in chain:
         if mounted != "yes":
             # Children already mounted beneath it rule out mounting it here:
             # the mount would cover them (see find_unmounted_parents). The
             # Dashboard repairs that only for a dataset ZFS can mount, so
-            # the pointer is given only then. "" is a canmount that could not
-            # be read: whether ZFS can mount the dataset is then unknown, so
-            # the message says what was seen and what to check — never "mount
-            # it".
+            # the pointer is given only then.
             children = mounted_beneath(mountpoint, rows=rows, reachable_only=True)
-            canmount = _zfs_get_property(name, "canmount") if children else None
-            if canmount not in (None, "off"):
+            # ZFS never mounts a dataset with canmount=off, so it covers
+            # nothing: a destination under its mountpoint lands on the
+            # dataset mounted beneath it, or on the one above it. "" is a
+            # canmount that could not be read: whether ZFS can mount the
+            # dataset is then unknown, so the message says what was seen
+            # and what to check — never "mount it".
+            canmount = _zfs_get_property(name, "canmount")
+            if canmount == "off":
+                continue
+            if children:
                 described = describe_mounted_children(children)
                 message = (
                     f"dataset {name} is not mounted while {described.subject} "
@@ -185,7 +193,8 @@ def validate_dest_mount_chain(dest):
                 ),
                 None,
             )
-    base = chain[0][1] if chain else None
+        if base is None:
+            base = mountpoint
     return True, "", base
 
 

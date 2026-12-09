@@ -1317,11 +1317,19 @@ class TestPageAttention(unittest.TestCase):
         gui_helpers.set_page_tab_attention(_PlainApp(), "pools", "dirty", True)  # no crash
 
 
+class MarkupParseError(Exception):
+    """Stands in for the error GTK raises from an invalid markup string."""
+
+
 class TestAppendTreeviewCopyItems(unittest.TestCase):
     """The right-click Copy menu copies the cells the table shows."""
 
-    def _menu(self, row, titles, hit, offset):
-        """Build the menu for row *row* under the clicked column; (labels, copied)."""
+    def _menu(self, row, titles, hit, offset, parse_markup=None):
+        """Build the menu for row *row* under the clicked column; (labels, copied).
+
+        *parse_markup* stands in for the real Pango parser (and the error GTK
+        raises from it) when a cell holds markup; the mock toolkit has neither.
+        """
         gui_helpers = _import_gui_helpers()
         model = MagicMock()
         model.get_iter.return_value = 0
@@ -1333,10 +1341,13 @@ class TestAppendTreeviewCopyItems(unittest.TestCase):
         view.get_model.return_value = model
         menu = MagicMock()
 
+        parser = patch.multiple(gui_helpers.Pango, parse_markup=parse_markup or MagicMock())
+        error = patch.object(gui_helpers.GLib, "Error", MarkupParseError)
         # mock_gtk hands out ONE shared MenuItem: clear its history and read
         # the labels off the constructor calls, the callbacks off the instance.
         gui_helpers.Gtk.MenuItem.reset_mock()
-        gui_helpers.append_treeview_copy_items(menu, view, (0, columns[hit]), offset=offset)
+        with parser, error:
+            gui_helpers.append_treeview_copy_items(menu, view, (0, columns[hit]), offset=offset)
         labels = [c.kwargs["label"] for c in gui_helpers.Gtk.MenuItem.call_args_list]
         callbacks = [
             c.args[1] for c in gui_helpers.Gtk.MenuItem.return_value.connect.call_args_list
@@ -1374,6 +1385,44 @@ class TestAppendTreeviewCopyItems(unittest.TestCase):
         labels, copied = self._menu(["tank", "ONLINE"], ["Pool", "State"], hit=0, offset=0)
         self.assertEqual(labels, ["Copy: tank", "Copy row"])
         self.assertEqual(copied, ["tank", "tank\tONLINE"])
+
+    def test_trailing_hidden_columns_are_not_copied(self):
+        """The Dashboard's Tasks table: state, key and log columns follow the shown ones."""
+        #                  time    type      name         status  state       key  log  done-key
+        labels, copied = self._menu(
+            ["10:00", "backup", "tank/vm-101", "done", "completed", "k", "/l", "ck"],
+            ["Date / Time", "Type", "Name", "Status"],
+            hit=3,
+            offset=0,
+        )
+        self.assertEqual(labels, ["Copy: done", "Copy row"])
+        self.assertEqual(copied, ["done", "10:00\tbackup\ttank/vm-101\tdone"])
+
+    def test_markup_cell_copies_as_its_text(self):
+        """A cell given Pango markup displays the text between its tags."""
+        parsed = (True, None, "Completed", "")
+        labels, copied = self._menu(
+            ["<b>Completed</b>", "<b>Completed</b>"],
+            ["Status"],
+            hit=0,
+            offset=0,
+            parse_markup=MagicMock(return_value=parsed),
+        )
+        self.assertEqual(labels, ["Copy: Completed", "Copy row"])
+        self.assertEqual(copied, ["Completed", "Completed"])
+
+    def test_plain_text_holding_a_bracket_is_copied_unchanged(self):
+        """Text that merely contains a `<` is no markup and is left alone."""
+
+        labels, copied = self._menu(
+            ["a < b", "a < b"],
+            ["Value"],
+            hit=0,
+            offset=0,
+            parse_markup=MagicMock(side_effect=MarkupParseError("no markup")),
+        )
+        self.assertEqual(labels, ["Copy: a < b", "Copy row"])
+        self.assertEqual(copied, ["a < b", "a < b"])
 
     def test_enable_treeview_copy_hands_the_offset_to_the_menu(self):
         """enable_treeview_copy(offset=...) reaches the menu builder on right-click."""

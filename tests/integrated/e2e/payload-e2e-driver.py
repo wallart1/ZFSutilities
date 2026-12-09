@@ -71,6 +71,13 @@ def main(argv=None):
             file=sys.stderr,
         )
         return 2
+    # The payloads open with `source ~/bashinit`: a link serving another
+    # checkout's helpers would give this tree's scripts those functions.
+    try:
+        e2e.ensure_bashinit()
+    except e2e.BashinitMismatch as exc:
+        print(f"FATAL: {exc}", file=sys.stderr)
+        return 2
 
     def executor_for(engine):
         # "runner": the GUI's own BackupRunner, for the cancel scenarios.

@@ -256,8 +256,8 @@ held.
   pool, or the `scan:` line of `zpool status`. With neither found, the finding
   is the hold process itself: its state and kernel wait channel.
 - **Interactive** (same test as a lock conflict; the GUI's job runner
-  qualifies). A `STALL:` block shows the snapshot, the tag, the elapsed time,
-  and each finding. The choice is `W` (wait and keep checking), `S` (stop
+  qualifies). A `WARN` names the snapshot and the elapsed time, and the lines
+  under it give the tag and each finding, all through `log_msg`. The choice is `W` (wait and keep checking), `S` (stop
   waiting for this hold; the call returns 1), or `A` (abort the operation).
   An answer that is none of the three is refused, and the question is asked
   again. There is no retry-now and no force-release: neither applies to a
@@ -270,14 +270,13 @@ held.
   `0`, the abort comes at once.
 
 ```
-STALL: A hold on 'fivebays/NVME1@dailybackup-2026-12-05' has not completed after 60s.
-  Tag: offsite-dest
-  Transfer: zfs receive -u -s fivebays/NVME1 (PID 12345)
-
-Options:
-  [W] Wait and keep checking (checks every 30 seconds)
-  [S] Stop waiting for this hold and continue
-  [A] Abort entire operation
+WARN: A hold on 'fivebays/NVME1@dailybackup-2026-12-05' has not completed after 60s.
+INFO:   Hold tag: offsite-dest
+INFO:   Transfer: zfs receive -u -s fivebays/NVME1 (PID 12345)
+INFO: Options:
+    [W] Wait and keep checking (checks every 30 seconds)
+    [S] Stop waiting for this hold and continue
+    [A] Abort entire operation
 
 Choice [W/S/A]:
 ```

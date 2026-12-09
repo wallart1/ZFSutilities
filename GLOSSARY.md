@@ -296,6 +296,18 @@ where a second job could slip in — a restore destroying the destination
 another restore is preparing. A weaker request never weakens the held
 lock.
 
+## device filter
+
+The setting `global_filter` in LVM's configuration file
+(`/etc/lvm/lvm.conf`). It tells LVM which disk devices it may read, so it
+never scans the others. On a compute node the VM disks arrive as block
+devices too, and each VM holds volume groups of its own; without a
+filter the host's LVM reads those as well and warns about groups that
+carry the same name as the host's. An allow-list filter (the kind the
+`lvm-filter` task of `node-fixups-0.145.3` writes) names the few
+devices that back the host's own root volume group and rejects every
+other device.
+
 ## deferred destruction
 
 `zfs destroy -d`: marks a held snapshot for deletion instead of
@@ -576,6 +588,16 @@ way that existing surface does" — the named page is the reference
 implementation. House style now uses the word sparingly in agent
 reports (name the pattern plainly instead), but the developer docs
 still use it freely.
+
+## initramfs
+
+The small file system Linux loads at boot, before the real root
+filesystem is mounted. It holds the drivers and tools the boot needs
+to find and mount the root. When the root filesystem is on an LVM
+logical volume, the initramfs carries its own copy of LVM's
+configuration file, so a change to `/etc/lvm/lvm.conf` takes effect at
+boot only after the initramfs images are rebuilt
+(`update-initramfs -u -k all`).
 
 ## idle bound
 

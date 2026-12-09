@@ -984,7 +984,8 @@ def on_datasets_sever_clone(app):
             holders = zlm.conflicting_lock_holders(ds_name, "w")
             detail = f" ({zlm.format_lock_holders(holders)})" if holders else ""
             log_msg(
-                f"WARN: cannot sever clone {ds_name}: dataset is locked by another operation{detail}"
+                f"WARN: cannot sever clone {ds_name}: dataset is locked by another "
+                f"operation{detail}"
             )
             return
 

@@ -497,7 +497,10 @@ def create_disks_page(app):
             COL_D_SMART,
             "SMART",
             60,
-            "SMART overall-health verdict, or '-' when unavailable. Physical devices only — partitions show a blank cell.",
+            (
+                "SMART overall-health verdict, or '-' when unavailable. Physical devices only — "
+                "partitions show a blank cell."
+            ),
         ),
         (
             COL_D_HEALTH,

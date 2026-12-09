@@ -126,6 +126,10 @@ def _normalize_caller(value: str | None) -> str:
     if not value:
         return ""
     value = value.replace("\\", "").replace('"', "'")
+    # Regex: [\x00-\x1f\x7f]
+    # Purpose: Match every ASCII control character (the C0 range and DEL),
+    #          each of which becomes one space; no other character matches.
+    # Example: "a\tb\nc\x7f" -> "a b c "
     value = re.sub(r"[\x00-\x1f\x7f]", " ", value)
     value = " ".join(value.split())
     encoded = value.encode("utf-8")[:_CALLER_MAX_BYTES]

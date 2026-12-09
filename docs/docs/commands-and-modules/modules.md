@@ -1701,7 +1701,8 @@ it. A fast hold costs no extra time. When one hold has not completed after
 and resolves the wait by the lock manager's own rules
 ([Slow holds](../developer-guide/lock-manager.md#slow-holds)):
 
-- Interactive: a `STALL:` prompt offers wait, skip this hold, or abort.
+- Interactive: a `WARN` names the stalled hold and an `INFO: Options:` block
+  offers wait, skip this hold, or abort.
 - Non-interactive: the helper waits up to `ZFSLOCK_HEADLESS_WAIT_SECONDS`
   and then aborts the call.
 

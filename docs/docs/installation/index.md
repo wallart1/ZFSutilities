@@ -376,9 +376,9 @@ The versioned deployment model is described in the
 ### Node follow-up tasks after activating 0.145.3
 
 The 0.145.3 release replaced the two-node lock transport and, during
-its development, brought two pieces of node state to light that the
+its development, brought three pieces of node state to light that the
 release does not set itself. One script shipped with the version checks a
-node for all three and repairs what it finds. Run it on each node after
+node for all four tasks below and repairs what it finds. Run it on each node after
 `switch-version`, first as a dry run:
 
 ```bash
@@ -399,10 +399,11 @@ sudo /usr/local/lib/zfsutilities/current/share/maintenance/node-fixups-0.145.3 -
 | `locks` | Both nodes | Lock-holder processes left behind by the earlier lock transport: a holder agent whose SSH session is gone, a lock feeder or SSH client whose job is gone. It then removes the locks of dead holders (`zfslockctl cleanup`). A process whose job is alive is never touched. |
 | `mirror` | A node with the guest-config mirror | A `pve-guest-config-mirror.service` that predates the unit documented above, which builds each copy in a staging directory. The script rewrites only the `ExecStart` line, and reads the node and the reader account from the installed unit files. |
 | `log-acl` | Any node | The ACL entries of one account under the log directory: the default entry, which every new log inherits and which denies the account the file, and the entries already on the log files. An entry on a directory itself is left alone. |
+| `lvm-filter` | A node whose root filesystem is on a logical volume | The LVM device filter in `/etc/lvm/lvm.conf`, set to an allow-list: the devices that back the active volumes of the root filesystem's group are admitted and every other device is rejected, so the host's LVM no longer scans the volume groups inside VM disks. The initramfs copies of the file are refreshed. On any other node the task reports nothing to do. |
 
 - `<account>` is the non-root account the log entries belong to; the
   `log-acl` task refuses to run without it.
-- `--only <task>` runs one of the three.
+- `--only <task>` runs one of the four.
 - Each task is refused on its own, with the reason, and the others still
   run. The script exits `1` when anything was refused or failed; the
   refused and failed items are the `WARN` and `ERROR` lines.
@@ -413,6 +414,19 @@ sudo /usr/local/lib/zfsutilities/current/share/maintenance/node-fixups-0.145.3 -
   it, as `pve-guest-config-mirror.service.bak-<date>`.
 - The `locks` task is for holders left by 0.145.2 and earlier. From
   0.145.3 on, a forwarded lock cannot outlive the job that took it.
+- The `lvm-filter` task proves its candidate filter with LVM before it
+  writes anything: with the filter in force, the scan lists exactly the
+  root's devices, the root's group stays whole and no duplicate-group
+  warning remains. It refuses, and leaves the file as it is, when a
+  volume group the filter would hide is active on the host, when the
+  root volume is laid out in a way it does not read, or when the file
+  sets the filter more than once.
+- A filter that LVM refuses, a failed image rebuild or an image whose
+  copy of the file was not refreshed restores the previous
+  `lvm.conf` and rebuilds the images from it. The previous file is
+  kept beside the new one, as `lvm.conf.bak-<date>`.
+- The `lvm-filter` task does not reboot. Reboot the node in a window
+  afterwards, so the boot path is proven with the new filter.
 
 ## Switching Modes
 

@@ -160,6 +160,10 @@ class E2EError(AssertionError):
     """Scenario assertion failure; the message is the report line."""
 
 
+class BashinitMismatch(RuntimeError):
+    """`~/bashinit` does not serve this checkout's helper functions."""
+
+
 # ---------------------------------------------------------------------------
 # Process helpers (thin subprocess wrappers, always captured)
 # ---------------------------------------------------------------------------
@@ -564,10 +568,22 @@ class PtyExecutor:
 
     @staticmethod
     def ensure_bashinit():
-        """The GUI payloads open with `source ~/bashinit`; make sure it exists."""
+        """The GUI payloads open with `source ~/bashinit`; make sure it exists
+        and serves this checkout's helpers.
+
+        A missing link is created here. One whose file is not this checkout's
+        ``bin/bashinit`` raises `BashinitMismatch` instead of running: the
+        payload would run this checkout's scripts with another checkout's
+        helper functions, and its verdict would belong to neither tree.
+        """
         link = os.path.expanduser("~/bashinit")
-        if not os.path.exists(link):
-            os.symlink(os.path.join(BIN_DIR, "bashinit"), link)
+        here = os.path.join(BIN_DIR, "bashinit")
+        if not os.path.lexists(link):
+            os.symlink(here, link)
+            return
+        problem = bashinit_link_problem(link, here)
+        if problem:
+            raise BashinitMismatch(problem)
 
     def _child_env(self, msg_level=None):
         env = os.environ.copy()
@@ -911,6 +927,42 @@ class RunnerExecutor:
 
 def ensure_bashinit():
     PtyExecutor.ensure_bashinit()
+
+
+def bashinit_link_problem(link=None, here=None):
+    """Return why `~/bashinit` cannot serve this checkout's helpers, or None.
+
+    The link is compared with this checkout's ``bin/bashinit`` by content,
+    not by the name it points at: an installed copy of the same file serves
+    a payload as well as the checkout does (the ITF guest runs one).
+    """
+    link = link or os.path.expanduser("~/bashinit")
+    here = here or os.path.join(BIN_DIR, "bashinit")
+    try:
+        with open(link, "rb") as link_file, open(here, "rb") as here_file:
+            served = link_file.read()
+            expected = here_file.read()
+    except OSError as exc:
+        return f"~/bashinit cannot be compared with {here}: {exc}"
+    if served == expected:
+        return None
+    return (
+        f"~/bashinit serves {os.path.realpath(link)}, which differs from this "
+        f"checkout's {here}; point the link at this checkout's bin/bashinit"
+    )
+
+
+def payload_skip_reason():
+    """Return why the payload scenarios cannot be trusted here, else None.
+
+    They need root and the three test pools, and their payloads open with
+    ``source ~/bashinit``: when that link serves another checkout's helpers,
+    a run mixes two trees and its verdict belongs to neither, so the suite
+    is skipped rather than run.
+    """
+    if not read_capable():
+        return "needs root + zfstest1/2/3 online (dev container or sudo)"
+    return bashinit_link_problem()
 
 
 def offsite_variables(**overrides):

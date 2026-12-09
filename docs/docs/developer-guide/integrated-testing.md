@@ -372,7 +372,13 @@ instead of hand smoke tests. The scenarios live once in
 - **ITF guest** (journey `j11-payload-e2e`): a template clone with the
   j04 pool recipe and the current git working tree, running
   `tests/integrated/e2e/payload-e2e-driver.py` — the same matrix,
-  executed as real root in a disposable guest.  The journey runs on the
+  executed as real root in a disposable guest.  The guest's `~/bashinit`
+  must be a link to the tree under test (`bin/bashinit`): the driver
+  refuses, naming both trees, when the link serves another checkout, so
+  the journey re-links it before the matrix runs.  After the matrix the
+  journey also runs the real-pool integration suite
+  (`tests/integration/test-zfs-send-receive-pools`) in the guest; its
+  log is kept as `guest-pools-suite.log`.  The journey runs on the
   storage baseline only: every payload step reads the installed product's
   `node.conf`, and the other baseline templates carry no install.  A
   `--template` value that names one of them is refused by name before

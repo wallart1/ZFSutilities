@@ -62,6 +62,12 @@ def executor_for(engine):
     return BackupRunnerExecutor(label="Backup")
 
 
+# Evaluated at import: when the home-folder link serves another checkout's
+# helper functions, the reason names both trees.
+_PAYLOAD_SKIP_REASON = e2e.payload_skip_reason()
+_BASHINIT_PROBLEM = e2e.bashinit_link_problem()
+
+
 class TestNoPoolScenarios:
     """Pool-free scenarios (rsync wrapper): run anywhere GLib is present."""
 
@@ -71,6 +77,10 @@ class TestNoPoolScenarios:
         e2e.pin_payload_env(monkeypatch, tmp_path)
         yield
 
+    @pytest.mark.skipif(
+        _BASHINIT_PROBLEM is not None,
+        reason=_BASHINIT_PROBLEM or "payloads open with this checkout's bashinit",
+    )
     @pytest.mark.parametrize("name,fn,level,engine", NO_POOL_SCENARIOS)
     def test_scenario(self, name, fn, level, engine):
         registry = e2e.DatasetRegistry()
@@ -78,8 +88,8 @@ class TestNoPoolScenarios:
 
 
 @pytest.mark.skipif(
-    not e2e.read_capable(),
-    reason="needs root + zfstest1/2/3 online (dev container or sudo)",
+    _PAYLOAD_SKIP_REASON is not None,
+    reason=_PAYLOAD_SKIP_REASON or "payload scenarios can run here",
 )
 class TestBackupPayloadScenarios:
     @pytest.fixture(autouse=True)

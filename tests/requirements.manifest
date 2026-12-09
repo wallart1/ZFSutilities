@@ -10,6 +10,7 @@ gi tests/python/test_datasets_tree.py
 gi tests/python/test_alignment_realized.py
 gi tests/python/test_backup_realized.py
 gi tests/python/test_ctrl_click_realized.py
+gi tests/python/test_copy_row_realized.py
 gi tests/python/test_modal_sheet_realized.py
 gi tests/python/test_run_now_input_realized.py
 gi tests/python/test_datasets_banner_realized.py

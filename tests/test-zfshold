@@ -476,11 +476,16 @@ test_interactive_wait_then_the_hold_lands() {
     out=$(cat "$_mock_holds_file.out")
     local failed=0
     [[ $rc -eq 0 ]] || { failed=1; echo "    rc=$rc"; }
-    [[ "$out" == *"STALL: A hold on 'tank/data@snap1' has not completed after"* ]] \
-        || { failed=1; echo "    no STALL block; output: $out"; }
+    # The prompt's messages go through log_msg, so the test log holds them;
+    # the question itself is printed by the ask.
+    local log
+    log=$(cat "$(get_test_log_file)")
+    [[ "$log" == *"WARN: A hold on 'tank/data@snap1' has not completed after"* ]] \
+        || { failed=1; echo "    no stall warning; log: $log"; }
+    [[ "$log" == *"INFO: Options:"* ]] || { failed=1; echo "    no options; log: $log"; }
     [[ "$out" == *"Choice [W/S/A]"* ]] || { failed=1; echo "    no choice"; }
-    [[ "$out" == *"Hold process: PID"* ]] || { failed=1; echo "    findings missing"; }
-    [[ "$out" == *"Waiting for the hold"* ]] || { failed=1; echo "    wait not acknowledged"; }
+    [[ "$log" == *"Hold process: PID"* ]] || { failed=1; echo "    findings missing"; }
+    [[ "$log" == *"Waiting for the hold"* ]] || { failed=1; echo "    wait not acknowledged"; }
     [[ "$(_mock_hold_tags tank/data@snap1)" == "keep " ]] \
         || { failed=1; echo "    hold not applied"; }
     if [[ $failed -eq 0 ]]; then test_pass; else test_fail "interactive wait mishandled"; fi
@@ -510,12 +515,14 @@ test_interactive_unrecognized_answer_asks_again() {
     out=$(cat "$_mock_holds_file.out")
     local failed=0
     [[ $rc -eq 1 ]] || { failed=1; echo "    rc=$rc (the second answer aborts)"; }
-    [[ "$out" == *"Invalid choice. Please enter W, S or A."* ]] \
-        || { failed=1; echo "    no complaint; output: $out"; }
+    local log
+    log=$(cat "$(get_test_log_file)")
+    [[ "$log" == *"WARN: Invalid choice. Please enter W, S or A."* ]] \
+        || { failed=1; echo "    no complaint; log: $log"; }
     [[ "$_zfshold_test_asked" -eq 2 ]] \
         || { failed=1; echo "    asked $_zfshold_test_asked times, not twice"; }
-    [[ "$out" != *"Waiting for the hold"* ]] \
-        || { failed=1; echo "    the bad answer was taken as Wait; output: $out"; }
+    [[ "$log" != *"Waiting for the hold"* ]] \
+        || { failed=1; echo "    the bad answer was taken as Wait; log: $log"; }
     if [[ $failed -eq 0 ]]; then test_pass; else test_fail "unrecognized answer mishandled"; fi
 }
 

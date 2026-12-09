@@ -219,7 +219,8 @@ def _build_rewrite_command(
         'if [[ "$rewritten" -gt 0 ]]; then\n'
         f'    log_msg "INFO: Rewrite Data: $rewritten files rewritten on {ds_name}"\n'
         'elif [[ "$rewritten" -eq 0 ]]; then\n'
-        f'    log_msg "INFO: Rewrite Data: nothing to rewrite on {ds_name} (zfs rewrite rewrote 0 files)"\n'
+        f'    log_msg "INFO: Rewrite Data: nothing to rewrite on {ds_name} '
+        f'(zfs rewrite rewrote 0 files)"\n'
         "else\n"
         f'    log_msg "WARN: Rewrite Data: could not count rewritten files on {ds_name}"\n'
         "fi\n"

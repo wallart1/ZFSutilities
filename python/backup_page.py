@@ -97,11 +97,14 @@ _BACKUP_TOPIC_MAP = {
 _BACKUP_VAR_TOOLTIPS = {
     "includes": "Keep only datasets matching at least one of these patterns; empty keeps all.",
     "excludes": "Skip datasets matching any of these patterns.",
-    "startwith": "Skip everything before the first dataset matching this pattern (the match is kept).",
+    "startwith": "Skip everything before the first dataset matching this pattern "
+    "(the match is kept).",
     "endwith": "Skip everything after the first dataset matching this pattern (the match is kept).",
     "label": "Snapshot label this step uses for matching and bucket assignment.",
-    "autoresume": "Y = resume interrupted resumable receives instead of restarting them (zfs receive -s).",
-    "receive_F_option": "F = force rollback of destination modifications later than the common snapshot.",
+    "autoresume": "Y = resume interrupted resumable receives instead of restarting them "
+    "(zfs receive -s).",
+    "receive_F_option": "F = force rollback of destination modifications later than the "
+    "common snapshot.",
     "releaseholds": "Y = release holds on snapshots before destroying rather than refusing.",
     "releaseholds_tags": "Hold tag patterns eligible for release (default offsite-*).",
     "doincrementals": "Y = incremental send from the most recent common snapshot; N = full send.",
