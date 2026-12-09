@@ -418,9 +418,18 @@ sudo /usr/local/lib/zfsutilities/current/share/maintenance/node-fixups-0.145.3 -
   writes anything: with the filter in force, the scan lists exactly the
   root's devices, the root's group stays whole and no duplicate-group
   warning remains. It refuses, and leaves the file as it is, when a
-  volume group the filter would hide is active on the host, when the
-  root volume is laid out in a way it does not read, or when the file
-  sets the filter more than once.
+  volume group the filter would hide is active on the host, or when the
+  file sets the filter more than once.
+- The task takes the root's devices from the kernel's own list of what
+  each volume is built on, so a root volume inside a thin pool is
+  followed to the pool's devices.
+- A filter names devices by their kernel names. On a node where the
+  root's disk has a name the kernel gives in the order it finds the
+  disks (`/dev/sda`, `/dev/sdb`, …), or an NVMe name beside a second
+  NVMe controller, the task refuses: such a name can belong to another
+  disk after a boot, and a filter that then misses the root's disk
+  leaves the node unbootable. Set the filter there by hand, or leave it
+  as it is.
 - A filter that LVM refuses, a failed image rebuild or an image whose
   copy of the file was not refreshed restores the previous
   `lvm.conf` and rebuilds the images from it. The previous file is

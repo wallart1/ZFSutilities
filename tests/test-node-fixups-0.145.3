@@ -7,7 +7,8 @@
 # The script runs as a subprocess with stand-ins on PATH for the commands
 # that change the node (systemctl, systemd-analyze, setfacl, lvmconfig,
 # update-initramfs) and for the ones that report its state (ps, getfacl,
-# findmnt, dmsetup, lvs, pvs, vgs). The root gate is lifted with the
+# findmnt, lvs, pvs, vgs) and, in a temporary sysfs tree, the kernel's
+# own list of the devices behind each volume. The root gate is lifted with the
 # script's own NODE_FIXUPS_SKIP_ROOT knob; every path it touches is under
 # a temporary directory. One test ends a real process, so the stop is
 # proven rather than assumed.
@@ -39,7 +40,6 @@ _lvm_src=""
 _lvm_conf=""
 _boot_dir=""
 _mapper_dir=""
-_dm_dir=""
 _mock_pvs_wide=""
 _mock_pvs_filtered=""
 _mock_pvs_filtered_rc=0
@@ -71,8 +71,7 @@ make_world() {
     _lvm_conf="$_scratch/lvm.conf"
     _boot_dir="$_scratch/boot"
     _mapper_dir="$_scratch/mapper"
-    _dm_dir="$_scratch/dm"
-    mkdir -p "$_mock_bin" "$_unit_dir" "$_log_dir/sessions" "$_dm_dir"
+    mkdir -p "$_mock_bin" "$_unit_dir" "$_log_dir/sessions"
     : > "$_ps_table"
     : > "$_getacl_out"
     : > "$_mock_log"
@@ -121,12 +120,6 @@ EOF
     cat > "$_mock_bin/findmnt" <<'EOF'
 #!/usr/bin/bash
 printf '%s\n' "${MOCK_LVM_SRC:-}"
-EOF
-    cat > "$_mock_bin/dmsetup" <<'EOF'
-#!/usr/bin/bash
-printf 'dmsetup %s\n' "$*" >> "$MOCK_LOG"
-[[ -f "$MOCK_DM_DIR/$2" ]] || exit 1
-cat "$MOCK_DM_DIR/$2"
 EOF
     cat > "$_mock_bin/lvs" <<'EOF'
 #!/usr/bin/bash
@@ -200,7 +193,6 @@ run_script() {
         MOCK_LVM_SRC="$_lvm_src" \
         MOCK_LVM_CONF="$_lvm_conf" \
         MOCK_LVS_OUT="$_scratch/lvs.txt" \
-        MOCK_DM_DIR="$_dm_dir" \
         MOCK_PVS_WIDE="$_mock_pvs_wide" \
         MOCK_PVS_FILTERED="$_mock_pvs_filtered" \
         MOCK_PVS_FILTERED_RC="$_mock_pvs_filtered_rc" \
@@ -911,6 +903,17 @@ test_acl_other_accounts_are_untouched() {
 # Task: lvm-filter
 # ------------------------------------------------------------------
 
+# _lvm_dm_layer <dm-N> <name> <device...>: one device-mapper layer the
+# way sysfs shows it, built on the named devices (a device that is itself
+# a layer, dm-N, is followed further).
+_lvm_dm_layer() {
+    local dir="$_scratch/sys/block/$1" slave
+    mkdir -p "$dir/dm" "$dir/slaves"
+    printf '%s\n' "$2" > "$dir/dm/name"
+    shift 2
+    for slave in "$@"; do : > "$dir/slaves/$slave"; done
+}
+
 # A compute node whose host LVM sees a guest's volume group: the root
 # filesystem is on pve-root, backed by one partition; the wide scan also
 # lists a guest's group and an unassigned device. Two initramfs images
@@ -931,13 +934,13 @@ activation {
 
 write_lvm_world() {
     _lvm_src="/dev/mapper/pve-root"
-    mkdir -p "$_mapper_dir" "$_boot_dir" "$_scratch/sys/dev/block/nvme0n1p3"
-    ln -s nvme0n1p3 "$_scratch/sys/dev/block/259:3"
+    mkdir -p "$_mapper_dir" "$_boot_dir" "$_scratch/sys/class/nvme/nvme0"
     touch "$_mapper_dir/pve-root" "$_mapper_dir/pve-swap"
     printf '  pve root twi-aotz-- 4.00g\n  pve swap twi-aotz-- 1.00g\n' \
         > "$_scratch/lvs.txt"
-    printf 'pve-root: 0 100 linear 259:3 0\n' > "$_dm_dir/pve-root"
-    printf 'pve-swap: 0 100 linear 259:3 2048\n' > "$_dm_dir/pve-swap"
+    # The kernel's view: both volumes are built on one partition.
+    _lvm_dm_layer dm-0 pve-root nvme0n1p3
+    _lvm_dm_layer dm-1 pve-swap nvme0n1p3
     printf '%s\n' '  /dev/nvme0n1p3 pve' '  /dev/sda guestvg' '  /dev/sdb ' \
         > "$_mock_pvs_wide"
     printf '  /dev/nvme0n1p3\n' > "$_mock_pvs_filtered"
@@ -987,7 +990,7 @@ test_lvm_filter_without_a_root_volume_is_nothing_to_do() {
         destroy_world
         return
     fi
-    if grep -qE '^(lvs|pvs|vgs|dmsetup|lvmconfig) ' "$_mock_log"; then
+    if grep -qE '^(lvs|pvs|vgs|lvmconfig) ' "$_mock_log"; then
         test_fail "LVM was asked about a node the task is not for:\n$(cat "$_mock_log")"
         destroy_world
         return
@@ -1184,16 +1187,86 @@ test_lvm_filter_partial_root_group_is_refused() {
     test_pass
 }
 
-test_lvm_filter_unread_layout_is_refused() {
-    test_start "a root volume laid out across devices in a way the script does not read is" \
+test_lvm_filter_unread_root_is_refused() {
+    test_start "a root volume whose backing devices the kernel does not list is" \
         "refused"
 
     make_world
     write_lvm_world
-    printf 'pve-root: 0 100 striped 2 8:3 0 8:16 0\n' > "$_dm_dir/pve-root"
+    rm "$_scratch/sys/block/dm-0/dm/name"
     run_script --yes --only lvm-filter
     lvm_state "$lvm_old_conf" "$lvm_old_line"
-    if [[ $rc -eq 0 || "$out" != *"laid out in a way this script does not read"* ]] \
+    if [[ $rc -eq 0 || "$out" != *"no device that backs /dev/mapper/pve-root can be read"* ]] \
+            || [[ $lvm_state == changed ]] \
+            || grep -qE '^(lvmconfig|update-initramfs) ' "$_mock_log"; then
+        test_fail "rc=$rc; output:\n$out\ncalls:\n$(cat "$_mock_log")"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+test_lvm_filter_thin_volumes_are_followed() {
+    test_start "root and swap volumes inside a thin pool resolve to the pool's own" \
+        "devices"
+
+    make_world
+    write_lvm_world
+    rm -rf "$_scratch/sys/block"
+    touch "$_mapper_dir/pve-data"
+    # The storage node's shape: pve-root and pve-swap are thin volumes in
+    # pve-data, which is built on a data and a metadata volume.
+    _lvm_dm_layer dm-0 pve-root dm-2
+    _lvm_dm_layer dm-1 pve-swap dm-2
+    _lvm_dm_layer dm-2 pve-data dm-3 dm-4
+    _lvm_dm_layer dm-3 pve-data_tdata nvme0n1p3
+    _lvm_dm_layer dm-4 pve-data_tmeta nvme0n1p3
+    run_script --dry-run --only lvm-filter
+    if [[ $rc -ne 0 || "$out" != *"admit only /dev/nvme0n1p3 and reject"* \
+            || "$out" == *"WARN"* ]]; then
+        test_fail "rc=$rc; output:\n$out"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+test_lvm_filter_disk_name_given_at_boot_is_refused() {
+    test_start "a root disk whose name the kernel gives in the order it finds the" \
+        "disks is refused"
+
+    make_world
+    write_lvm_world
+    # The storage node's shape: the root partition is one of many sd disks.
+    rm -rf "$_scratch/sys/block"
+    _lvm_dm_layer dm-0 pve-root sdd3
+    _lvm_dm_layer dm-1 pve-swap sdd3
+    printf '%s\n' '  /dev/sdd3 pve' '  /dev/sda guestvg' > "$_mock_pvs_wide"
+    printf '  /dev/sdd3\n' > "$_mock_pvs_filtered"
+    run_script --yes --only lvm-filter
+    lvm_state "$lvm_old_conf" "$lvm_old_line"
+    if [[ $rc -eq 0 || "$out" != *"the root's devices are named /dev/sdd3 on this node"* ]] \
+            || [[ $lvm_state == changed ]] \
+            || grep -qE '^(lvmconfig|update-initramfs) ' "$_mock_log"; then
+        test_fail "rc=$rc; output:\n$out\ncalls:\n$(cat "$_mock_log")"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+test_lvm_filter_two_nvme_controllers_are_refused() {
+    test_start "an NVMe name on a node with more than one NVMe controller is refused"
+
+    make_world
+    write_lvm_world
+    mkdir -p "$_scratch/sys/class/nvme/nvme1"
+    run_script --yes --only lvm-filter
+    lvm_state "$lvm_old_conf" "$lvm_old_line"
+    if [[ $rc -eq 0 || "$out" != *"the root's devices are named /dev/nvme0n1p3 on this node"* ]] \
             || [[ $lvm_state == changed ]] \
             || grep -qE '^(lvmconfig|update-initramfs) ' "$_mock_log"; then
         test_fail "rc=$rc; output:\n$out\ncalls:\n$(cat "$_mock_log")"
@@ -1402,7 +1475,10 @@ test_lvm_filter_same_named_group_is_left_to_the_proofs
 test_lvm_filter_active_hidden_group_is_refused
 test_lvm_filter_wrong_filtered_scan_is_refused
 test_lvm_filter_partial_root_group_is_refused
-test_lvm_filter_unread_layout_is_refused
+test_lvm_filter_unread_root_is_refused
+test_lvm_filter_thin_volumes_are_followed
+test_lvm_filter_disk_name_given_at_boot_is_refused
+test_lvm_filter_two_nvme_controllers_are_refused
 test_lvm_filter_duplicate_group_warning_is_refused
 test_lvm_filter_current_setting_is_untouched
 test_lvm_filter_no_other_group_is_nothing_to_do

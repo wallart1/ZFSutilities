@@ -223,7 +223,9 @@
   volume group, so the host's LVM stops reading the volume groups
   inside VM disks. The task proves the new filter with LVM before it
   writes, refreshes every initramfs image, and restores the previous
-  file when a step fails. It has nothing to do on any other node. See
+  file when a step fails. It refuses on a node where the root's disk
+  has a name that can belong to another disk after a boot. It has
+  nothing to do on any other node. See
   the installation guide, *Node follow-up tasks after activating
   0.145.3*.
 

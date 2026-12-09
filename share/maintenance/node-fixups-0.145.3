@@ -104,7 +104,10 @@ fi
 # -----------------------------------------------------------------------------
 fix_unit_dir="${NODE_FIXUPS_UNIT_DIR:-/etc/systemd/system}"
 fix_unit="pve-guest-config-mirror"
+# Without a trailing slash, so a setting that carries one does not double
+# it in the paths the log-acl task names.
 fix_log_dir="${ZFSUTILITIES_LOG_DIR:-/var/log/zfsutilities}"
+fix_log_dir="${fix_log_dir%/}"
 fix_lock_dir="${ZFSLOCK_DIR:-/run/lock/zfsutilities}"
 fix_zfslockctl="${NODE_FIXUPS_ZFSLOCKCTL:-}"
 fix_stop_tries="${NODE_FIXUPS_STOP_TRIES:-25}"        # x 0.2 s = 5 s, then SIGKILL
@@ -434,22 +437,38 @@ _lvm_new_line=""
 # replaces that line, or adds one to the devices section when there is none.
 _lvm_filter_count=0
 
-# Print the devices that back <name>'s table: one per linear segment.
-# A segment names its device as major:minor (resolved through sysfs, where
-# the number pair is a link to the device's own entry) or as a device file.
-# A segment of another kind (striped, mirrored) names its devices on lines
-# of its own; the word "unsupported" is printed for it instead.
+# Print the block devices that back the device-mapper volume <name>,
+# through every stacked layer (a thin volume's pool, a cache): for each
+# layer the kernel lists the devices it is built on, in sysfs, where any
+# account may read them. Nothing prints when <name> is not an active
+# volume.
 _lvm_backing_devices() {
-    local target device
-    while read -r _ _ _ target device _; do
-        [[ "$target" == "linear" ]] || { printf 'unsupported\n'; continue; }
-        if [[ "$device" == *:* ]]; then
-            device=$(readlink -f "$fix_sys_dir/dev/block/$device") || device=""
-            printf '/dev/%s\n' "${device##*/}"
+    local name="$1" entry slave pv dir
+    # The volumes still to walk: the first by its name, each stacked one by
+    # its sysfs directory.
+    local -a queue=("$name")
+    while ((${#queue[@]} > 0)); do
+        dir=""
+        if [[ -d "$fix_sys_dir/block/${queue[0]}/slaves" ]]; then
+            dir="$fix_sys_dir/block/${queue[0]}"
         else
-            printf '%s\n' "$device"
+            for entry in "$fix_sys_dir"/block/dm-*/dm/name; do
+                [[ -f "$entry" && "$(cat "$entry" 2>/dev/null)" == "${queue[0]}" ]] \
+                    && { dir="${entry%/dm/name}"; break; }
+            done
         fi
-    done < <(dmsetup table "$1" 2>/dev/null)
+        queue=("${queue[@]:1}")
+        [[ -n "$dir" ]] || continue
+        for slave in "$dir"/slaves/*; do
+            [[ -e "$slave" ]] || continue
+            # A stacked device (a pool, a mirror) has devices of its own.
+            if compgen -G "$fix_sys_dir/block/${slave##*/}/slaves/*" > /dev/null; then
+                queue+=("${slave##*/}")
+            else
+                printf '/dev/%s\n' "${slave##*/}"
+            fi
+        done
+    done
     return 0
 }
 
@@ -477,7 +496,7 @@ _lvm_filter_plan() {
 
 _lvm_filter_scan() {
     local root_src vg lv dm pv filtered wide pv_name vg_name active=0 hidden=0
-    local body partial
+    local body partial stable=1 controllers
     local -a segments
     # Not this task's node: the root filesystem is not a logical volume
     # (or is a device-mapper device LVM does not own). Nothing is wrong.
@@ -507,26 +526,29 @@ _lvm_filter_scan() {
         return
     fi
 
+    # The root volume's own devices are the ones the filter must admit.
     _lvm_root_pvs=()
-    for dm in "$fix_mapper_dir/$vg"-*; do
-        [[ -e "$dm" ]] || continue
-        mapfile -t segments < <(_lvm_backing_devices "${dm##*/}")
-        for pv in "${segments[@]}"; do
-            [[ -n "$pv" ]] || continue
-            if [[ "$pv" == unsupported ]]; then
-                _lvm_refuse "lvm-filter: ${dm##*/} is laid out in a way this script does not" \
-                    "read; the filter is left as it is"
-                return
-            fi
-            [[ " ${_lvm_root_pvs[*]:-} " == *" $pv "* ]] || _lvm_root_pvs+=("$pv")
-        done
+    mapfile -t segments < <(_lvm_backing_devices "${root_src#/dev/mapper/}")
+    for pv in "${segments[@]}"; do
+        [[ -n "$pv" ]] || continue
+        _lvm_root_pvs+=("$pv")
     done
     if ((${#_lvm_root_pvs[@]} == 0)); then
-        _lvm_refuse "lvm-filter: no device backs the active volumes of $vg;" \
-            "the filter is left as it is"
+        _lvm_refuse "lvm-filter: no device that backs $root_src can be read; the filter" \
+            "is left as it is"
         return
     fi
-    mapfile -t _lvm_root_pvs < <(sort -u <<< "${_lvm_root_pvs[*]}")
+    # The group's other active volumes (the swap, a thin pool) add theirs,
+    # so the group stays whole. An inactive one adds nothing it can name;
+    # the proofs below decide whether the group is whole without it.
+    for dm in "$fix_mapper_dir/$vg"-*; do
+        [[ -e "$dm" ]] || continue
+        while IFS= read -r pv; do
+            [[ -n "$pv" ]] || continue
+            [[ " ${_lvm_root_pvs[*]} " == *" $pv "* ]] || _lvm_root_pvs+=("$pv")
+        done < <(_lvm_backing_devices "${dm##*/}")
+    done
+    mapfile -t _lvm_root_pvs < <(printf '%s\n' "${_lvm_root_pvs[@]}" | sort -u)
 
     # What the filter would hide: every physical volume LVM now sees that
     # is not one of those devices. The wide scan names the group each one
@@ -561,6 +583,23 @@ _lvm_filter_scan() {
     if (( active )); then
         _lvm_refuse "lvm-filter: a volume group the candidate filter hides is active on" \
             "this host; the filter is left as it is"
+        return
+    fi
+
+    # A filter names devices by their kernel names. A name the kernel
+    # gives in the order it finds the disks (sda, sdb, ...) can belong to
+    # another disk after a boot, and a filter that then misses the root's
+    # disk leaves the node unbootable. An NVMe name is stable only while
+    # the node has one controller.
+    for pv in "${_lvm_root_pvs[@]}"; do
+        [[ "$pv" == /dev/nvme*n* ]] || stable=0
+    done
+    controllers=$(compgen -G "$fix_sys_dir/class/nvme/nvme[0-9]*" | wc -l)
+    if (( ! stable )) || (( controllers != 1 )); then
+        _lvm_refuse "lvm-filter: the root's devices are named ${_lvm_root_pvs[*]} on this" \
+            "node; names of that kind can belong to another disk after a boot, and" \
+            "a filter that misses the root's disk leaves the node unbootable. Set the" \
+            "filter by hand"
         return
     fi
 
