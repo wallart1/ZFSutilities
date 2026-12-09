@@ -448,13 +448,16 @@ function snapname_timestamp {
 # The Python GUI runner sets ZFSUTILITIES_INPUT_HOLD=Y for child shells and
 # intercepts two side-channel marker lines from the merged output stream:
 #   ZFSU-INPUT-REQ|<uuid>|<prompt text>   a prompt is now waiting for input
-#   ZFSU-INPUT-ACK|<uuid>                 the read returned; release the hold
+#   ZFSU-INPUT-ACK|<uuid>[|<reason>]      the read returned; release the hold
 # The GUI holds each request on screen with an action number and routes the
 # operator reply "N answer" to the exact process that asked.  REQ with an
 # already-known uuid updates the held prompt text in place, so a validation
 # loop re-asking the same question keeps its action number.  Emission is
 # gated on the env var: plain terminal sessions never emit markers and
 # prompt normally via read -rp.
+# A launcher may bound its held questions with ZFSUTILITIES_INPUT_HOLD_TIMEOUT;
+# a question that runs out of time marks the run unattended (see
+# _input_hold_read), and a held read that finds the channel closed ends the job.
 
 # True when the numbered input-hold protocol is active (Python GUI runner).
 function _input_hold_active {
@@ -478,11 +481,102 @@ function _input_hold_req {
 }
 
 # Emit an ACK marker releasing the hold for the uuid (no-op outside the GUI).
+# Usage: _input_hold_ack <uuid> [reason]
+# An optional reason rides the marker's third field. "unanswered" says the
+# question was released because the operator did not answer in time, so the
+# GUI can log that instead of an answer. With no reason the marker is
+# unchanged.
 function _input_hold_ack {
     if _input_hold_active; then
-        printf 'ZFSU-INPUT-ACK|%s\n' "${1:-}" >&2
+        if [[ -n "${2:-}" ]]; then
+            printf 'ZFSU-INPUT-ACK|%s|%s\n' "${1:-}" "$2" >&2
+        else
+            printf 'ZFSU-INPUT-ACK|%s\n' "${1:-}" >&2
+        fi
     fi
     return 0
+}
+
+# The reason an ACK carries when its question ran out of time. The Python
+# helper (input_hold.UNANSWERED) and the GUI (input_channel's constant) use
+# the same word; the GUI logs the release as "unanswered" only for it.
+_input_hold_unanswered=unanswered
+
+# True when the operator stopped answering this run. A held question that
+# ran out of time creates the launcher's run marker (see _input_hold_read);
+# from then on this run behaves like a scheduled one: questions take their
+# non-interactive answer at once, and lock conflicts use the bounded wait.
+function _input_unattended {
+    local _iu_marker="${ZFSUTILITIES_UNATTENDED_MARKER:-}"
+    [[ -n "$_iu_marker" && -e "$_iu_marker" ]]
+}
+
+# True when a question can be answered from this process's stdin: stdin is
+# a terminal and the operator has not stopped answering. This is the one
+# test for "can anyone answer?" — the prompt helpers below, the lock
+# manager's conflict menu, and the send/receive decision gates all use it.
+function stdin_is_interactive {
+    [[ -t 0 ]] && ! _input_unattended
+}
+
+# Read one held answer into the variable named $1.
+# Returns 0 when a line arrived and 2 when the question ran out of time. A
+# closed channel ends the job here.
+#   Time limit: ZFSUTILITIES_INPUT_HOLD_TIMEOUT, whole seconds. Only a
+#   launcher that bounds its questions sets it; unset, 0, or not a whole
+#   number leaves the question waiting. On time-out the run is marked
+#   unattended (the ZFSUTILITIES_UNATTENDED_MARKER file), partial input is
+#   dropped, and the caller goes on with its non-interactive answer.
+#   Closed channel: a held read that finds no launcher on the other end
+#   means nothing will ever answer. Continuing on a default answer would run
+#   the job with nobody at the console, so it ends with the lock-abort code
+#   (9, the code a lock conflict aborts with); the exit traps release the
+#   job's locks.
+# A read that fails any other way (for example a trapped signal) is returned
+# unchanged, and the caller treats it as a failed read, never as an answer.
+function _input_hold_read {
+    local _ihr_timeout="${ZFSUTILITIES_INPUT_HOLD_TIMEOUT:-}" _ihr_rc=0
+    local _ihr_marker="${ZFSUTILITIES_UNATTENDED_MARKER:-}"
+    if [[ "$_ihr_timeout" =~ ^[0-9]+$ && "$_ihr_timeout" -gt 0 ]]; then
+        read -r -t "$_ihr_timeout" "$1" || _ihr_rc=$?
+    else
+        read -r "$1" || _ihr_rc=$?
+    fi
+    case "$_ihr_rc" in
+        0) return 0 ;;
+        142)
+            # 142 is the status bash's read -t returns when it times out.
+            printf -v "$1" '%s' ''
+            if [[ -n "$_ihr_marker" ]]; then
+                : > "$_ihr_marker" 2>/dev/null || true
+            fi
+            log_msg "WARN: No answer within ${_ihr_timeout}s;" \
+                "continuing unattended like a scheduled run"
+            return 2
+            ;;
+        1)
+            # End of input. Two causes look alike: an end-of-file typed on a
+            # live channel (an empty answer) and a launcher that is gone. A
+            # short probe read tells them apart: it times out on a live
+            # channel and fails at once on a closed one.
+            local _ihr_probe_rc=0 _ihr_probe=""
+            read -r -t 0.2 _ihr_probe || _ihr_probe_rc=$?
+            case "$_ihr_probe_rc" in
+                142) printf -v "$1" '%s' '' ;;
+                # The line typed right after the end-of-file is the answer.
+                0) printf -v "$1" '%s' "$_ihr_probe" ;;
+                *)
+                    log_msg "FATAL: Input channel closed at a prompt; aborting"
+                    # The job ends here through bashfatal, the fatal form a
+                    # function uses in place of a bare exit; the code is the
+                    # lock-abort code named above.
+                    source "$(find_zfsutility_script bashfatal)" 9
+                    ;;
+            esac
+            return 0
+            ;;
+        *) return "$_ihr_rc" ;;
+    esac
 }
 
 # Command prefix that carries the input-hold protocol across an `ssh -t`
@@ -502,7 +596,8 @@ function input_hold_env_prefix {
 # Returns 0 for yes, 1 for no. The optional second argument is the default
 # answer used when the user presses Enter (N if omitted).
 # Under the GUI input-hold protocol the question is held on screen with an
-# action number instead of being printed by read -rp.
+# action number instead of being printed by read -rp. In an unattended run
+# (see _input_unattended) the default answers without asking.
 function ask_yn {
     local prompt="${1:-Continue?}"
     local default="${2:-N}"
@@ -510,11 +605,19 @@ function ask_yn {
     local suffix=" [y/N]"
     [[ "$default" == "Y" ]] && suffix=" [Y/n]"
     local read_prompt="${prompt}${suffix}: "
-    local hold_id=""
+    local hold_id="" unanswered="" read_rc=0
     while true; do
+        if _input_unattended; then
+            # Nobody is answering this run any more: the default decides,
+            # exactly as it does when a read returns nothing.
+            [[ "$default" == "Y" ]] && return 0 || return 1
+        fi
         hold_id=$(_input_hold_req "$hold_id" "$read_prompt")
         if _input_hold_active; then
-            read -r response
+            # 2 = the question ran out of time. The empty answer then selects
+            # the default below, and the ACK says it was not an answer.
+            _input_hold_read response || read_rc=$?
+            [[ "$read_rc" -eq 2 ]] && unanswered=$_input_hold_unanswered
         else
             read -rp "$read_prompt" response
         fi
@@ -524,8 +627,8 @@ function ask_yn {
             response="${response:-N}"
         fi
         case "${response,,}" in
-            y|yes) _input_hold_ack "$hold_id"; return 0 ;;
-            n|no)  _input_hold_ack "$hold_id"; return 1 ;;
+            y|yes) _input_hold_ack "$hold_id" "$unanswered"; return 0 ;;
+            n|no)  _input_hold_ack "$hold_id" "$unanswered"; return 1 ;;
             *)     echo "  Please answer y or n." >&2 ;;
         esac
     done
@@ -536,20 +639,29 @@ function ask_yn {
 # Stores the answer in varname (default REPLY) and returns read's status.
 # The varname must not be "var".  Under the GUI input-hold protocol the
 # prompt is held on screen with an action number instead of being printed
-# by read -rp.
+# by read -rp. In an unattended run (see _input_unattended), and when the
+# question runs out of time, the status is the one a read that returns
+# nothing gives, and the variable keeps no partial input.
 function ask_line {
     local prompt="${1:-}"
     local var="${2:-REPLY}"
-    local hold_id
+    local hold_id read_rc=0 reason=""
+    if _input_unattended; then
+        return 1
+    fi
     hold_id=$(_input_hold_req "" "$prompt")
     if _input_hold_active; then
-        read -r "${var?}"
+        _input_hold_read "${var?}" || read_rc=$?
+        # 2 = the question ran out of time: it counts as unanswered.
+        if [[ "$read_rc" -eq 2 ]]; then
+            read_rc=1
+            reason=$_input_hold_unanswered
+        fi
     else
-        read -rp "$prompt" "${var?}"
+        read -rp "$prompt" "${var?}" || read_rc=$?
     fi
-    local rc=$?
-    _input_hold_ack "$hold_id"
-    return "$rc"
+    _input_hold_ack "$hold_id" "$reason"
+    return "$read_rc"
 }
 
 # Source a sibling script or library through find_zfsutility_script.

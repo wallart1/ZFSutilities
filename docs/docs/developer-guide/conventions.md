@@ -149,15 +149,20 @@ is routed back to the exact job that asked:
 Both helpers emit two side-channel marker lines on stderr —
 `ZFSU-INPUT-REQ|<uuid>|<prompt text>` before the read and
 `ZFSU-INPUT-ACK|<uuid>` after it returns — but only when
-`ZFSUTILITIES_INPUT_HOLD=Y`, which `BackupRunner._spawn_process` sets for
-every job it launches. In any other context (terminal, cron, Run Now) the
-helpers prompt normally and emit nothing. `ask_yn` re-asks invalid answers
-under the same uuid, so a held message keeps its action number; `ask_line` is
-stateless, so a call site that re-asks in its own loop takes a new number.
-Prompt text must be a single line — the runner splits the stream on newlines
-before parsing markers. `BackupRunner` intercepts the markers before display
-and session-log writes and forwards them to the GUI registry; the markers
-themselves never appear in logs or in the GUI.
+`ZFSUTILITIES_INPUT_HOLD=Y`. `BackupRunner._spawn_process` sets it for every
+job it launches, and the Schedule tab's Run Now passes it to the profile
+runner. In any other context (terminal, cron) the helpers prompt normally
+and emit nothing. `ask_yn` re-asks invalid answers under the same uuid, so a
+held message keeps its action number; `ask_line` is stateless, so a call site
+that re-asks in its own loop takes a new number. Prompt text must be a single
+line — the runner splits the stream on newlines before parsing markers. The
+runners (`BackupRunner` for tab jobs, `profile_run.ProfileRun` for Run Now)
+intercept the markers before display and session-log writes and
+forward them to the GUI registry; the markers themselves never appear in logs
+or in the GUI. Every class that presents a job to the registry offers the
+same runner face — `label`, `running`, `step_active`, `send_input()`,
+`log_input()` — and ends with a `clear` event so no held message outlives
+its process.
 
 Two-node scripts that hand off with `exec ssh -t` lose the variable (ssh
 does not forward it), so the delegated run would fall back to plain prompts.
@@ -165,6 +170,39 @@ Every delegation site therefore prepends `$(input_hold_env_prefix)` (a
 `bashinit` helper) to the remote command — it expands to
 `ZFSUTILITIES_INPUT_HOLD=Y ` under the GUI and to nothing otherwise, leaving
 terminal invocations byte-identical.
+
+### Unanswered questions and closed channels
+
+Every "can anyone answer?" decision goes through one bash test,
+`stdin_is_interactive` (in `bashinit`). It is true when stdin is a terminal
+and the operator has not stopped answering the run. The prompt helpers, the
+lock manager's conflict menu, and the send/receive decision gates all use it.
+Do not test `[[ -t 0 ]]` directly for that decision.
+
+Two rules guard a held question:
+
+- **Bound.** A launcher may set `ZFSUTILITIES_INPUT_HOLD_TIMEOUT` (whole
+  seconds). Only the profile runner sets it, for Run Now. A question that
+  gets no answer in time is released with the reason `unanswered`: the ACK
+  becomes `ZFSU-INPUT-ACK|<uuid>|unanswered`, and the helper logs
+  `WARN: No answer within <N>s; continuing unattended like a scheduled run`.
+  It then creates the file named by `ZFSUTILITIES_UNATTENDED_MARKER`. While
+  that file exists the run asks nothing: `ask_yn` returns its default, and
+  `ask_line` returns the status of an unanswered question.
+- **Closed channel.** A held read that finds the launcher gone ends the job.
+  The helper logs `FATAL: Input channel closed at a prompt; aborting` and
+  exits with status 9, the lock-abort code; the job's exit traps release its
+  locks. An end-of-file typed on a live channel is different: it is an empty
+  answer. When the launcher's terminal itself closes (the GUI died), the
+  kernel sends the step the hangup signal first — every profile-runner
+  step is a session leader, so that terminal is its controlling terminal —
+  and the step ends before the read returns. Its exit traps still run, and
+  the profile runner records the hangup as a closed channel (rc 9).
+
+A call site whose empty default would start an unbounded wait must check
+`_input_unattended` right after its prompt. The lock manager's conflict menu
+is the example. Its default is "wait", so an unanswered menu sends the next
+pass into the bounded headless wait instead.
 
 ## Message Priorities
 

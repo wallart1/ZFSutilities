@@ -392,15 +392,21 @@ def log_msg(
     if _gui_log_sink is not None:
         _gui_log_sink(full)
     elif not _msg_level_gated(msg):
-        if _stderr_is_terminal():
-            if msg.startswith("WARN:"):
-                print(f"\033[38;5;208m{full}\033[0m", file=sys.stderr)
-            elif msg.startswith("FATAL:"):
-                print(f"\033[1;31m{full}\033[0m", file=sys.stderr)
+        # The echo reaches whoever launched this process. When that reader
+        # is gone (a closed pipe) the write fails; the session log below is
+        # the record and must still receive the message.
+        try:
+            if _stderr_is_terminal():
+                if msg.startswith("WARN:"):
+                    print(f"\033[38;5;208m{full}\033[0m", file=sys.stderr)
+                elif msg.startswith("FATAL:"):
+                    print(f"\033[1;31m{full}\033[0m", file=sys.stderr)
+                else:
+                    print(full, file=sys.stderr)
             else:
                 print(full, file=sys.stderr)
-        else:
-            print(full, file=sys.stderr)
+        except OSError:
+            pass
 
     log_file = (
         session_log_file

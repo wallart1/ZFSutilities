@@ -40,6 +40,7 @@ from gui_helpers import (
     set_page_tab_attention,
     show_error_dialog,
 )
+from input_channel import open_silent_pty
 from logging_config import log_msg
 from logrotate_manager import write_logrotate_file
 from path_utils import get_profile_runner_path
@@ -49,6 +50,7 @@ from profile_manager import (
     load_profile,
     save_profile,
 )
+from profile_run import ProfileRun
 
 COL_ACTIVE = 0
 COL_NAME = 1
@@ -891,25 +893,67 @@ def _resolve_profile_runner_path():
     return get_profile_runner_path()
 
 
-def _log_profile_line(fd, condition, app, profile_name, prefix):
-    """GLib io_add_watch callback: stream one line to the GUI log panel.
+def _relay_profile_line(app, profile_name, prefix, line):
+    """Show one line of a Run Now child's output.
 
     pv progress lines update the status bar but are not logged, so the log
     panel is not flooded with one pv update per second.
     """
+    if _PV_RATE_RE.search(line):
+        _update_profile_status(app, profile_name, line)
+    else:
+        log_msg(f"{prefix}{line}")
+
+
+def _log_profile_line(fd, condition, app, profile_name, prefix):
+    """GLib io_add_watch callback for an unattached run: stream its output."""
     if condition & GLib.IOCondition.IN:
         try:
             data = os.read(fd, 8192)
             if data:
                 for line in data.decode("utf-8", errors="replace").splitlines():
-                    if _PV_RATE_RE.search(line):
-                        _update_profile_status(app, profile_name, line)
-                    else:
-                        log_msg(f"{prefix}{line}")
+                    _relay_profile_line(app, profile_name, prefix, line)
                 return True
         except OSError:
             pass
     return False
+
+
+def _on_profile_output(fd, condition, run):
+    """GLib io_add_watch callback for an attached run: the ProfileRun reads it."""
+    return run.read_output(fd, bool(condition & GLib.IOCondition.IN))
+
+
+def _close_fd(fd):
+    if fd is not None:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _profile_runs(app):
+    """The window's live Run Now runs, created on first use."""
+    runs = getattr(app, "_profile_runs", None)
+    if runs is None:
+        runs = app._profile_runs = []
+    return runs
+
+
+def _profile_run_env(attached):
+    """The child's environment: the GUI's, plus the prompt channel when attached.
+
+    An attached child gets the input-hold protocol, and the package directory
+    goes on PYTHONPATH so a Python job can ``import input_hold`` — the same
+    two things ``BackupRunner._spawn_process`` gives its jobs.
+    """
+    env = os.environ.copy()
+    if attached:
+        env["ZFSUTILITIES_INPUT_HOLD"] = "Y"
+        package_dir = os.path.dirname(os.path.abspath(__file__))
+        prior = env.get("PYTHONPATH")
+        env["PYTHONPATH"] = f"{package_dir}{os.pathsep}{prior}" if prior else package_dir
+    return env
 
 
 def _on_profile_finished(pid, status, user_data):
@@ -919,6 +963,12 @@ def _on_profile_finished(pid, status, user_data):
         process.wait()
     except (OSError, ValueError):
         pass
+    runs = getattr(app, "_profile_runs", None)
+    if isinstance(runs, list):
+        # The run's terminal closes and any question it still holds is released.
+        for run in [live for live in runs if live.process is process]:
+            runs.remove(run)
+            run.finish()
     running = getattr(app, "_running_profiles", None)
     if running is not None:
         running.discard(profile_name)
@@ -933,20 +983,38 @@ def _run_profile_now(app, profile_name):
 
     The run passes --ignore-schedule so it executes immediately instead of
     being gated by the profile's cron weekday-ordinal check.
+
+    The child gets the numbered-prompt channel the tab Run buttons give
+    their jobs (a pseudo-terminal on stdin and ``ZFSUTILITIES_INPUT_HOLD=Y``),
+    so a question it raises is held as a numbered input message. When no
+    pseudo-terminal can be opened the run launches unattached and stays
+    headless.
     """
     runner_path = _resolve_profile_runner_path()
     log_msg(f"INFO: Running profile now: {profile_name}")
+    master_fd = slave_fd = None
+    try:
+        master_fd, slave_fd = open_silent_pty()
+    except OSError as exc:
+        log_msg(f"WARN: No pseudo-terminal for {profile_name} ({exc}); running headless")
     try:
         process = subprocess.Popen(
             [sys.executable, runner_path, "run", profile_name, "--ignore-schedule"],
+            stdin=slave_fd,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             errors="replace",
+            env=_profile_run_env(attached=slave_fd is not None),
         )
     except OSError as exc:
         log_msg(f"WARN: Could not start profile {profile_name}: {exc}")
+        _close_fd(master_fd)
+        _close_fd(slave_fd)
         return
+    finally:
+        # The child holds its own copy of the slave end from here on.
+        _close_fd(slave_fd)
 
     if not hasattr(app, "_running_profiles"):
         app._running_profiles = set()
@@ -956,27 +1024,33 @@ def _run_profile_now(app, profile_name):
     app.update_action_buttons("schedule")
 
     prefix = f"[{profile_name}] "
+    run = None
+    if master_fd is not None:
+        run = ProfileRun(
+            profile_name,
+            process,
+            master_fd,
+            on_line=lambda line: _relay_profile_line(app, profile_name, prefix, line),
+            input_event=app._on_input_event,
+            log_func=log_msg,
+            prefix=prefix,
+        )
+        _profile_runs(app).append(run)
     try:
         os.set_blocking(process.stdout.fileno(), False)
         os.set_blocking(process.stderr.fileno(), False)
-        GLib.io_add_watch(
-            process.stdout.fileno(),
-            GLib.PRIORITY_DEFAULT,
-            GLib.IOCondition.IN | GLib.IOCondition.HUP,
-            _log_profile_line,
-            app,
-            profile_name,
-            prefix,
-        )
-        GLib.io_add_watch(
-            process.stderr.fileno(),
-            GLib.PRIORITY_DEFAULT,
-            GLib.IOCondition.IN | GLib.IOCondition.HUP,
-            _log_profile_line,
-            app,
-            profile_name,
-            prefix,
-        )
+        if run is not None:
+            callback, user_data = _on_profile_output, (run,)
+        else:
+            callback, user_data = _log_profile_line, (app, profile_name, prefix)
+        for stream in (process.stdout, process.stderr):
+            GLib.io_add_watch(
+                stream.fileno(),
+                GLib.PRIORITY_DEFAULT,
+                GLib.IOCondition.IN | GLib.IOCondition.HUP,
+                callback,
+                *user_data,
+            )
         GLib.child_watch_add(
             GLib.PRIORITY_DEFAULT,
             process.pid,
@@ -989,6 +1063,9 @@ def _run_profile_now(app, profile_name):
             process.terminate()
         except (OSError, ProcessLookupError):
             pass
+        if run is not None:
+            _profile_runs(app).remove(run)
+            run.finish()
         app._running_profiles.discard(profile_name)
         app.update_action_buttons("schedule")
 

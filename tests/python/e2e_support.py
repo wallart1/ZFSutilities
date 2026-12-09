@@ -466,6 +466,7 @@ class StepResult:
     cancelled: bool = False
     timed_out: bool = False
     prompts: list = field(default_factory=list)
+    acks: list = field(default_factory=list)  # (request uuid, release reason or "")
     duration: float = 0.0
     # The step's process group id (RunnerExecutor only), for survivor checks.
     pgid: int | None = None
@@ -484,7 +485,9 @@ class PtyExecutor:
     and — in GUI mode — ``ZFSUTILITIES_INPUT_HOLD=Y``.  ``ZFSU-INPUT-*``
     marker lines are intercepted (never recorded as output); every REQ is
     answered with the configured reply written to the pty master, exactly
-    like the GUI's send_input.
+    like the GUI's send_input.  ``answer=None`` answers nothing, so a held
+    question runs out its time limit; ``extra_env`` adds to the step's
+    environment (an attached profile run's bound and unattended marker).
 
     Two engine modes, each production-faithful for its scenario family:
 
@@ -500,11 +503,21 @@ class PtyExecutor:
     wedging the driver.
     """
 
-    def __init__(self, python_dir=PYTHON_DIR, timeout=300, answer="n", input_hold=True):
+    def __init__(
+        self,
+        python_dir=PYTHON_DIR,
+        timeout=300,
+        answer="n",
+        input_hold=True,
+        extra_env=None,
+    ):
         self.python_dir = python_dir
         self.timeout = timeout
         self.answer = answer
         self.input_hold = input_hold
+        self.extra_env = dict(extra_env or {})
+        # The run's unattended marker when the step's environment names one.
+        self.marker_file = self.extra_env.get("ZFSUTILITIES_UNATTENDED_MARKER")
 
     # -- environment -------------------------------------------------------
 
@@ -526,6 +539,7 @@ class PtyExecutor:
             env["ZFSUTILITIES_MSG_LEVEL"] = msg_level
         prior = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = os.pathsep.join([self.python_dir, prior]) if prior else self.python_dir
+        env.update(self.extra_env)
         return env
 
     # -- execution ---------------------------------------------------------
@@ -578,6 +592,7 @@ class PtyExecutor:
         deadline = started + timeout
         out_lines = []
         prompts = []
+        acks = []
         buf = ""
         timed_out = False
         stdout_fd = proc.stdout.fileno()
@@ -589,10 +604,13 @@ class PtyExecutor:
             if marker:
                 if marker.group(1) == "REQ":
                     prompts.append((marker.group(2), marker.group(3) or ""))
-                    try:
-                        os.write(master_fd, (self.answer + "\n").encode())
-                    except OSError:
-                        pass
+                    if self.answer is not None:
+                        try:
+                            os.write(master_fd, (self.answer + "\n").encode())
+                        except OSError:
+                            pass
+                else:
+                    acks.append((marker.group(2), marker.group(3) or ""))
                 prefix = line[: marker.start()]
                 if prefix:
                     out_lines.append(prefix)
@@ -651,6 +669,7 @@ class PtyExecutor:
             output=output,
             timed_out=timed_out,
             prompts=prompts,
+            acks=acks,
             duration=time.monotonic() - started,
         )
 
@@ -1065,16 +1084,31 @@ class Harness:
         self.last_output = ""
 
     def run(self, step, expect_rc=0, timeout=None, prefeed="", allow_prompts=False, msg_level=None):
-        """Run *step* and enforce the matrix's assertions on the result.
+        return self.run_with(
+            self.executor, step, expect_rc, timeout, prefeed, allow_prompts, msg_level
+        )
 
-        A cancelled run fails here by design; a scenario whose subject is a
-        cancel reads ``executor.run_step`` directly instead. *msg_level*
-        opens the step's stderr message-level gate for the run: a scenario
-        asserting on a line the product logs at VERB names ``"VERB"``,
-        because the default gate keeps that line off the terminal (the
-        session log always keeps it).
+    def run_with(
+        self,
+        executor,
+        step,
+        expect_rc=0,
+        timeout=None,
+        prefeed="",
+        allow_prompts=False,
+        msg_level=None,
+    ):
+        """Run *step* through *executor* under the shared assertion policy.
+
+        For a scenario whose production engine is not the frontend's: the
+        lock-conflict scenarios run on the launch shape Run Now gives a
+        step (``attached_executor``), whoever the frontend's executor is.
+        *msg_level* opens the step's stderr message-level gate for the run:
+        a scenario asserting on a line the product logs at VERB names
+        ``"VERB"``, because the default gate keeps that line off the
+        terminal (the session log always keeps it).
         """
-        result = self.executor.run_step(step, timeout=timeout, prefeed=prefeed, msg_level=msg_level)
+        result = executor.run_step(step, timeout=timeout, prefeed=prefeed, msg_level=msg_level)
         self.last_output = result.output
         if result.timed_out:
             raise E2EError(f"step timed out (watchdog kill); output tail:\n{result.tail()}")
@@ -1100,6 +1134,191 @@ class Harness:
     def require_output(self, result, needle):
         if needle not in result.output:
             raise E2EError(f"expected output to contain {needle!r}; output tail:\n{result.tail()}")
+
+
+# ---------------------------------------------------------------------------
+# Attached profile runs — the launch shape Run Now gives a step
+# ---------------------------------------------------------------------------
+
+# What profile_runner._run_command adds for a Run Now run: the bound on a
+# held question and the file that marks the run unattended.  The values are
+# short so a scenario stays brief; the two ZFSLOCK knobs shorten the lock
+# manager's headless wait the same way tests/test-zfslockmanager does.
+ATTACHED_BOUND_SECONDS = "2"
+ATTACHED_HEADLESS_WAIT_SECONDS = "2"
+
+
+class AttachedRun:
+    """Context manager: an executor for one step launched as Run Now launches it.
+
+    The step gets the input-hold protocol, the question bound, the unattended
+    marker (a file in a private directory, removed afterwards), and a short
+    headless lock wait.  *answer* is the reply written to every held question;
+    ``None`` answers nothing, so a question runs out its bound.
+
+    The frontend's executor is bypassed on purpose: the production engine of
+    this family is the profile runner's launch (a pty and this environment),
+    which the pty executor reproduces, not the tab runner.
+    """
+
+    def __init__(self, answer):
+        self.answer = answer
+        self.marker_file = None
+        self._tmpdir = None
+
+    def __enter__(self):
+        self._tmpdir = tempfile.mkdtemp(prefix="zfsu-e2e-attached-")
+        self.marker_file = os.path.join(self._tmpdir, "run.unattended")
+        env = {
+            "ZFSUTILITIES_INPUT_HOLD_TIMEOUT": ATTACHED_BOUND_SECONDS,
+            "ZFSUTILITIES_UNATTENDED_MARKER": self.marker_file,
+            "ZFSLOCK_HEADLESS_WAIT_SECONDS": ATTACHED_HEADLESS_WAIT_SECONDS,
+            "ZFSLOCK_WAIT_INTERVAL": "0.5",
+        }
+        return PtyExecutor(answer=self.answer, input_hold=True, extra_env=env)
+
+    def __exit__(self, *_exc):
+        shutil.rmtree(self._tmpdir, ignore_errors=True)
+        return False
+
+
+def _lock_manager_env():
+    """A child's environment for the bash lock plumbing: the payload's,
+    minus the prompt protocol (a holder asks nothing)."""
+    env = PtyExecutor()._child_env()
+    env.pop("ZFSUTILITIES_INPUT_HOLD", None)
+    for knob in ("ZFSUTILITIES_INPUT_HOLD_TIMEOUT", "ZFSUTILITIES_UNATTENDED_MARKER"):
+        env.pop(knob, None)
+    return env
+
+
+_LOCK_MANAGER_PREAMBLE = (
+    f"source {shlex.quote(os.path.join(BIN_DIR, 'bashinit'))}; bashinit; "
+    f"source {shlex.quote(os.path.join(BIN_DIR, 'zfslockmanager'))}; "
+    'mkdir -p "$zfslock_locks_dir" "$zfslock_pids_dir"'
+)
+
+
+def lock_is_free(dataset, lock_type="w"):
+    """Ask the lock manager whether *dataset* can be locked now."""
+    proc = subprocess.run(
+        [
+            "bash",
+            "-c",
+            (
+                f"{_LOCK_MANAGER_PREAMBLE}; zfslock_init; "
+                f"zfslock_check {shlex.quote(dataset)} {shlex.quote(lock_type)}"
+            ),
+        ],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=_lock_manager_env(),
+        check=False,
+    )
+    return proc.returncode == 0
+
+
+def _children_of(pid):
+    """PIDs of *pid*'s direct children (Linux procfs); empty if it is gone."""
+    try:
+        with open(f"/proc/{pid}/task/{pid}/children") as fh:
+            return [int(token) for token in fh.read().split()]
+    except (OSError, ValueError):
+        return []
+
+
+class LockBlocker:
+    """A background process holding one dataset's lock until released.
+
+    It takes the lock the way a job does — bashinit's lock plumbing and the
+    lock manager's own acquire — so a contender meets a real conflict with a
+    live holder.  The holder's life is bounded; ``release()`` ends it sooner
+    by ending its sleep, after which the lock manager's exit trap removes
+    the lock.  Usable as a context manager: ``with LockBlocker(ds) as blocker:
+    blocker.hold()``.
+    """
+
+    def __init__(self, dataset, lock_type="w", description="e2e lock blocker", lifetime=600):
+        self.dataset = dataset
+        # The trailing echo keeps the sleep a child of the holder, so the
+        # sleep alone can be signalled and the holder then exits on its own.
+        script = (
+            f"{_LOCK_MANAGER_PREAMBLE}; zfslock_init; "
+            f"zfslock_acquire {shlex.quote(dataset)} {shlex.quote(lock_type)} "
+            f'{shlex.quote(description)}; rc=$?; echo "BLOCKER-RC=$rc"; '
+            f"[[ $rc -eq 0 ]] && sleep {int(lifetime)}; echo BLOCKER-DONE"
+        )
+        self.proc = subprocess.Popen(
+            ["bash", "-c", script],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=_lock_manager_env(),
+            start_new_session=True,
+        )
+
+    def hold(self):
+        """Wait (bounded) for the holder's report; fail unless it got the lock."""
+        deadline = time.monotonic() + 15
+        seen = b""
+        fd = self.proc.stdout.fileno()
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([fd], [], [], 0.2)
+            if not ready:
+                if self.proc.poll() is not None:
+                    break
+                continue
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            seen += chunk
+            # Regex: BLOCKER-RC=(\d+)
+            # Purpose: Find the holder's acquisition report, the one line the
+            #          blocker script prints after zfslock_acquire returns.
+            # Group 1: Acquire status; 0 means the holder owns the lock
+            # Examples:
+            #   b"BLOCKER-RC=0"  -> match
+            #   b"HOLDER-RC=0"   -> no match
+            match = re.search(rb"BLOCKER-RC=(\d+)", seen)
+            if match:
+                rc = int(match.group(1))
+                if rc != 0:
+                    raise E2EError(
+                        f"lock blocker could not take '{self.dataset}' (rc={rc}): "
+                        f"{seen.decode(errors='replace')[-400:]}"
+                    )
+                return
+        raise E2EError(
+            f"lock blocker gave no acquisition report for '{self.dataset}': "
+            f"{seen.decode(errors='replace')[-400:]}"
+        )
+
+    def release(self):
+        """End the holder's sleep and wait (bounded) for its exit and release."""
+        if self.proc.poll() is None:
+            for child in _children_of(self.proc.pid):
+                try:
+                    os.kill(child, signal.SIGTERM)
+                except (ProcessLookupError, PermissionError):
+                    pass
+        try:
+            self.proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            os.killpg(self.proc.pid, signal.SIGKILL)
+            self.proc.wait(timeout=15)
+            raise E2EError(f"lock blocker for '{self.dataset}' would not exit")
+        finally:
+            self.proc.stdout.close()
+
+    def __enter__(self):
+        self.hold()
+        return self
+
+    def __exit__(self, *_exc):
+        self.release()
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -1893,6 +2112,185 @@ def backup_prune(h):
     # ... while the offsite-labeled snapshot is untouched by the
     # dailybackup prune.
     assert_snapshot(f"{src}{snap}")
+
+
+def _require_lock_released(h, dataset):
+    """Post-condition of every blocker scenario: the holder's lock is gone."""
+    if not lock_is_free(dataset):
+        raise E2EError(f"the lock blocker left '{dataset}' locked")
+
+
+def _lock_menu_step():
+    """A bare lock-manager contender for one dataset; no pool is needed.
+
+    The step prints the contender's return code: 2 when the menu's answer
+    skipped the dataset, 1 when the conflict aborted it.  It sources this
+    tree's bashinit by name (not the home-folder link), like the blocker,
+    so the two always share one helper library.
+    """
+    dataset = f"zfstest1/{DATASET_PREFIX}-menu-{os.getpid()}-{uuidlib.uuid4().hex[:6]}"
+    bashinit = shlex.quote(os.path.join(BIN_DIR, "bashinit"))
+    body = (
+        f"source {bashinit}; bashinit; "
+        f'mydir="{BIN_DIR}"; source "$mydir/zfslockmanager"; zfslock_init; rc=0; '
+        f'zfslock_wait_or_resolve "{dataset}" "w" "e2e menu contender" || rc=$?; '
+        'echo "CONTENDER-RC=$rc"'
+    )
+    step = BashStep(["bash", "-c", body], "e2e: lock conflict menu", is_rsync=False, fatal=True)
+    return step, dataset
+
+
+def _one_menu_question(result):
+    """Fail unless exactly the lock conflict menu was held; return its request id."""
+    if len(result.prompts) != 1 or "Choice [W/R/S/A/F]" not in result.prompts[0][1]:
+        raise E2EError(f"expected the lock conflict menu as the one question: {result.prompts}")
+    return result.prompts[0][0]
+
+
+@scenario("lock-menu-held-prompt", level="none")
+def lock_menu_held_prompt(h):
+    """The lock manager's conflict menu as one held question, answered `S`.
+
+    Pool-free twin of lock-conflict-held-prompt: the launch shape is Run
+    Now's, the menu arrives as a single held question, the reply `S` makes
+    the contender report a skip, and the run stays attended.
+    """
+    step, dataset = _lock_menu_step()
+    with LockBlocker(dataset, description="e2e menu holder"):
+        with AttachedRun(answer="S") as executor:
+            result = h.run_with(executor, step, timeout=60, allow_prompts=True)
+            marked = os.path.exists(executor.marker_file)
+    request_id = _one_menu_question(result)
+    if result.acks != [(request_id, "")]:
+        raise E2EError(f"question not released as answered: {result.acks}")
+    h.require_output(result, "CONTENDER-RC=2")
+    h.require_output(result, "e2e menu holder")
+    if "No answer within" in result.output:
+        raise E2EError(f"an answered question was reported unanswered:\n{result.tail()}")
+    if marked:
+        raise E2EError("an answered question marked the run unattended")
+
+
+@scenario("lock-menu-unanswered", level="none")
+def lock_menu_unanswered(h):
+    """The same menu with nobody answering: the run goes on unattended.
+
+    Pool-free twin of lock-conflict-unattended: the question runs out its
+    bound and is released as `unanswered`, the marker is written, the
+    lock manager waits its bounded headless wait, and the contender reports
+    an abort.
+    """
+    step, dataset = _lock_menu_step()
+    started = time.monotonic()
+    with LockBlocker(dataset, description="e2e menu holder"):
+        with AttachedRun(answer=None) as executor:
+            result = h.run_with(executor, step, timeout=60, allow_prompts=True)
+            # Read before the context ends: it owns the marker's directory.
+            marked = os.path.isfile(executor.marker_file)
+    elapsed = time.monotonic() - started
+    request_id = _one_menu_question(result)
+    if result.acks != [(request_id, "unanswered")]:
+        raise E2EError(f"question not released as unanswered: {result.acks}")
+    h.require_output(result, f"No answer within {ATTACHED_BOUND_SECONDS}s; continuing unattended")
+    if not marked:
+        raise E2EError("an unanswered question wrote no unattended marker")
+    h.require_output(result, "CONTENDER-RC=1")
+    h.require_output(result, f"waited {ATTACHED_HEADLESS_WAIT_SECONDS}s")
+    # Bound, then headless wait: not sooner, and never unbounded.
+    least = int(ATTACHED_BOUND_SECONDS) + int(ATTACHED_HEADLESS_WAIT_SECONDS)
+    if elapsed < least or elapsed > 30:
+        raise E2EError(f"run took {elapsed:.1f}s; expected {least}s or a little more")
+
+
+def _conflicting_backup_step(h):
+    """A backup send/receive step whose source dataset is locked by a holder.
+
+    Returns (step, source dataset, blocker). The lock manager meets the
+    conflict on the source lock, before anything is sent.
+    """
+    src = h.registry.create("zfstest1", "lkconf")
+    step = build_backup_step(src, "zfstest2", backup_variables(doincrementals="N"), fresh_snap())
+    blocker = LockBlocker(src, description="e2e holder of the source lock")
+    blocker.hold()
+    return step, src, blocker
+
+
+@scenario("lock-conflict-held-prompt")
+def lock_conflict_held_prompt(h):
+    """A Run Now step meets a lock conflict and its question is answered.
+
+    The launch shape is Run Now's (pty, prompt protocol, question bound).
+    The lock manager's menu arrives as one held question carrying the choice
+    prompt; the reply `S` skips the dataset, nothing is sent, and the step
+    ends rc=0. The run stays attended: no unattended marker is written.
+    """
+    step, src, blocker = _conflicting_backup_step(h)
+    try:
+        with AttachedRun(answer="S") as executor:
+            result = h.run_with(executor, step, timeout=90, allow_prompts=True)
+            # Read before the context ends: it owns the marker's directory.
+            marked = os.path.exists(executor.marker_file)
+    finally:
+        blocker.release()
+    _require_lock_released(h, src)
+    if len(result.prompts) != 1:
+        raise E2EError(f"expected one held question, got {result.prompts}")
+    if "Choice [W/R/S/A/F]" not in result.prompts[0][1]:
+        raise E2EError(f"held question is not the lock conflict menu: {result.prompts[0]!r}")
+    if result.acks != [(result.prompts[0][0], "")]:
+        raise E2EError(f"question not released as answered: {result.acks}")
+    h.require_output(result, f"Skipping dataset {src} (lock conflict on source)")
+    h.require_output(result, "e2e holder of the source lock")
+    if "No answer within" in result.output:
+        raise E2EError(f"an answered question was reported unanswered:\n{result.tail()}")
+    if marked:
+        raise E2EError("an answered question marked the run unattended")
+    dest = dest_path_for("zfstest2", src)
+    if zfs("list", "-H", "-o", "name", dest, check=False).returncode == 0:
+        h.registry.register(dest)
+        raise E2EError(f"a skipped dataset was still sent to {dest}")
+
+
+@scenario("lock-conflict-unattended")
+def lock_conflict_unattended(h):
+    """The same conflict with nobody answering: the run goes on unattended.
+
+    The held question runs out its short bound: the helper releases it with
+    the reason `unanswered`, writes the unattended marker, and says so with
+    a WARN. The lock manager then takes its bounded headless wait instead of
+    the menu's unbounded one, and the step ends with the lock-abort code (9).
+    """
+    step, src, blocker = _conflicting_backup_step(h)
+    started = time.monotonic()
+    try:
+        with AttachedRun(answer=None) as executor:
+            result = h.run_with(executor, step, expect_rc=9, timeout=90, allow_prompts=True)
+            # Read before the context ends: it owns the marker's directory.
+            marked = os.path.isfile(executor.marker_file)
+    finally:
+        blocker.release()
+    elapsed = time.monotonic() - started
+    _require_lock_released(h, src)
+    if len(result.prompts) != 1 or "Choice [W/R/S/A/F]" not in result.prompts[0][1]:
+        raise E2EError(f"expected the lock conflict menu as the one question: {result.prompts}")
+    if result.acks != [(result.prompts[0][0], "unanswered")]:
+        raise E2EError(f"question not released as unanswered: {result.acks}")
+    h.require_output(result, f"No answer within {ATTACHED_BOUND_SECONDS}s; continuing unattended")
+    if not marked:
+        raise E2EError("an unanswered question wrote no unattended marker")
+    h.require_output(result, "Backup operation aborted due to lock conflict on source")
+    h.require_output(
+        result,
+        f"waited {ATTACHED_HEADLESS_WAIT_SECONDS}s",
+    )
+    # Bound, then headless wait: not sooner, and never unbounded.
+    least = int(ATTACHED_BOUND_SECONDS) + int(ATTACHED_HEADLESS_WAIT_SECONDS)
+    if elapsed < least or elapsed > 60:
+        raise E2EError(f"run took {elapsed:.1f}s; expected {least}s or a little more")
+    dest = dest_path_for("zfstest2", src)
+    if zfs("list", "-H", "-o", "name", dest, check=False).returncode == 0:
+        h.registry.register(dest)
+        raise E2EError(f"an aborted dataset was still sent to {dest}")
 
 
 @scenario("restore-manifest-replay")

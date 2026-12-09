@@ -100,8 +100,16 @@ the profile's cron day-of-week ordinal (for example `6#2`, second Saturday);
 without it, a manual run on a non-matching day is skipped exactly like a
 scheduled run.  The GUI's **Run Now** button uses the same flag.
 
-The runner operates in headless mode.  By default it waits up to 10 minutes
-when a ZFS step encounters a dataset lock conflict, then aborts if the lock is still held.  
+The runner is interactive when it is started from a terminal: a step that asks
+a question — the wait/resolve menu of a dataset lock conflict, a confirmation
+from a user script — asks it on that terminal and waits for your answer.
+Without a terminal (from cron, or with input redirected) the runner operates
+headless: by default it waits up to 10 minutes when a ZFS step encounters a
+dataset lock conflict, then aborts if the lock is still held.  The GUI's
+**Run Now** gives a run its own answer channel: a question appears in the
+GUI's bottom panel, and one left unanswered for ten minutes is released with
+a warning so the run continues like a scheduled run (see the
+[GTK GUI guide](gtk-gui.md#run-now)).
 
 ## Concurrent execution
 

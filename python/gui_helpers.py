@@ -1295,13 +1295,102 @@ class DirtyTracker:
 # Modal dialog dimming
 # ---------------------------------------------------------------------------
 
-# Opacity applied to every other toplevel window while a modal dialog is open.
-MODAL_DIM_OPACITY = 0.6
+# Darkness of the sheet laid over every other window's contents while a
+# modal dialog is open: black at this alpha (0 = invisible, 1 = solid black).
+MODAL_DIM_DARKNESS = 0.4
 
-# Open modal dialogs, innermost last, and the opacity each dimmed window had
-# before the innermost modal took over (restored when the stack empties).
+# Open modal dialogs, innermost last, and the sheet covering each dimmed
+# window's contents (removed when the stack empties).
 _modal_dim_stack = []
-_dim_priors = {}
+_dim_sheets = {}
+
+
+class _ModalSheet:
+    """A translucent black sheet laid over one window's contents.
+
+    The sheet is a layer INSIDE the target window: the window's own content
+    widget is wrapped in a Gtk.Overlay and the sheet becomes the overlay's
+    top layer, filling the window. The window manager never sees the sheet,
+    so it cannot be stacked over the modal, follow the user to another
+    workspace, or outlive the GUI. It is a visual cue only: insensitive
+    and passed through by the overlay, it leaves pointer behaviour exactly
+    as it was — the modal grab remains the one thing that blocks input.
+
+    Construction raises when *target* cannot take a sheet (no single
+    content widget, or a mock), which _modal_sheet_for turns into "not
+    covered".
+    """
+
+    def __init__(self, target):
+        self.target = target
+        self.overlay = None
+        if target.get_toplevel() is not target:
+            raise RuntimeError("target is not a toplevel")
+        content = target.get_child()
+        if content is None:
+            raise RuntimeError("target has no content widget")
+        self.content = content
+
+        # Everything that can fail is built and wired BEFORE the target is
+        # touched, so a failure here leaves the window exactly as it was.
+        # The sheet needs a window of its own (EventBox): drawn as a plain
+        # no-window widget it would hide under the content's own windows.
+        sheet = Gtk.EventBox()
+        sheet.set_app_paintable(True)
+        sheet.set_halign(Gtk.Align.FILL)
+        sheet.set_valign(Gtk.Align.FILL)
+        sheet.set_hexpand(True)
+        sheet.set_vexpand(True)
+        sheet.set_can_focus(False)
+        sheet.set_sensitive(False)
+        sheet.connect("draw", self._on_draw)
+
+        overlay = Gtk.Overlay()
+        overlay.add_overlay(sheet)
+        overlay.set_overlay_pass_through(sheet, True)
+
+        target.remove(content)
+        try:
+            overlay.add(content)
+        except Exception:
+            target.add(content)
+            raise
+        target.add(overlay)
+        # Only the new widgets are shown: the content widget keeps the
+        # visibility its own code gave it (show_all would reveal what the
+        # app hid on purpose).
+        overlay.show()
+        sheet.show()
+        self.overlay = overlay
+        self.sheet = sheet
+
+    @staticmethod
+    def _on_draw(_widget, cr):
+        cr.set_source_rgba(0.0, 0.0, 0.0, MODAL_DIM_DARKNESS)
+        cr.paint()
+        return False
+
+    def close(self):
+        """Put the content widget back as the window's direct child."""
+        overlay, self.overlay = self.overlay, None
+        self.sheet = None
+        try:
+            if overlay is None or self.target.get_child() is not overlay:
+                return  # the window went away with its sheet; nothing to restore
+            overlay.remove(self.content)
+            self.target.remove(overlay)
+            self.target.add(self.content)
+            overlay.destroy()
+        except Exception:
+            return  # the window went away with its sheet; nothing to restore
+
+
+def _modal_sheet_for(window):
+    """Return a sheet covering *window*'s contents, or None when it can't."""
+    try:
+        return _ModalSheet(window)
+    except Exception:
+        return None  # no content widget, destroyed, or mock: leave untouched
 
 
 def _modal_dim_toplevels():
@@ -1317,20 +1406,20 @@ def _modal_dim_toplevels():
 
 
 def _dim_window(window):
-    if window in _dim_priors:
-        return  # dimmed by an outer modal already; keep the original prior
-    try:
-        _dim_priors[window] = window.get_opacity()
-        window.set_opacity(MODAL_DIM_OPACITY)
-    except Exception:
-        return  # undimmable window (mock or destroyed); leave it untouched
+    if window in _dim_sheets:
+        return  # dimmed by an outer modal already; keep that sheet
+    sheet = _modal_sheet_for(window)
+    if sheet is not None:
+        _dim_sheets[window] = sheet
 
 
 def _undim_window(window):
-    try:
-        window.set_opacity(_dim_priors.pop(window, 1.0))
-    except Exception:
-        _dim_priors.pop(window, None)
+    sheet = _dim_sheets.pop(window, None)
+    if sheet is not None:
+        try:
+            sheet.close()
+        except Exception:
+            return  # sheet already gone with its window
 
 
 def _push_modal_dim(dialog):
@@ -1351,7 +1440,7 @@ def _pop_modal_dim(dialog):
         # strength; the windows it dimmed stay dimmed until it closes too.
         _undim_window(_modal_dim_stack[-1])
     else:
-        for window in list(_dim_priors):
+        for window in list(_dim_sheets):
             _undim_window(window)
 
 
@@ -1372,8 +1461,8 @@ def dimmed_modal(dialog):
 def run_dialog(dialog):
     """Run a modal Gtk.Dialog with every other toplevel window dimmed.
 
-    The dim marks those windows as disabled while the modal blocks their
-    input; each window's previous opacity is restored when the dialog
+    A translucent black sheet covers each window's contents for as long as
+    the dialog blocks their input; every sheet is removed when the dialog
     closes. Returns the dialog's response unchanged.
     """
     with dimmed_modal(dialog):
@@ -2042,8 +2131,10 @@ def collect_dataset_busy_reasons(target, repo=None, *, for_export=False, scan_ca
                     BusyReason(
                         category="receive_token",
                         dataset=target,
-                        detail="Dataset has an active or interrupted receive (resume token present).",
-                        action="Abort with 'zfs receive -A <dataset>' or allow it to complete.",
+                        detail=(
+                            "Dataset has an active or interrupted receive (resume token present)."
+                        ),
+                        action=("Abort with 'zfs receive -A <dataset>' or allow it to complete."),
                     )
                 )
         except (subprocess.CalledProcessError, FileNotFoundError):
@@ -3340,12 +3431,19 @@ def create_info_panel(app):
     app.input_strip_frame.set_no_show_all(True)
     app.input_strip_scroll = Gtk.ScrolledWindow()
     app.input_strip_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-    # Cap the strip near four rows; further held prompts scroll inside it.
+    # The strip hugs its rows up to this cap; further held prompts scroll
+    # inside it.  A scrolled window passes its content's height on only
+    # when asked, so without the second call the cap has nothing to cap.
     app.input_strip_scroll.set_max_content_height(96)
+    app.input_strip_scroll.set_propagate_natural_height(True)
     app.input_strip = Gtk.ListBox()
     app.input_strip.set_selection_mode(Gtk.SelectionMode.NONE)
     app.input_strip_scroll.add(app.input_strip)
     app.input_strip_frame.add(app.input_strip_scroll)
+    # show_all() stops at the no-show-all frame and never reaches what it
+    # holds, so the strip is shown here.  The frame stays hidden: only its
+    # own visibility decides whether a held question is drawn.
+    app.input_strip_scroll.show_all()
     panel_box.pack_start(app.input_strip_frame, False, False, 0)
 
     app._log_auto_scroll = True

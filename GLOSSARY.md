@@ -29,6 +29,17 @@ write. ZFS filesystem ACLs exist too (`acltype` and friends — a
 locally-set one simply rides the property manifests like any other
 dataset property), but nothing in the repository manages them directly.
 
+## answer channel
+
+The way a run's questions reach a person who can reply. A run has one when
+the GUI launched it with the input hold channel (a tab Run job, a dataset
+action, or a Schedule-tab Run Now profile) or when it was started from a
+terminal; such a run is *interactive* and may ask. A run without one — from
+cron, or with input redirected — is *headless*: it never asks, a lock
+conflict waits a bounded time and then aborts, and a yes/no question takes
+its default answer. One rule covers every launcher: a step may wait for an
+answer only when its run has an answer channel.
+
 ## ashift
 
 The power-of-two exponent behind a ZFS pool's on-disk block size:
@@ -155,13 +166,12 @@ or lateral jump after that first deliberate rewind, so a walk can only
 age forward. Related: world variant.
 ## compositing
 
-A desktop feature that lets the window manager draw windows with
-transparency. The GUI's modal-dialog dimming fades every other window
-while a dialog is open, and that fade is an opacity effect, so it needs
-a compositing manager — enabled by default on Cinnamon and most Linux
-desktops. Without compositing the dimming silently does nothing: the
-other windows stay at full appearance and the dialog still blocks input
-normally.
+A desktop feature that lets windows be drawn with transparency. The
+GUI's modal-dialog dimming paints a translucent black sheet over every
+other window's contents while a dialog is open; on a composited desktop
+the sheet blends with what is under it, and without compositing it
+renders as a flat dark tint. Either way the sheet is only a visual cue:
+the dialog blocks input on its own. See modal sheet, window manager.
 
 ## config version
 
@@ -496,6 +506,17 @@ pools. In the test suites the GTK layer is faked with the `mock_gtk`
 context so GUI code can be tested headless, and the one realized-window
 check runs under a private Xvfb display.
 
+## hangup
+
+What the kernel does to a job whose terminal goes away: it sends the job
+the hangup signal (SIGHUP), which ends it. A job started as its own
+session with a terminal on stdin has that terminal as its controlling
+terminal, so it is hung up the moment the other end closes — which is
+what happens to a Run Now step when the GUI is killed: before the step
+can notice that its answer channel closed, it is hung up. The step's
+exit cleanup still runs, and the profile runner records the hangup as a
+closed answer channel (rc 9).
+
 ## hold tag
 
 A named bookmark placed on a snapshot (`zfs hold`) that refuses its
@@ -552,9 +573,11 @@ prompt; the ask helpers (`ask_yn`/`ask_line`, `input_hold`) also print
 `ZFSU-INPUT-REQ` marker lines that the job runner intercepts and turns
 into an answering panel in the GUI (`ZFSUTILITIES_INPUT_HOLD=Y` arms the
 helpers). The typed answer flows back through the PTY as if it were
-keyed into a terminal window. Without the GUI the helpers ask on the
-terminal directly. The mechanics live with BackupRunner in the
-python-modules reference.
+keyed into a terminal window. A Schedule-tab Run Now profile gets the
+same channel, with a time limit on each question (see unattended run).
+Without the GUI the helpers ask on the terminal directly. The mechanics
+live with BackupRunner (tab jobs), profile_run (Run Now), and
+input_channel in the python-modules reference.
 
 ## invariant sweep
 
@@ -823,6 +846,18 @@ principal mocks: `mock_gtk` (fake GTK widgets), `MockSubprocess`
 the bash suites. The standing rule is mock fidelity: a mock must model
 the real tool's actual behavior, because an unfaithful mock lets tests
 pass vacuously — green while proving nothing.
+
+## modal sheet
+
+The translucent black layer the GUI lays over the contents of each of
+its other windows while a modal dialog is open — the "darkened, as if
+under a black sheet" look that replaced the older see-through fade. The
+sheet is a layer INSIDE the window (the window's own contents are wrapped
+in an overlay), not a window of its own: the desktop never places it, so
+it cannot cover the dialog, follow the user to another workspace, or
+outlive the GUI, and it takes no input — the dialog blocks input on its
+own. The window's title bar is drawn by the desktop and stays normal.
+Related: compositing, window manager.
 
 ## mount namespace
 
@@ -1450,6 +1485,19 @@ mint template profile's install path. Its post-install hook
 (`ubiquity/success_command`) is where the profile lands the ssh key,
 packages, hostname, serial grub, and the finishing poweroff.
 
+## unattended run
+
+A run with no one at the console to answer it. A scheduled (cron) run is
+unattended from the start. An interactive run becomes unattended when one
+of its questions runs out of time (`ZFSUTILITIES_INPUT_HOLD_TIMEOUT`, set
+by the launcher; ten minutes for a Run Now run): the question is released
+with a WARN, the job takes its non-interactive answer, and every later
+question of that run is answered the same way without being asked — the
+switch is sticky for the run. The run records this in a small marker file
+(`<profile>.unattended`, beside the profile lock) that the prompt helpers
+check. Distinct from a closed answer channel, which nobody can answer ever
+again: that ends the job (exit 9) instead of carrying on.
+
 ## Wayland
 
 The display-server protocol modern Linux desktops use to put windows
@@ -1461,6 +1509,17 @@ the plumbing around the GUI: finding the logged-in desktop user for
 run-completion notifications works by asking who owns the X11 display
 socket, and there is no Wayland equivalent of X11's ask-every-window
 query. Wayland-session support is a parked thread in SESSION_NOTES.md.
+
+## window manager
+
+The desktop program that places windows on screen, draws their title bars
+and decides which one is on top and which workspace it belongs to
+(Cinnamon's is called Muffin). A window the GUI creates for itself is at
+the window manager's mercy — which is why the modal sheet is a layer
+inside the window instead. Test displays made with Xvfb have no window
+manager at all, so they cannot show stacking, workspace or focus
+problems; that needs a real desktop session (the j28-gui-modal-sheet
+ITF journey). See modal sheet.
 
 ## worktree
 

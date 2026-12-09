@@ -79,6 +79,29 @@
   config was copied. A unit installed from the earlier text needs the
   new command applied by hand.
 
+- **A snapshot kept by its minimum age no longer raises a warning.**
+  `zfsdelsnap` reported a snapshot that is younger than the minimum age
+  as `WARN`, although keeping it is the expected outcome of the policy.
+  The line is now `VERB`: it is kept in the session log and is shown in
+  the GUI log viewers, but it stays off the terminal unless the message
+  gate is `VERB` or `DEBUG`. The snapshot is still kept.
+
+- **A held question is now shown above the Input box.** The strip that
+  lists the waiting questions was never drawn. Since 0.116.0 a held
+  question produced no entry in it, although the question could still be
+  read in the log and answered. The strip now shows each held question
+  with its action number and the name of the job or profile that asked.
+  It grows with the questions it holds, up to about four rows, and
+  scrolls inside.
+
+- **A Run Now run keeps its record when the GUI goes away.** If the GUI
+  was killed or crashed during a Run Now run, the rest of that run left
+  no log lines, no end marker, and no history entry. The runner now
+  notices once that the GUI is gone and keeps writing the session log to
+  the end. A question that was waiting can no longer be answered, so the
+  run ends as failed (rc 9). The step's cleanup has run by then:
+  nothing is left running or locked.
+
 ### Added
 
 - **A lock names the job it was taken for.** A lock record carries a
@@ -118,6 +141,24 @@
   guest, refused to a second ask, and free after a release that leaves
   nothing behind.
 
+- **Run Now can ask you questions.** A profile started with **Run Now** on
+  the Schedule tab always ran unattended. A dataset lock held by another
+  job ended the run after a fixed wait, and a step's question was never
+  shown. Run Now now gives the run the same numbered-question channel as
+  the tab's Run buttons. The question appears in the strip above the
+  **Input** box under the profile's name; answer it there as `N answer`,
+  for example `1 S`. The session log records that the run waited and
+  when it was answered. A profile started by hand from a terminal asks on
+  that terminal.
+
+- **An unanswered question does not hold a Run Now run forever.** After
+  ten minutes without an answer the question is released with a warning.
+  The run then carries on the way a scheduled run would, for the rest of
+  that run. A dataset lock conflict waits its bounded time and then
+  aborts; a yes/no question takes its default answer. To change the wait,
+  set `ZFSUTILITIES_INPUT_HOLD_TIMEOUT` (seconds) in the environment the
+  GUI is started from. `0` waits without limit.
+
 ### Changed
 
 - **A skipped scenario fails the end-to-end driver (test
@@ -134,6 +175,61 @@
 - **The strict-mode suite guards one more pattern (test framework).** A
   bare indexed read of an array a bash file fills with `read -a` fails
   the suite.
+
+- **Other windows darken differently while a dialog is open.** The GUI
+  used to fade every other window to a see-through look; it now lays a
+  dark, translucent sheet over each window's contents. The window's
+  title bar keeps its normal appearance. The sheet is part of the window
+  itself, so it cannot cover the dialog, take the mouse away from it,
+  follow you to another workspace, or stay behind after the dialog
+  closes or the GUI exits. The windows are still blocked until the
+  dialog closes. Without desktop compositing the sheet shows as a flat
+  dark tint instead of a see-through one.
+
+- **A run without an answer channel cannot wait on input.** A profile run
+  that nobody can answer (from cron, or with input redirected) gave its
+  steps the runner's own stdin to read. Those steps now get nothing to
+  wait on, so a question takes its unattended answer at once. A run with
+  an answer channel (Run Now, or a terminal) keeps it.
+
+### Developer
+
+- New developer test `j28-gui-modal-sheet`: runs the installed GUI in a
+  real Cinnamon session and checks the modal dialog from outside the
+  process (windows owned, keyboard and mouse, workspace switch, nothing
+  left behind, clean exit). Anything the window manager can see should
+  pass this journey; the Xvfb checks cannot see window stacking.
+- New realized-window check for the modal sheet (private Xvfb): the
+  sheet is a layer inside the window, fills it without resizing it,
+  blocks no input on its own, and the original content widget is
+  restored on close.
+- New developer test `j29-gui-run-now-interactive`: shares j28's real
+  Cinnamon desktop and starts a profile with Run Now against a held
+  dataset lock. It checks that a typed answer reaches the question, that
+  an unanswered question is released at its bound, and that killing the
+  GUI while a question waits leaves a complete record and nothing
+  running.
+- New realized-window check for a Run Now question (private Xvfb): the
+  product's own bottom panel holds, draws, and releases a question
+  through the real Schedule-page launch, and the strip grows to its cap.
+- New modules `python/input_channel.py` (the prompt protocol's shared
+  transport) and `python/profile_run.py` (the GUI's supervisor for a
+  Run Now process). `BackupRunner` and `profile_runner` share its marker
+  regex and line assembler, and both open the job's pseudo-terminal
+  through `input_channel.open_silent_pty()`.
+- `bashinit` has one test for "can anyone answer?", `stdin_is_interactive`;
+  the prompt helpers, the lock manager's conflict menu, and the
+  send/receive decision gates all use it. A held question is bounded by
+  `ZFSUTILITIES_INPUT_HOLD_TIMEOUT`, marks its run unattended through
+  `ZFSUTILITIES_UNATTENDED_MARKER` when the bound runs out, and ends the
+  job (exit 9) when its answer channel closes.
+- New payload e2e scenarios for a Run Now step at a dataset lock
+  conflict, answered and unanswered (`lock-conflict-*`, real pools), with
+  pool-free twins of the lock manager's menu (`lock-menu-*`).
+- New test suites `test_input_channel`, `test_profile_run`, and
+  `test_run_now_input_realized`.
+- The documented ShellCheck command also lints the staging and
+  GUI-driver scripts under `tests/integrated/survey/`.
 
 ## 0.145.2
 

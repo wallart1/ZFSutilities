@@ -228,7 +228,7 @@ function delsnap {
         age_days=$(snapshot_age_days "$snaptoremove")
 
         if [[ $age_days -ge 0 && $age_days -lt $minage ]]; then
-            log_msg "WARN: Snapshot $snaptoremove is only $age_days days old." \
+            log_verb "Snapshot $snaptoremove is only $age_days days old." \
                 "Minimum age is $minage days."
             zfslock_release "$delsnap_lock"
             return 1

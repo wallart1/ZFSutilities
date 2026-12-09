@@ -35,9 +35,13 @@
 
 ---
 
-## `dimmed_modal` dims windows through GTK calls deprecated since 3.8
+## Payload e2e steps load `~/bashinit`, which can name another checkout's helpers
 
-- Discovered 2026-12-06 (pub lane, 0.145.3 wrap-up), as two `DeprecationWarning` lines in the Python test output.
-- Where: `python/gui_helpers.py`, `dimmed_modal`. It reads and sets each window's opacity with `Gtk.Window`'s own `get_opacity` and `set_opacity`, which GTK deprecated in favor of `Gtk.Widget`'s. The file is unchanged since 0.145.2.
-- Consequence: none today — the calls work on GTK 3.24 — but every use logs a deprecation warning, and the coding policies rule out deprecated features. The quit-wait dialog of 0.145.3 uses the helper, so the warning now shows in the quit path's tests as well.
-- Fix direction: call the widget methods (`Gtk.Widget.set_opacity(window, …)`), or dim with a layer inside the window instead of the window's opacity. Decide it at the lane merge, where the other lane's modal-dialog design lands, so the helper is not changed twice.
+- Discovered 2026-12-05 while adding the lock-conflict payload scenarios (interactive Run Now).
+- Every GUI payload opens with `source ~/bashinit` (`python/command_builders.py`), and `PtyExecutor.ensure_bashinit()` in `tests/python/e2e_support.py` creates that link only when it is missing.
+- On a host with several checkouts the link names one of them. Here `~/bashinit` resolves to `zfsutilities-pub/bin/bashinit`, so a payload e2e run in this checkout mixes this checkout's scripts (`mydir="<this checkout>/bin"`) with the other checkout's helper functions.
+- The mix is silent while the two helper libraries agree. It shows only when a helper exists in one checkout alone: the new pool-free lock-menu scenario failed here with `stdin_is_interactive: command not found` until it was pointed at this checkout's `bashinit` by name.
+- A passing payload e2e result therefore does not establish that this checkout's `bashinit` works, and a failing one can blame the wrong checkout.
+- Established by resolving the link and by that failing run; the silent case was not reproduced (nothing fails in it).
+- The ITF guest is not affected: journey j11 installs the tree under test, so the link and the scripts are the same files.
+- Fix direction: make `ensure_bashinit()` a precondition — the link's target must have the same content as this checkout's `bin/bashinit`; otherwise skip (pytest) or fail (guest driver) naming both trees.

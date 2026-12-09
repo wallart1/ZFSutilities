@@ -42,6 +42,185 @@ here. Pruned history remains recoverable from git.
   manifest (six pip packages, 15 single-node and 4 two-node OS packages,
   `actions/checkout`).
 
+(pub2 lane history block — unioned at the 0.145.3 lane merge of pub2 into pub on 2026-12-08; prune it at the next release prune.)
+
+(2026-10-26 release prune: the 0.133.0 combined release — pub's
+per-enclosure rate governance campaign (P1-P3) with the j12
+interrupted-upgrade journey and the wrap-up fixes, and via the lane
+merges pub2's iSCSI resilience M5+M6 (repair-vm-disk-refs,
+export-iscsi-state --print-map, j13/j14, the F-026 fence gate fix)
+with the itf run lock and orphan fence, and pub3's scheduler
+%-escape fix, checkagainst ui_state resurrection fix, unsaved-changes
+quit guard, cron breadcrumbs, Performance fixes, README screenshots,
+and the changelog archive split — are committed (3187f7e, d7a8b38,
+0111e0f), pushed to origin main, tagged v0.133.0, and released; those
+entries were removed, recoverable via `git log`.)
+
+(2026-10-31 release prune: the 0.134.0–0.136.0 releases — pub's
+enclosure P4/P5 GUI, the iSCSI boot-incident hardening (0.135.0), the ITF
+recovery campaign G0–G5 with repair plans 022–024, pub2's shadowed-mount
+fence/cancel/mount-order work and 0.136.0's restore resume + Logs
+Miscellaneous list + sidebar tab-red, pub3's Datasets Show Details work
+and 0.136.0's notifications, and both lane-merge turn records — are
+committed, pushed to origin main (0111e0f..55d4c3d), and released as
+v0.136.0 (0.134.0/0.135.0 shipped untagged inside the same push); those
+entries were removed, recoverable via `git log`.)
+
+(2026-11-02 release prune: the 0.137.0 combined release — pub's
+storage-IP portal binding and state-map ACL grants dimension (repair
+plans 025/026) with the CI TTL-cache follow-ons, pub2's
+config-downgrade safety, natural table sizing, oldest-snapshots
+section, and j19 journey, pub3's tooltips campaign, offsite-pool
+exemption, idempotent unmount, root-cache redirect, and input-prompt
+tint, the second wrap-up (name-based fence ownership, offsite identity
+exemption, SIGTERM budget), and both lane merges — is committed
+(0f02c90..8cf365f), pushed to origin main, tagged v0.137.0, and
+released; those entries were removed, recoverable via `git log`. The
+Zensical-evaluation thread was retired by the 2026-10-26
+no-upstream-watching decision and removed.)
+
+(2026-11-03 campaign prune: the backup property fidelity campaign,
+phases P0–P6, is committed — 8cf365f for the base, then 1c06aea,
+6507911, 53f50aa, 7f3f81e, e623395, 0389018 — and its design and
+behavior live in docs/ (restore.md, offsite-backup.md, daily-backup.md,
+gtk-gui.md, global-variables.md, modules.md, python-modules.md,
+commands.md, messages, itf-coverage.md). The per-phase entries were
+condensed into the campaign summary below; full detail is recoverable
+via git log.)
+(2026-11-03 release prune: the 0.138.0 combined release — pub's backup
+property fidelity campaign P0-P7 with journeys j20/j21 and the F-045/F-046
+finds+fixes, the merged-tree wrap-up, pub2's guest-agent probe fix,
+batched SSH probes, mount-refusal visibility, Survey preload, and
+hold-reapply idempotence, pub3's rolling charts, required matplotlib,
+zero-rate refusal, and R-08's encrypted-aware boot verdict (repair plan
+027), and both lane merges — is committed (bd4f2b3..5586740), pushed to
+origin main, tagged v0.138.0, and released; the cycle entries and both
+lanes' history blocks were removed, recoverable via `git log`.)
+
+(2026-11-05 release prune: the 0.139.0 release — the j22 function
+survey (journey + survey/ engine + both test suites, proven green in
+all three modes: fresh draw, --rerun list replay, release mode against
+v0.138.0), the ITF verdict-time guest teardown + `itf guest sweep`,
+the j05 same-IP staging collision convergence, the zfsaddisk argument
+validation, the j06/j07/j14 four-field record reads, the template
+leftover-clean run-tag match, the two post-0.138.0 CI commits
+(a8263d2/f1b5495), the wrap-up review pass, and the docs/glossary
+updates — is committed in the 0.139.0 release commit on pub main;
+push/tag/release follow at the owner's cue. Design and behavior live
+in docs/ (integrated-testing.md, journeys/README, commands.md,
+coding-policies.md) and GLOSSARY.md. F-047 (cairo missing from the
+gui prereq set) remains the open product finding in FINDINGS.md,
+awaiting a repair-plan decision. The cycle entries were removed,
+recoverable via `git log`.)
+
+(2026-11-10 release prune: the 0.140.0 cycle — the loop-mounted-zvol
+unmount rewrite (device-keyed unmount, zlm fences, idempotent no-ops,
+holder diagnostics; 2026-11-09 entry), the 0.139.0 lane-merge/j11/
+wrap-up-rerun entry (committed at 0871a06), and the wrap-up additions
+below — is committed in the 0.140.0 release commit; recoverable via
+`git log`. Design and behavior live in docs/ (commands.md, modules.md,
+python-modules.md, two-node.md, architecture.md, conventions.md,
+coding-policies.md, gtk-gui.md, proxmox-integration.md, messages) and
+GLOSSARY.md. The alignment out-data decode thread (pub3's, rode
+0.139.0) is condensed to its live remainder below. NOTE: the two
+older "lane history block" markers (0.138.0/0.139.0 pub2 merges) still
+delimit accumulated cross-lane history whose boundaries are not
+cleanly separable from interleaved pub-main entries — a dedicated
+  SESSION_NOTES maintenance pass should remove them wholesale; left
+  intact here rather than risk cutting pub-main's own history on a
+  release commit.)
+
+(2026-11-10 publication pass: 0.139.0 and 0.140.0 are committed,
+pushed to origin main, tagged v0.140.0 (tip-tag precedent; 0.139.0
+ships untagged inside the push, the standing untagged-intermediate
+pattern), and released on GitHub. The dedicated maintenance pass
+happened: the j23 journey entry, the 0.140.0 wrap-up entry, and
+everything below the live-threads section — both accumulated
+lane-history blocks and the 0.138.0-cycle entries — were removed
+wholesale, recoverable via `git log`. Same pass: repair plans 026
+and 027 pruned (both verified by the user-cued j16/j15 reruns of
+2026-11-04); F-048/F-049 pruned from FINDINGS.md; R-08 pruned from
+REQUIREMENTS.md; results/ run dirs cleared except F-047's evidence
+run (one j11 dir stuck behind NFS silly-rename files held open from
+another host — remove when free); the three ITF baseline templates
+apt-upgraded in place via maintenance run
+run-20261110-201017-template-apt, preserving the deliberately stale
+0.118.0 storage product. Unresolved register rewritten in the user's
+plan dir.)
+
+(2026-11-12 publication pass: 0.141.0 is committed (the three-lane
+release + merges + wrap-up `6a33526`), pushed to origin main, tagged
+v0.141.0 (tip-tag precedent), and released on GitHub. Same pass:
+F-047 and F-050 pruned from FINDINGS.md (both verified and shipped in
+0.141.0 — the table is empty); the results/ run dirs cleared,
+including the NFS-stuck j11 dir once it freed; REQUIREMENTS.md and
+repair-plans/ carried nothing published to prune; the Unresolved
+register rewritten in the user's plan dir; memory purged with backup.
+The ITF template apt refresh was skipped at the user's request this
+cycle — templates remain as refreshed 2026-11-10.)
+
+(2026-11-17 publication pass: 0.142.0 is committed (pub 654d776 + the
+release-gate wrap-up through 6042728, the three-lane merges 5b3c7bc /
+a06f1bf, follow-up 14aa645), pushed to origin main (6a33526..6042728),
+tagged v0.142.0, and released on GitHub. Same pass: the 0.142.0 thread
+entries — pub's mint survey leg and release-gate wrap-up (binding
+fences + export-stall recovery), pub2's partition-row pools,
+scrub-pause verification, and the three docs rewrites
+(integrated-testing, data-structures, architecture C4), pub3's
+managed-pool scope, natural dialog sizing, and Detach gate — were
+removed, recoverable via `git log`; the Alignment out-data live
+remainder closed (proof confirmed 2026-11-12, evidence screenshot
+gone). Published-entry pruning of repair-plans / FINDINGS / results /
+REQUIREMENTS, the memory purge with backup, the ITF template apt
+refresh (zfstestvm1, zfstestvm2), and the Unresolved register rewrite
+in the user's plan dir rode the same pass.)
+
+(2026-11-23 publication pass: 0.143.0 is committed (release c80ea85 +
+the lane merges 02417e7 / 75ff153 + the j22 follow-up 23770ae), pushed
+to origin main (6042728..23770ae), tagged v0.143.0, and released on
+GitHub (body = the changelog entry, Released line stripped, Full
+Changelog link appended). Same pass: the 0.143.0 thread entries — the
+J22 world-enrichment phases 1-3, the cycle wrap-up, and the merged-tree
+j22 survey (F-052) — plus both accumulated lane-history blocks (pub2's
+0.142.0/0.143.0 entries, pub3's likewise) were removed, recoverable via
+`git log`; published-entry pruning of repair-plans / FINDINGS / results
+/ REQUIREMENTS, the memory purge, the ITF base-VM apt refresh
+(zfstestvm1, zfstestvm2), and the Unresolved register rewrite in the
+user's plan dir rode the same pass. Follow-ups, same cycle: the CI
+repair commits f3492b5/54cd0c0 (durable laws in agent memory,
+deferred-work note) were tagged v0.143.1 at 54cd0c0 and released with
+generated notes (no changelog entry — test-only point release); pub2
+and pub3 fast-forwarded to 54cd0c0. 0.143.0 was deployed and activated
+on both nodes by the owner (current → versions/0.143.0 verified on
+stewie and tweety 2026-11-24; owner reports no problems so far).)
+
+(2026-11-25 publication pass: 0.144.0 is committed (pub's release b01909d
++ wrap-up c0b673c, pub2's lane wrap-up a2bb0f7 + release 86131bd, pub3's
+full-function/settings work 9b9b3ff + 9f4bb5a + lane wrap-up 036b764 +
+release 2ce6383, the PREEXISTING filing d428b91, both lane merges 78dc4e3 /
+9f4885f, and the merge follow-up 475ccbb), pushed to origin main
+(54cd0c0..475ccbb), tagged v0.144.0, and released on GitHub (body = the
+changelog entry, Released line stripped, Full Changelog link appended).
+Same pass: the 0.144.0 thread entries — the three-lane merge + wrap-up
+continuation, the J22 world-enrichment phases 2-5, and the merged-tree j22
+surveys — plus every re-arrived lane-history block (pub2's and pub3's
+0.142.0/0.143.0/0.144.0 unions) and the 0.142.0/0.143.0 cycle entries that
+rode them back in were removed, recoverable via `git log`;
+published-entry pruning of repair-plans (nothing open) / FINDINGS (F-053,
+F-054) / results (6 run dirs) / REQUIREMENTS (nothing published), the
+memory purge, the ITF base-VM apt refresh (zfstestvm1, zfstestvm2), and
+the Unresolved register rewrite in the user's plan dir rode the same
+pass.)
+
+(2026-12-06 lane wrap-up prune: the 2026-11-30 lane-history blocks (the
+settings-backup copy fix, paced pull steps, temporary mounts — published
+with 0.145.2) and the 2026-12-05 modal-dark-sheet and first 0.145.3
+wrap-up entries (committed fdba97b) were removed, recoverable via
+`git log`. Still-undocumented gotchas moved to "Persistent gotchas"; the
+open items are under "Active / parked threads". The interactive Run Now
+entry at the end is committed with this notes change and goes at the
+next release prune.)
+
 ## Persistent gotchas (not documented in docs/)
 
 - Guest-agent probe: invalid ping argv was the root cause (2026-11-02):
@@ -223,6 +402,27 @@ here. Pruned history remains recoverable from git.
   `assert_twenty_rows` short/empty branch now bounds `height <= header +
   rows*row_h + 60`; derive geometry tolerances from the implementation's
   pixel constants, never one host's row height.
+- Any edit under `bin/` or `lib/*.sh` puts `tests/run-tests
+  test-strict-mode` in the affected set. Its "optional environment knobs
+  are never read without a default" test is a TEXT scan (`${VAR:-}` forms
+  for names no bash file assigns): a bare read hidden behind a
+  short-circuited test passes every behaviour suite and fails only there.
+  The documented whole-set ShellCheck command takes minutes on the NFS
+  mount — lint the touched files while iterating, the whole set once.
+- GTK `show_all()` stops at a `set_no_show_all(True)` container and never
+  reaches what it holds, so the builder of such a container shows the
+  children itself. A mapped frame proves nothing (an empty frame is
+  mapped too): real-window checks assert allocations.
+- Driving the desktop in the j28/j29 guests: `xdotool key --window` is
+  XSendEvent and GTK ignores it (activate the window, then key); `timeout`
+  cannot wrap a shell function (it runs programs); `wmctrl -m` prints
+  `Name:`; a cold Cinnamon start on the software-rendered VM takes more
+  than 60 s; the client area starts below the title bar (xwininfo
+  absolute Y).
+- `itf-template-pve` bakes a static `vmbr0` address into
+  `/etc/network/interfaces`, so concurrent clones of it share one
+  address. The safe scratch-guest shape is a clone with no NIC, driven
+  through `qm guest exec`.
 
 ## Gotchas from the 0.145.x cycles (kept; not documented in docs/)
 
@@ -453,6 +653,73 @@ here. Pruned history remains recoverable from git.
     `.xsession-errors`, no code path yields an empty list; needs a
     recurrence. "Interrupted" status for trailer-less logs not built.
 
+- **Quit path vs Run Now children — decided at the lane merge
+  (2026-12-08).** pub2's quit path did not stop Run Now children; pub's
+  does, and pub's path is the merged one. A Run Now child is a
+  `profile_runner.py` process the GUI started, so the Dashboard lists it
+  with its PID and the quit path sends it SIGTERM through the Dashboard's
+  cancel path; the merged runner turns that into a stop of the step's
+  whole process group. `profile_runner`'s step reader is pub's
+  cancel-aware one, with pub2's launcher relay and question-marker
+  handling inside it.
+- **Site observations on stewie (2026-11-30, read-only; not product
+  defects).** `node.conf` still lists `z22tb`, which is not imported (the
+  node's other imported pool is `z40tb`); `root-backup-dailybackup2
+  rc=255` on 2026-11-26 was three rsync pulls from the unreachable guest
+  `rocky` (ssh's exit code).
+- **Pyright (not a project gate) reports optional-access findings in
+  untouched code.** ruff is the gate; revisit only if Pyright becomes one.
+
+- **Migrate… dataset scope (2026-11-30, published in 0.145.0).** The Migrate
+  action grew a Datasets scope that rewrites one dataset with a profile
+  applied to the data itself (a new volblocksize/recordsize, recompression)
+  — in place, or through a holding pool that lends its space; the
+  pre-migrate copy is discarded (default) or kept. Pieces:
+  `bin/zfs-migrate-dataset` (a sourceable engine — actions build, swap,
+  rebuild, discard, rollback; its state file under
+  `<state dir>/migrate-dataset/` is written before any teardown so an
+  interrupted swap can be finished; device copies reuse the archive
+  engine's copy and hash helpers; filesystem copies read the dataset's
+  `.zfs/snapshot/<snap>` directory), `python/dataset_migrate.py`
+  (planning), `python/dataset_migrate_dialogs.py` (scope controls, review,
+  recovery dialog), the scope radio in `show_migrate_dialog`, the
+  Datasets-page **Migrate…** button, and the registrations (strict mode,
+  lock coverage, survey universe, requirements manifest, docs). Two
+  pre-existing library defects were fixed because the engine depends on
+  them: `iscsi_rebuild_torn_down` split its export record on colons
+  although a target IQN always contains colons (the LUN came back under a
+  scrambled name; every other suite stubs that function), and
+  `archive_create_parents` could not hand its result to a caller variable
+  named `created_root` (the archive/unarchive parent rollback never
+  fired). Test knobs: `ZFSUTILITIES_ZVOL_DEV_PREFIX` (iscsi-lib),
+  `ZFSUTILITIES_MIGRATE_STATE_DIR`, `MIGRATE_DATASET_DEV_POLL_INTERVAL` and
+  `MIGRATE_DATASET_DEV_POLLS` (engine).
+  - Measured on real ZFS (j21 probes p8–p12 on 2.2.2, 2.3.9 and 2.4.4;
+    the `migrate-*` payload scenarios through j11 on 2.3.9 and by hand in
+    the bare compute and ubuntu guests on 2.4.4 and 2.2.2): `zfs get` takes several
+    properties as ONE comma-separated word — space-separated, it reads the
+    first and treats the rest as dataset names (the holding-route property
+    pin gave up silently until fixed; the bash mock now enforces the real
+    grammar); `zfs rename` of a dataset with a dependent clone succeeds and
+    the clone's origin follows, while `zfs destroy -r` is refused until the
+    clone is gone; a clone must live on the origin snapshot's pool; a raw
+    copy's `keylocation` follows the stream form (`-Rw` keeps the source's,
+    a plain `-w` lands on `prompt`), so the engine sets it before
+    `load-key`; a raw receive keeps volblocksize.
+  - Traps worth keeping: `zfs unmount` hides a dataset's files — a payload
+    scenario that writes into a mounted filesystem removes them BEFORE it
+    unmounts; the ITF driver selects the baseline with the
+    `--template storage|compute|ubuntu|mint` FLAG (an exported
+    `ITF_JOURNEY_TEMPLATE` is silently ignored — two chain-2 "ubuntu"
+    reruns were storage guests); a stale guest apt index fails the lab
+    pool stage (`journeys/common.sh` now refreshes it first); the compute
+    and ubuntu templates carry no `pv`, so a hand-run of a paced transfer
+    there stops at `pv: command not found` (the engine reports it as a
+    resumable interruption and keeps the staging copy) — install `pv`
+    first; a fresh ubuntu guest holds the dpkg lock for
+    unattended-upgrade for a few minutes after boot.
+
+
 - **ITF: unbind the journeys from the OSs (2026-11-30, user-requested
   deferred work item — plan first, on the user's cue; not started).**
   The user's words: "It's the only way we will get a true test matrix."
@@ -477,6 +744,59 @@ here. Pruned history remains recoverable from git.
   silently cloning the storage template; the run record names the
   baseline; the journey table in `developer-guide/testing.md` becomes
   journey × baseline.
+(pub2 lane history block — unioned at the 0.145.3 lane merge of pub2 into pub on 2026-12-08; prune it at the next release prune.)
+
+- **Dependency graph for GitHub (2026-11-30, published in 0.145.0).** `requirements-dev.txt`
+  is the complete pip manifest; `bin/check-prerequisites
+  --list-prerequisites` prints the installer prerequisites;
+  `share/dev/dependency-graph-snapshot.py` turns them into a dependency
+  snapshot; `.github/workflows/dependency-graph.yml` submits it on every push
+  to `main`; `.github/dependabot.yml` schedules version updates (pip and
+  actions) and ignores `mkdocs` `>=2`. The snapshot format is proven: it
+  was submitted once to a private throwaway repository on 2026-11-30 (HTTP
+  201; all 19 OS packages read back under `debian`), so a red submission
+  workflow on `main` means the workflow step, not the format. After
+  publication the
+  graph should list six pip packages, 15 single-node and 4 two-node OS
+  packages, and `actions/checkout`. The live graph's copy of
+  `requirements-dev.txt` predates 0.127.0 (no `matplotlib`); the manifest edit
+  triggers a reread, or the gear menu on Security → Dependabot forces one.
+  `developer-guide/index.md` says "GUI (optional)" while the checker fails
+  without those packages — filed in PREEXISTING.md (resolved 2026-11-30,
+  heading corrected).
+
+- **PREEXISTING resolution pass (2026-11-30, committed in 0.145.0).** Every entry
+  is resolved and the file is empty, including the last two of the 0.145.0
+  wrap-up: the bash harness now fails a suite whose defined `test_*`
+  function never ran, and each pytest-xdist worker makes its own lock
+  directory. Gotchas worth keeping:
+  - checkagainst print-once markers live under
+    `ZFSUTILITIES_RUN_DIR/checkagainst` (`ZFSUTILITIES_CHECKAGAINST_MARKER_DIR`
+    in `lib/paths.sh`); the sweeper and the marker-name list are in
+    `bin/bashinit` (`checkagainst_sweep_print_once_markers`).
+    checkagainst keys a marker on its own `$PPID`; `$$` and `$PPID` do not
+    change in a subshell, so the sweeper removes `$PPID` and `$$` to cover
+    a child process too. Never put an apostrophe in a comment inside a
+    `bash -c '...'` block.
+  - Every private Xvfb goes through `tests/python/private_xvfb.py`:
+    per-number `flock` plus ownership check against `/tmp/.X<n>-lock`;
+    every realized check stops it through
+    `alignment_realized_check._release_display()`. The harness draws on
+    89..80, the realized checks on 99..90, the starter probe on 69..60.
+  - An interrupted `zfs receive -s` leaves an INCOMPLETE dataset under the
+    destination's name, carrying a resume token. A mock that returns 8
+    without creating it hides real failures: `bin/zfs-migrate-dataset`'s
+    `rebuild` once refused that state ("not verified — discard it and
+    build again"), and a discard there would have destroyed the only
+    complete copy. The suite's mock now leaves the incomplete dataset
+    (measured facts in docs/docs/commands-and-modules/commands.md).
+  - Never source a test suite's preamble from outside `tests/`. With the
+    suite's variables unset, `md_reset` in `tests/test-zfs-migrate-dataset`
+    expands its `rm -rf` list to `/tmp` and `/dev` (it did, on 2026-11-30:
+    every dan-owned file directly under `/tmp` was deleted). Debug a single
+    test with a scratch copy INSIDE `tests/` (delete it after) or with
+    `bash -x tests/<suite>` into a log file.
+
 - **Guest-probe future work (validation COMPLETE 2026-10-23):** surface
   sample.pve_failure inside the Alignment view when VM layers are
   missing.
@@ -550,3 +870,94 @@ here. Pruned history remains recoverable from git.
   the CI lint job. The two node entries in PREEXISTING.md stay until the
   nodes have been checked after the deploy. The script has not been run on
   either node.
+
+## 2026-12-05 (pub2) — Interactive Run Now (wrapped up 2026-12-06; prune at the next release prune)
+
+- Question first (same day): a profile can already tell cron from Run Now
+  (`ZFSUTILITIES_FROM_CRON=Y` vs `--ignore-schedule`); Run Now was forced
+  headless. One rule now: a run is interactive when it has an answer channel
+  (the GUI's PTY with the input-hold protocol, or a real terminal on stdin);
+  otherwise headless, and headless steps get `/dev/null` as stdin.
+- User decisions: a held question unanswered for the bound (600 s,
+  `ZFSUTILITIES_INPUT_HOLD_TIMEOUT`) → the run continues unattended like a
+  scheduled run (sticky: `<profile>.unattended` marker beside the profile
+  lock); the bound covers Run Now only; manual terminal runs are interactive;
+  ITF leg included (`j29-gui-run-now-interactive`); lane overlap left to the
+  merge ("no need, now, to coordinate lanes").
+- New pieces: `python/input_channel.py` (dependency-free marker regex, line
+  assembler, PTY open — `profile_runner` cannot import `backup_runner`, which
+  loads GTK), `python/profile_run.py` (the runner face for Run Now
+  processes), `bashinit` `stdin_is_interactive` (one predicate for every
+  "can anyone answer" decision), ACK markers may carry a reason.
+- Closed-channel rule (shared helpers, so it also covers tab-run jobs on an
+  abnormal GUI death): a failed held read ends the job, FATAL + exit 9.
+- Steps 1–3 landed 2026-12-05: runner rule, prompt helpers (bound, unattended
+  switch, closed channel), GUI attach. Run Now (`schedule_page._run_profile_now`)
+  opens the PTY, sets the hold marker and the package path, registers a
+  `profile_run.ProfileRun` in `app._profile_runs`; `_all_runners()` counts
+  them, so the Input entry, bare-text routing, and quit guard cover Run Now.
+  No PTY → the old unattached launch plus a WARN.
+- `ProfileRun` strips a marker line before parsing (as `BackupRunner` does),
+  so a held prompt shows trimmed: `Choice [W/S/A/F]:`, trailing space gone.
+  Unit tests pin that.
+- PREEXISTING.md (pub2) held one entry from the question (restore profile
+  could stall at a hidden "Press enter" when the GUI was started from a
+  terminal); retired with Step 3 — the file is empty (0 entries).
+- Open for the merge (pub lane): pub's quit path stops Run Now tasks; pub2's
+  does not (the quit dialog only warns). `gtk-gui.md` Run Now text describes
+  a killed/crashed GUI only, so it stays true under either lane.
+- Step 4 landed 2026-12-06: payload e2e scenarios `lock-conflict-held-prompt`
+  and `lock-conflict-unattended` with pool-free twins (`lock-menu-*`); the
+  real-window check `tests/python/run_now_input_realized_check.py` with its
+  wrapper and manifest row. Found on the way: payload steps source
+  `~/bashinit`, which can name another checkout's helpers, so the pool-free
+  step sources this tree's copy by name and PREEXISTING.md holds that entry
+  (1). Fixed in-thread: the bash ACK reason word said `unattended` where
+  Python and the GUI say `unanswered` (cross-language pin added).
+- Step 6 ran before Step 5's full gate, so the one full gate follows the
+  last edit; every step of the plan is still done. j29 runs 1 and 2 were
+  red (driver row offset; leg 3 left no record), run 3 GREEN on Cinnamon
+  with the run's own record; the lab is destroyed at a green verdict.
+- Lost-GUI fix (from j29 leg 3): a Run Now step is a session leader, so the
+  terminal on its stdin is its controlling terminal. The GUI dying hangs
+  the step up (SIGHUP) before any read can fail. The runner now records
+  `WARN: The GUI that launched this run is gone` (once) and `FATAL: Step
+  ended on hangup; its terminal is gone`, rc 9. It points fds 1 and 2 at
+  `/dev/null` when the launcher's pipe breaks (relay failure, step hangup,
+  or stderr error at step end), and `log_msg`'s stderr echo is best-effort
+  so the session log still gets the line.
+- Held-message strip fix (from the run-3 screenshots): the strip's row was
+  never drawn. `create_info_panel`'s strip frame is no-show-all (hidden
+  while nothing is held), so `window.show_all()` stopped at the frame and
+  the scroll inside was never shown; the row existed in the widget tree
+  only. Deployed 0.143.0 and 0.145.2 carry the same code. The panel builder
+  now shows the strip's scroll and sets `propagate_natural_height` (without
+  it the strip is a constant 48 px whatever it holds). The real-window
+  check builds the product's own panel and asserts drawn rows, growth to
+  the cap, and the Input row inside the panel.
+- GTK law learned: an ancestor's `show_all()` never reaches the children of
+  a no-show-all container, and a mapped frame proves nothing (an empty
+  frame is mapped too). Real-window checks assert allocations.
+- The j29 journey carried the payload-e2e stage twice (before and after
+  the driver's verdicts, and the first copy could return early); repaired
+  to verdicts first, then the payload stage once, failures counted.
+- j29 after the strip fix: GREEN on Cinnamon (2026-12-06 10:50 EST); the
+  screenshots show the numbered row drawn in the strip, and the lab is
+  destroyed at the verdict. `--rerun` needs a kept guest: after a green
+  verdict run fresh, or the harness stops with "run fresh (no --rerun)"
+  (one such record is in `tests/integrated/results/`).
+- Step 5 on 2026-12-06: ruff, the 100-column pass, the documented
+  ShellCheck set, the docs build, and the docs integrity suite are green.
+- Full gate run 1 was red on one suite only: `test-strict-mode` found two
+  bare reads of `ZFSUTILITIES_UNATTENDED_MARKER` in `bashinit` (Step 2
+  code; the knob is now read once per function, defaulted). Lesson: any
+  edit under `bin/` or `lib/*.sh` puts `test-strict-mode` in the affected
+  set; its knob fence is text-level and no behavior test trips it.
+- Lane wrap-up 2026-12-06 — review repairs: the bash closed-channel exit
+  goes through `bashfatal` (the coding-policies form for a function);
+  `BackupRunner` uses `input_channel.open_silent_pty()` instead of its
+  own copy; the e2e context manager is `e2e_support.AttachedRun`; the
+  quiet-step test drives `cat` (no real sleep); both send/receive gates'
+  wiring to `stdin_is_interactive` is pinned. The full gate's result
+  belongs to that turn's report, not here.
+

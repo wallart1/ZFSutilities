@@ -5,15 +5,12 @@ Runs sequential steps (rsync pulls, zfs send/receive, post-backup) via
 subprocess.Popen with non-blocking I/O integrated into the GTK main loop.
 """
 
-import codecs
 import fcntl
 import inspect
 import os
-import pty
 import re
 import signal
 import subprocess
-import termios
 import time
 import traceback
 import warnings
@@ -25,6 +22,9 @@ from backup_history import _parse_human_size, add_history_entry, build_entry
 from command_builders import _PV_RATE_RE, _diagnose_rsync_failure, _get_local_hostname
 from file_locking import RSYNC_LOG_LOCK_PATH, file_lock
 from gi.repository import GLib
+from input_channel import INPUT_MARKER_RE as _INPUT_MARKER_RE
+from input_channel import LineAssembler as _LineAssembler
+from input_channel import open_silent_pty
 from logging_config import get_log_hostname, log_msg, restore_session_log, set_session_log
 from notifications import notify_run_finished
 
@@ -45,26 +45,6 @@ _SESSION_LOG_SIZE_CHECK_INTERVAL = 5  # seconds
 #   "sending tank/data@snap" -> no match
 _ZFS_RECEIVED_RE = re.compile(r"received\s+(\S+)\s+stream\s+in\s+([\d.]+)\s+seconds")
 
-# Regex: ^ZFSU-INPUT-(REQ|ACK)\|([^|]+)(?:\|(.*))?$
-# Purpose: Intercept the input-hold side-channel markers emitted by the
-#          prompt helpers in bin/bashinit and python/input_hold.py when the
-#          runner sets ZFSUTILITIES_INPUT_HOLD=Y.  REQ announces a prompt
-#          the GUI must hold on screen with an action number; ACK announces
-#          the read returned.  Never displayed or written to session logs.
-# Group 1: Marker kind    e.g. "REQ", "ACK"
-# Group 2: Request uuid   e.g. "inp-1234-29841-0"
-# Group 3: Prompt text (REQ only), remainder after the second pipe
-# Examples:
-#   "ZFSU-INPUT-REQ|inp-1-2-3|Proceed? (y/N): " -> match
-#   "ZFSU-INPUT-ACK|inp-1-2-3"                  -> match
-#   "INFO: sending tank/data@snap"              -> no match
-_INPUT_MARKER_RE = re.compile(r"^ZFSU-INPUT-(REQ|ACK)\|([^|]+)(?:\|(.*))?$")
-
-# Regex: \r\n|\r|\n
-# Purpose: Split step output into lines/segments at any line terminator; a
-#          CRLF pair counts once, and a bare \r ends a pv progress update.
-# Example: "a\r\nb\rc\nd" -> ["a", "b", "c", "d"]
-_LINE_END_RE = re.compile(r"\r\n|\r|\n")
 
 # How long the daily rsync-log truncate waits for the exclusive lock.  A
 # handle left open holds the shared lock for good; the backup must not wait
@@ -75,44 +55,6 @@ RSYNC_LOG_LOCK_WAIT_SECONDS = 5.0
 # prompt without a newline, the newest pv update) is shown as-is.  Shorter
 # than the 250 ms process-poll tick, so one tick always flushes it.
 _PARTIAL_LINE_FLUSH_SECONDS = 0.2
-
-
-class _LineAssembler:
-    """Reassemble one output stream's 8 KiB reads into whole lines.
-
-    Reads end wherever the pipe buffer did, not at line ends, so the text
-    after a read's last terminator is held until the rest of its line
-    arrives.  The UTF-8 decoder is incremental for the same reason: a
-    multi-byte character can straddle two reads.
-    """
-
-    def __init__(self, handler):
-        self.handler = handler
-        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-        self._partial = ""
-        self._last_data = 0.0
-
-    def feed(self, data):
-        """Return the whole lines completed by *data*; hold the remainder."""
-        parts = _LINE_END_RE.split(self._partial + self._decoder.decode(data))
-        self._partial = parts.pop()
-        self._last_data = time.monotonic()
-        return parts
-
-    def take_partial(self, max_age=None):
-        """Return and clear the held fragment, or None.
-
-        With *max_age*, the fragment is released only after the stream has
-        been silent that long; without it, any held fragment is released.
-        """
-        if max_age is None:
-            self._partial += self._decoder.decode(b"", final=True)
-        if not self._partial:
-            return None
-        if max_age is not None and time.monotonic() - self._last_data < max_age:
-            return None
-        fragment, self._partial = self._partial, ""
-        return fragment
 
 
 def _ensure_rsync_log_dir():
@@ -627,10 +569,7 @@ class BackupRunner:
         self._log(f"INFO: {self._step_progress_text(desc)}")
         self._update_progress(self._step_progress_text(desc))
 
-        master_fd, slave_fd = pty.openpty()
-        attrs = termios.tcgetattr(master_fd)
-        attrs[3] &= ~termios.ECHO
-        termios.tcsetattr(master_fd, termios.TCSANOW, attrs)
+        master_fd, slave_fd = open_silent_pty()
         self._pty_master_fd = master_fd
 
         try:

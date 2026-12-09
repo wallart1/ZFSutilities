@@ -84,6 +84,7 @@ from gui_helpers import (
     get_log_font_controller,
     run_dialog,
 )
+from input_channel import ACK_REASON_UNANSWERED
 from input_requests import (
     InputRequestRegistry,
     parse_user_input,
@@ -285,6 +286,10 @@ class ZFSUtilitiesWindow(Gtk.ApplicationWindow):
             self.restore_runner,
             self.retention_runner,
         ]
+        # One entry per Run Now profile process (schedule_page adds and
+        # removes them). They share the info panel like the runners above:
+        # the input registry, the stdin entry, and shutdown see them all.
+        self._profile_runs = []
 
         self._ui_state.restore()
 
@@ -1455,13 +1460,15 @@ class ZFSUtilitiesWindow(Gtk.ApplicationWindow):
     def _all_runners(self):
         """Every task runner sharing the info panel, oldest first.
 
-        Includes every live dataset-action runner from the tracker, so the
-        quit guard, stdin sensitivity, and input routing see them all.
+        Includes every live dataset-action runner from the tracker and every
+        Run Now profile process, so the quit guard, stdin sensitivity, and
+        input routing see them all.
         """
         runners = [runner for runner in getattr(self, "_runners", []) if runner is not None]
         tracker = getattr(self, "dataset_actions", None)
         if tracker is not None:
             runners.extend(tracker.live_runners())
+        runners.extend(getattr(self, "_profile_runs", None) or [])
         return runners
 
     def _on_input_event(self, runner, event, uuid, text):
@@ -1472,7 +1479,9 @@ class ZFSUtilitiesWindow(Gtk.ApplicationWindow):
         elif event == "ack":
             request = self._input_registry.release_uuid(uuid)
             if request is not None:
-                runner.log_input(f"VERB: [Input {request.number}] closed")
+                # A question released as unanswered was not answered; say so.
+                outcome = "unanswered" if text == ACK_REASON_UNANSWERED else "closed"
+                runner.log_input(f"VERB: [Input {request.number}] {outcome}")
         elif event == "clear":
             for request in self._input_registry.release_runner(runner):
                 runner.log_input(f"VERB: [Input {request.number}] withdrawn (task ended)")

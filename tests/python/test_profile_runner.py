@@ -4,16 +4,20 @@ import io
 import json
 import os
 import re
+import select
 import signal
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import unittest
 import uuid
 from contextlib import ExitStack, redirect_stderr
 from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import process_control
@@ -41,6 +45,7 @@ def _mock_popen_process(stdout="", stderr="", rc=0):
 
 import command_builders
 import feature_config
+import input_channel
 import log_index
 import offsite_runner
 import profile_runner
@@ -1872,12 +1877,14 @@ class TestRunStepList(unittest.TestCase):
         self.assertTrue(any("FATAL: Operation aborted due to lock conflict" in msg for msg in logs))
 
     def test_run_command_sets_headless_env(self):
-        """profile_runner always sets ZFSUTILITIES_HEADLESS=Y for subprocesses."""
+        """A headless run stamps ZFSUTILITIES_HEADLESS=Y on its subprocesses."""
         with patch("profile_runner.subprocess.Popen") as mock_popen:
             mock_popen.return_value = _mock_popen_process(rc=0)
             profile_runner._run_command(BashStep(["echo", "hello"], "Say hello"))
         call_kwargs = mock_popen.call_args[1]
         self.assertEqual(call_kwargs["env"]["ZFSUTILITIES_HEADLESS"], "Y")
+        # Nothing can answer a headless step, so it gets no stdin to wait on.
+        self.assertIs(call_kwargs["stdin"], subprocess.DEVNULL)
 
     def test_run_command_sets_headless_lock_wait_env(self):
         """profile_runner exports ZFSLOCK_HEADLESS_WAIT_SECONDS for bash steps."""
@@ -2019,6 +2026,580 @@ class TestRunStepList(unittest.TestCase):
         self.assertEqual(mock_popen.call_count, 1)
         self.assertTrue(any("Step exited with rc=1" in msg for msg in logs))
         self.assertTrue(any("FATAL: Aborting run because step failed" in msg for msg in logs))
+
+
+class TestRunModes(unittest.TestCase):
+    """One rule: a run is interactive when it has an answer channel, headless
+    otherwise, and a headless step gets no stdin to wait on."""
+
+    def _popen_kwargs(self):
+        with patch("profile_runner.subprocess.Popen") as mock_popen:
+            mock_popen.return_value = _mock_popen_process(rc=0)
+            profile_runner._run_command(BashStep(["echo", "hello"], "Say hello"))
+        return mock_popen.call_args[1]
+
+    def test_headless_run_stamps_headless_and_denies_stdin(self):
+        with patch.object(profile_runner, "_run_is_interactive", return_value=False):
+            kwargs = self._popen_kwargs()
+        self.assertEqual(kwargs["env"]["ZFSUTILITIES_HEADLESS"], "Y")
+        self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
+        self.assertEqual(
+            kwargs["env"]["ZFSLOCK_HEADLESS_WAIT_SECONDS"],
+            str(profile_runner.HEADLESS_LOCK_WAIT_SECONDS),
+        )
+        self.assertNotIn("ZFSUTILITIES_UNATTENDED_MARKER", kwargs["env"])
+        self.assertNotIn("ZFSUTILITIES_INPUT_HOLD_TIMEOUT", kwargs["env"])
+
+    def test_attached_run_passes_the_channel_and_the_bound(self):
+        """Run Now: the step inherits the answer channel and carries the bound."""
+        marker = "/run/x/profile.unattended"
+        with (
+            patch.dict(os.environ, {"ZFSUTILITIES_INPUT_HOLD": "Y"}),
+            patch.object(profile_runner, "_unattended_marker", marker),
+        ):
+            kwargs = self._popen_kwargs()
+        self.assertNotIn("ZFSUTILITIES_HEADLESS", kwargs["env"])
+        self.assertIsNone(kwargs["stdin"])
+        self.assertEqual(kwargs["env"]["ZFSUTILITIES_UNATTENDED_MARKER"], marker)
+        self.assertEqual(
+            kwargs["env"]["ZFSUTILITIES_INPUT_HOLD_TIMEOUT"],
+            str(profile_runner.INPUT_HOLD_TIMEOUT),
+        )
+        self.assertEqual(
+            kwargs["env"]["ZFSLOCK_HEADLESS_WAIT_SECONDS"],
+            str(profile_runner.HEADLESS_LOCK_WAIT_SECONDS),
+        )
+
+    def test_terminal_run_passes_the_channel_without_the_bound(self):
+        """A real terminal is an answer channel; only Run Now carries a bound."""
+        with patch.object(profile_runner, "_run_is_interactive", return_value=True):
+            kwargs = self._popen_kwargs()
+        self.assertNotIn("ZFSUTILITIES_HEADLESS", kwargs["env"])
+        self.assertIsNone(kwargs["stdin"])
+        self.assertNotIn("ZFSUTILITIES_UNATTENDED_MARKER", kwargs["env"])
+        self.assertNotIn("ZFSUTILITIES_INPUT_HOLD_TIMEOUT", kwargs["env"])
+
+    def test_run_is_interactive_follows_the_answer_channel(self):
+        closed = MagicMock()
+        closed.isatty.side_effect = ValueError("I/O operation on closed file")
+
+        def rule(hold, stdin):
+            with patch.dict(os.environ):
+                os.environ.pop("ZFSUTILITIES_INPUT_HOLD", None)
+                if hold is not None:
+                    os.environ["ZFSUTILITIES_INPUT_HOLD"] = hold
+                with patch("sys.stdin", stdin):
+                    return profile_runner._run_is_interactive()
+
+        cases = [
+            ("Y", SimpleNamespace(isatty=lambda: False), True),
+            ("", SimpleNamespace(isatty=lambda: True), True),
+            (None, SimpleNamespace(isatty=lambda: True), True),
+            (None, SimpleNamespace(isatty=lambda: False), False),
+            ("", SimpleNamespace(isatty=lambda: False), False),
+            (None, None, False),
+            (None, closed, False),
+        ]
+        for hold, stdin, expected in cases:
+            with self.subTest(hold=hold, expected=expected):
+                self.assertEqual(rule(hold, stdin), expected)
+
+    def test_input_hold_timeout_env_parsing(self):
+        cases = [(None, 600), ("30", 30), ("0", 0), ("-5", 0), ("soon", 0)]
+        for raw, expected in cases:
+            with self.subTest(raw=raw), patch.dict(os.environ):
+                os.environ.pop("ZFSUTILITIES_INPUT_HOLD_TIMEOUT", None)
+                if raw is not None:
+                    os.environ["ZFSUTILITIES_INPUT_HOLD_TIMEOUT"] = raw
+                self.assertEqual(profile_runner._input_hold_timeout_from_env(), expected)
+
+    def test_abort_code_nine_message_names_the_interactive_causes(self):
+        with (
+            patch.object(profile_runner, "_run_is_interactive", return_value=True),
+            patch("profile_runner.subprocess.Popen") as mock_popen,
+        ):
+            mock_popen.return_value = _mock_popen_process(rc=9)
+            with capture_logs() as logs:
+                rc = profile_runner._run_step_list([BashStep(["true"], "Step 1", fatal=False)])
+        self.assertEqual(rc, 9)
+        self.assertTrue(any("closed input channel" in msg for msg in logs))
+        self.assertFalse(any("in headless mode" in msg for msg in logs))
+
+
+class TestInputMarkerRelay(unittest.TestCase):
+    """Held-question markers reach the launcher's stderr and never the log."""
+
+    def _run(self, stdout):
+        with patch("profile_runner.subprocess.Popen") as mock_popen:
+            mock_popen.return_value = _mock_popen_process(stdout=stdout, rc=0)
+            with (
+                patch("session_log.write_raw_line") as mock_write,
+                patch("sys.stderr", new_callable=io.StringIO) as mock_stderr,
+                capture_logs() as logs,
+            ):
+                rc = profile_runner._run_command(
+                    BashStep(["bash", "-c", "send-receive"], "zfs send/receive"),
+                    session_log_file="/tmp/test.log",
+                )
+        written = [call[0][1] for call in mock_write.call_args_list]
+        return rc, written, mock_stderr.getvalue(), logs
+
+    def test_markers_are_relayed_and_explained_in_plain_lines(self):
+        rc, written, stderr_output, logs = self._run(
+            "ZFSU-INPUT-REQ|u1|Choice [W/R/S/A/F]: \nZFSU-INPUT-ACK|u1\nINFO: plain line\n"
+        )
+        self.assertEqual(rc, 0)
+        # The launcher gets the markers on stderr; the session log gets one
+        # plain line per event instead.
+        self.assertIn("ZFSU-INPUT-REQ|u1|Choice [W/R/S/A/F]: ", stderr_output)
+        self.assertIn("ZFSU-INPUT-ACK|u1", stderr_output)
+        self.assertEqual(
+            written,
+            ["INFO: Waiting on the operator: Choice [W/R/S/A/F]: ", "INFO: plain line"],
+        )
+        self.assertTrue(any("VERB: Operator answered" in msg for msg in logs))
+
+    def test_unanswered_release_adds_no_answer_line(self):
+        """The step's own WARN reports an unanswered question; nothing else does."""
+        rc, written, _, logs = self._run(
+            "ZFSU-INPUT-REQ|u1|Press enter to continue.\nZFSU-INPUT-ACK|u1|unanswered\n"
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(written, ["INFO: Waiting on the operator: Press enter to continue."])
+        self.assertFalse(any("Operator answered" in msg for msg in logs))
+
+    def test_markers_stay_out_of_the_rsync_diagnosis(self):
+        vanished = 'file has vanished: "/src/foo"'
+        with patch("profile_runner.subprocess.Popen") as mock_popen:
+            mock_popen.return_value = _mock_popen_process(
+                stdout=f"ZFSU-INPUT-REQ|u1|Q\n{vanished}\n", rc=24
+            )
+            with patch("profile_runner._diagnose_rsync_failure", return_value="") as diagnosis:
+                rc = profile_runner._run_command(
+                    BashStep(["rsync", "a", "b"], "rsync", is_rsync=True)
+                )
+        self.assertEqual(rc, 24)
+        captured = diagnosis.call_args[0][1]
+        self.assertIn(vanished, captured)
+        self.assertNotIn("ZFSU-INPUT-REQ|u1|Q", captured)
+
+
+class TestUnattendedMarkerLifecycle(unittest.TestCase):
+    def test_marker_is_the_lock_s_sibling(self):
+        self.assertEqual(
+            profile_runner._unattended_marker_path("/run/locks/p.lock"),
+            "/run/locks/p.unattended",
+        )
+
+    def test_reset_clears_a_stale_marker_and_tolerates_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = os.path.join(tmp, "p.lock")
+            marker = profile_runner._unattended_marker_path(lock_path)
+            Path(marker).touch()
+            self.assertEqual(profile_runner._reset_unattended_marker(lock_path), marker)
+            self.assertFalse(os.path.exists(marker))
+            self.assertEqual(profile_runner._reset_unattended_marker(lock_path), marker)
+
+    def test_release_removes_the_marker_with_the_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = os.path.join(tmp, "p.lock")
+            marker = profile_runner._unattended_marker_path(lock_path)
+            fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+            Path(marker).touch()
+            profile_runner.release_profile_lock(fd, lock_path)
+            self.assertFalse(os.path.exists(lock_path))
+            self.assertFalse(os.path.exists(marker))
+
+
+class TestAnswerChannelProof(unittest.TestCase):
+    """The real _run_command under a real pseudo-terminal, in a child process.
+
+    The child imports profile_runner and runs one bash step through
+    _run_command, so the step's stdin is whatever the answer-channel rule
+    gives it.  Attached: the step holds a question and the answer written to
+    the terminal reaches it.  Headless: there is nothing to wait on.
+    """
+
+    _BOUND = 60
+
+    _STEP = """\
+source "$REPO/bin/bashinit"
+[[ -t 0 ]] && echo "STDIN-IS-TTY" || echo "STDIN-NOT-TTY"
+[[ -n "${ZFSUTILITIES_HEADLESS:-}" ]] && echo "HEADLESS-SET" || echo "HEADLESS-UNSET"
+echo "BOUND=${ZFSUTILITIES_INPUT_HOLD_TIMEOUT:-unset} \
+MARKER=${ZFSUTILITIES_UNATTENDED_MARKER:-unset}"
+ask_line "Pick one: " choice
+echo "ANSWER=$choice"
+"""
+
+    def _run(self, attached):
+        tmp = tempfile.TemporaryDirectory()
+        marker = os.path.join(tmp.name, "profile.unattended")
+        repo = os.path.dirname(os.path.dirname(os.path.abspath(profile_runner.__file__)))
+        sandbox = {
+            "REPO": repo,
+            "ZFSUTILITIES_LOG_DIR": os.path.join(tmp.name, "logs"),
+            "ZFSUTILITIES_STATE_DIR": os.path.join(tmp.name, "state"),
+            "ZFSUTILITIES_LOCK_DIR": os.path.join(tmp.name, "locks"),
+            "ZFSUTILITIES_PROFILE_LOCK_DIR": os.path.join(tmp.name, "plocks"),
+        }
+        driver = textwrap.dedent(
+            f"""\
+            import os
+            import sys
+            sys.path.insert(0, {os.path.join(repo, "python")!r})
+            import profile_runner
+            from command_builders import BashStep
+            if {attached!r}:
+                os.environ["ZFSUTILITIES_INPUT_HOLD"] = "Y"
+                profile_runner._unattended_marker = {marker!r}
+            rc = profile_runner._run_command(
+                BashStep(["bash", "-c", {self._STEP!r}], "prompt step")
+            )
+            sys.exit(rc)
+            """
+        )
+        env = os.environ.copy()
+        env.update(sandbox)
+        if attached:
+            env["ZFSUTILITIES_INPUT_HOLD_TIMEOUT"] = "30"
+        deadline = time.monotonic() + self._BOUND
+        master_fd = None
+        proc = None
+        try:
+            if attached:
+                master_fd, slave_fd = input_channel.open_silent_pty()
+                stdin = slave_fd
+            else:
+                stdin = subprocess.DEVNULL
+            try:
+                proc = subprocess.Popen(
+                    [sys.executable, "-c", driver],
+                    stdin=stdin,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    env=env,
+                )
+            finally:
+                if attached:
+                    os.close(slave_fd)
+            output = self._read_until(proc, b"|Pick one: ", deadline)
+            if attached:
+                os.write(master_fd, b"S\n")
+            output += self._read_until(proc, None, deadline)
+            rc = proc.wait(timeout=max(1, deadline - time.monotonic()))
+            return output, rc, marker
+        finally:
+            # A child that outlived its bound is a hang: never leave it behind.
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            if master_fd is not None:
+                os.close(master_fd)
+            tmp.cleanup()
+
+    @staticmethod
+    def _read_until(proc, needle, deadline):
+        """Read the child's merged output until *needle*, EOF, or *deadline*.
+
+        A None *needle* reads to EOF.  Every wait is bounded.
+        """
+        fd = proc.stdout.fileno()
+        os.set_blocking(fd, False)
+        chunks = []
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([fd], [], [], 0.2)
+            if not ready:
+                continue
+            data = os.read(fd, 4096)
+            if not data:
+                break
+            chunks.append(data)
+            if needle is not None and needle in b"".join(chunks):
+                break
+        return b"".join(chunks).decode("utf-8", errors="replace")
+
+    def test_attached_step_holds_a_question_and_gets_the_typed_answer(self):
+        output, rc, marker = self._run(attached=True)
+        self.assertEqual(rc, 0, output)
+        for needle in (
+            "STDIN-IS-TTY",
+            "HEADLESS-UNSET",
+            "BOUND=30",
+            f"MARKER={marker}",
+            "ZFSU-INPUT-REQ|",
+            "ANSWER=S",
+        ):
+            self.assertIn(needle, output)
+
+    def test_headless_step_has_nothing_to_wait_on(self):
+        output, rc, _ = self._run(attached=False)
+        self.assertEqual(rc, 0, output)
+        for needle in ("STDIN-NOT-TTY", "HEADLESS-SET", "BOUND=unset", "MARKER=unset"):
+            self.assertIn(needle, output)
+        # EOF answers the question at once, so the run cannot stall on it.
+        self.assertIn("ANSWER=", output)
+        self.assertNotIn("ZFSU-INPUT-", output)
+
+
+class TestLauncherGone(unittest.TestCase):
+    """The run's record survives a launcher that goes away, in a child process.
+
+    The GUI reads a Run Now run through the runner's stderr. When the GUI
+    dies that pipe breaks, and the terminal the step's question waits on
+    goes with it. The runner must then write nothing more to its streams,
+    keep draining the step into the session log, and return the step's
+    status, so the run ends with a record instead of vanishing.
+    """
+
+    _BOUND = 60
+
+    _PREAMBLE = """\
+import json
+import os
+import sys
+sys.path.insert(0, {python!r})
+import profile_runner
+from command_builders import BashStep
+os.environ["ZFSUTILITIES_INPUT_HOLD"] = "Y"
+os.environ["ZFSUTILITIES_LOG_FILE"] = {log!r}
+"""
+
+    _LINES = "echo one; echo two >&2; echo three"
+
+    _QUESTION_STEP = """\
+source "$REPO/bin/bashinit"
+ask_line "Pick one: " choice
+echo "ANSWER=$choice"
+"""
+
+    def _sandbox(self, tmp):
+        repo = os.path.dirname(os.path.dirname(os.path.abspath(profile_runner.__file__)))
+        env = os.environ.copy()
+        env.pop("ZFSUTILITIES_MSG_LEVEL", None)
+        env.update(
+            {
+                "REPO": repo,
+                "ZFSUTILITIES_LOG_DIR": os.path.join(tmp, "logs"),
+                "ZFSUTILITIES_STATE_DIR": os.path.join(tmp, "state"),
+                "ZFSUTILITIES_LOCK_DIR": os.path.join(tmp, "locks"),
+                "ZFSUTILITIES_PROFILE_LOCK_DIR": os.path.join(tmp, "plocks"),
+            }
+        )
+        return repo, env
+
+    def test_relay_keeps_logging_when_stderr_is_a_dead_pipe(self):
+        """Nobody reads the runner's stderr from the start: nothing is lost."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        repo, env = self._sandbox(tmp.name)
+        log = os.path.join(tmp.name, "session.log")
+        result = os.path.join(tmp.name, "result.json")
+        driver = self._PREAMBLE.format(python=os.path.join(repo, "python"), log=log)
+        driver += f"LINES = {self._LINES!r}\nRESULT = {result!r}\n" + textwrap.dedent(
+            """
+            rcs = [
+                profile_runner._run_command(
+                    BashStep(["bash", "-c", LINES], "lines step"),
+                    session_log_file=LOG,
+                ),
+                profile_runner._run_command(
+                    BashStep(["bash", "-c", "echo four"], "second step"),
+                    session_log_file=LOG,
+                ),
+            ]
+            with open(RESULT, "w") as fh:
+                json.dump(
+                    {
+                        "rcs": rcs,
+                        "fd1": os.readlink("/proc/self/fd/1"),
+                        "fd2": os.readlink("/proc/self/fd/2"),
+                    },
+                    fh,
+                )
+            """
+        )
+        driver = f"LOG = {log!r}\n" + driver
+        # The child's stderr is a pipe with no reader, as it is once the
+        # GUI that started the run is gone.
+        read_end, write_end = os.pipe()
+        os.close(read_end)
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-c", driver],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=write_end,
+                env=env,
+                timeout=self._BOUND,
+                check=False,
+            )
+        finally:
+            os.close(write_end)
+        self.assertEqual(proc.returncode, 0)
+        with open(result) as fh:
+            outcome = json.load(fh)
+        self.assertEqual(outcome["rcs"], [0, 0])
+        self.assertEqual(outcome["fd1"], os.devnull)
+        self.assertEqual(outcome["fd2"], os.devnull)
+        with open(log) as fh:
+            content = fh.read()
+        for needle in (
+            "INFO: lines step",
+            "one",
+            "two",
+            "three",
+            "INFO: second step",
+            "four",
+        ):
+            self.assertIn(needle, content)
+        self.assertEqual(content.count("WARN: The GUI that launched this run is gone"), 1)
+
+    def test_gone_gui_mid_question_leaves_a_complete_record(self):
+        """The shape of a GUI killed while a question is held.
+
+        Every step is a session leader, so the kernel hangs it up with its
+        terminal before any read can fail. The runner names that, and the
+        run ends as a closed answer channel with the record complete.
+        """
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        repo, env = self._sandbox(tmp.name)
+        log = os.path.join(tmp.name, "session.log")
+        driver = (
+            f"LOG = {log!r}\n"
+            + self._PREAMBLE.format(python=os.path.join(repo, "python"), log=log)
+            + textwrap.dedent(
+                f"""
+            rc = profile_runner._run_command(
+                BashStep(["bash", "-c", {self._QUESTION_STEP!r}], "prompt step"),
+                session_log_file=LOG,
+            )
+            sys.exit(rc)
+            """
+            )
+        )
+        deadline = time.monotonic() + self._BOUND
+        master_fd = slave_fd = read_end = write_end = None
+        proc = None
+        try:
+            master_fd, slave_fd = input_channel.open_silent_pty()
+            read_end, write_end = os.pipe()
+            try:
+                proc = subprocess.Popen(
+                    [sys.executable, "-c", driver],
+                    stdin=slave_fd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=write_end,
+                    env=env,
+                )
+            finally:
+                os.close(slave_fd)
+            self._read_until(read_end, b"|Pick one: ", deadline)
+            # The GUI dies: its end of the runner's stderr, and its end of
+            # the step's terminal, close together.
+            os.close(read_end)
+            read_end = None
+            os.close(master_fd)
+            master_fd = None
+            rc = proc.wait(timeout=max(1, deadline - time.monotonic()))
+        finally:
+            if proc is not None and proc.poll() is None:
+                # A child that outlived its bound is a hang: never leave it behind.
+                proc.kill()
+                proc.wait()
+            for fd in (master_fd, read_end, write_end):
+                if fd is not None:
+                    os.close(fd)
+        with open(log) as fh:
+            content = fh.read()
+        self.assertEqual(rc, 9, content)
+        for needle in (
+            "INFO: prompt step",
+            "INFO: Waiting on the operator: Pick one: ",
+            "WARN: The GUI that launched this run is gone",
+            "FATAL: Step ended on hangup; its terminal is gone",
+            "WARN: Step exited with rc=9",
+        ):
+            self.assertIn(needle, content)
+
+    def test_gone_gui_is_noticed_when_a_quiet_step_ends(self):
+        """The step prints nothing after the GUI dies: its end still notices."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        repo, env = self._sandbox(tmp.name)
+        log = os.path.join(tmp.name, "session.log")
+        result = os.path.join(tmp.name, "result.json")
+        driver = (
+            f"LOG = {log!r}\nRESULT = {result!r}\n"
+            + self._PREAMBLE.format(python=os.path.join(repo, "python"), log=log)
+            + textwrap.dedent(
+                """
+            rc = profile_runner._run_command(
+                BashStep(["bash", "-c", "cat"], "quiet step"),
+                session_log_file=LOG,
+            )
+            with open(RESULT, "w") as fh:
+                json.dump({"rc": rc, "fd2": os.readlink("/proc/self/fd/2")}, fh)
+            """
+            )
+        )
+        deadline = time.monotonic() + self._BOUND
+        read_end, write_end = os.pipe()
+        # The step's stdin: the test holds the write end, so the step (cat)
+        # ends exactly when the test closes it. Nothing waits on a clock.
+        step_read, step_write = os.pipe()
+        proc = subprocess.Popen(
+            [sys.executable, "-c", driver],
+            stdin=step_read,
+            stdout=subprocess.DEVNULL,
+            stderr=write_end,
+            env=env,
+        )
+        os.close(write_end)
+        os.close(step_read)
+        try:
+            # The runner has started its step and said so; now the GUI dies.
+            self._read_until(read_end, b"DEBUG: bash -c cat", deadline)
+            os.close(read_end)
+            read_end = None
+            # The quiet step ends with nothing more to relay.
+            os.close(step_write)
+            step_write = None
+            rc = proc.wait(timeout=max(1, deadline - time.monotonic()))
+        finally:
+            if proc.poll() is None:
+                # A child that outlived its bound is a hang: never leave it behind.
+                proc.kill()
+                proc.wait()
+            for fd in (read_end, step_write):
+                if fd is not None:
+                    os.close(fd)
+        self.assertEqual(rc, 0)
+        with open(result) as fh:
+            outcome = json.load(fh)
+        self.assertEqual((outcome["rc"], outcome["fd2"]), (0, os.devnull))
+        with open(log) as fh:
+            content = fh.read()
+        self.assertIn("INFO: quiet step", content)
+        self.assertEqual(content.count("WARN: The GUI that launched this run is gone"), 1)
+
+    @staticmethod
+    def _read_until(fd, needle, deadline):
+        """Read *fd* until *needle* appears, EOF, or *deadline*."""
+        os.set_blocking(fd, False)
+        seen = b""
+        while needle not in seen:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AssertionError(f"no {needle!r} within the bound; got {seen!r}")
+            ready, _, _ = select.select([fd], [], [], min(0.5, remaining))
+            if not ready:
+                continue
+            data = os.read(fd, 4096)
+            if not data:
+                raise AssertionError(f"EOF before {needle!r}; got {seen!r}")
+            seen += data
 
 
 class TestRsyncFailureDiagnosisInProfileRunner(unittest.TestCase):
@@ -3138,7 +3719,8 @@ class TestCronBreadcrumbs(unittest.TestCase):
     # timestamp and level parsing already understand. The bracketed host tag
     # names the host that wrote the breadcrumb.
     _BREADCRUMB_RE = re.compile(
-        r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[\S+\] INFO: Scheduled run (started|finished) \(cron\): "
+        r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[\S+\] "
+        r"INFO: Scheduled run (started|finished) \(cron\): "
     )
 
     def _run_main_subprocess(self, tmp, from_cron):

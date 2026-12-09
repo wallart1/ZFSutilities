@@ -395,6 +395,18 @@ Scenario levels are declared per scenario (`none` / `read` /
   zfshold round trip) run as cron/terminal would: known
   prompt responses are pre-fed on the pty, and the watchdog catches any
   unexpected prompt.
+- **A Run Now step at a lock conflict** (the `lock-` scenarios) runs on
+  the launch shape the Schedule tab's Run Now gives a step: the pty
+  executor with the prompt protocol, the question bound, the unattended
+  marker, and a short headless lock wait (`e2e_support.AttachedRun`),
+  while a background holder takes the lock the way a job does
+  (`e2e_support.LockBlocker`). `lock-conflict-held-prompt` and
+  `lock-conflict-unattended` send a real backup payload at that lock —
+  answered with `S` (the dataset is skipped, rc 0) and left unanswered
+  (released at the bound, the bounded headless wait, the lock-abort
+  code); both are `mutation` level. Their pool-free twins
+  `lock-menu-held-prompt` and `lock-menu-unanswered` drive the lock
+  manager's menu alone and run in every context.
 
 ## Backup property fidelity (j20)
 
@@ -827,6 +839,84 @@ one patch newer.
       healthy tick, and a clean `safe-iscsi-save` close the run.
 
 Like j23, j25 is dev-tarball only.
+
+## The GUI under a real desktop (j28)
+
+**j28-gui-modal-sheet** runs the GUI inside a real Cinnamon session
+instead of a bare Xvfb (j29 shares its lab; see the next section). The
+difference matters because Xvfb has no window manager: nothing there
+stacks windows, owns workspaces, or routes the pointer, so a design that
+behaves badly under a window manager passes every Xvfb check. That is how
+the first modal-darkening sheet reached the desktop broken (caught before
+a release) — as a separate top-level window it was stacked over the
+modal, swallowed its mouse, and followed the user to every workspace.
+
+- The lab is the mint desktop baseline plus the tree under test,
+  installed the first-time-user way.
+- In the guest, the driver starts a private Xorg server with the dummy
+  video driver (Xvfb publishes no monitor modes, and Muffin then finds no
+  output to manage and never starts) and runs a genuine
+  `cinnamon-session` on it as the desktop user. It refuses to judge
+  unless Muffin is the window manager and Cinnamon has reported its
+  rendering mode — Cinnamon 6 composites as part of its rendering and
+  does not publish the `_NET_WM_CM_S0` selection, so that atom is no
+  evidence either way.
+- The installed GUI is launched there as root, and the modal is judged
+  from outside the process: which windows the GUI owns, whether the
+  dialog takes keyboard and mouse, whether anything follows a workspace
+  switch, whether anything is left behind, and whether the GUI can be
+  closed at all.
+- Four screenshots and the guest-side logs come back into the run
+  directory: the look is the operator's to judge.
+
+j28 is dev-tarball only.
+
+## An interactive Run Now (j29)
+
+**j29-gui-run-now-interactive** shares j28's lab and desktop: the mint
+baseline, the documented test pools, the tree under test installed the
+first-time-user way, and a genuine Cinnamon session on a private Xorg
+server. A profile started from the Schedule tab's Run Now can ask
+questions; the pieces are proven elsewhere (the unit suites, the `lock-`
+payload scenarios, the realized-window check), and this journey judges
+what only a desktop can show: that a typed answer lands where the user
+expects it under a window manager, and that the run behaves when nobody
+answers or the GUI disappears.
+
+- The user's configuration is staged, never a product file: the GUI runs
+  with `ZFSUTILITIES_STATE_DIR` and `ZFSCONFIG_PATH` pointed at a
+  journey-owned state directory holding the three test pools and one
+  inactive backup profile (a real send/receive step from
+  `zfstest1/j29-src`). A Run Now child inherits that environment.
+- The product's bounds are ten minutes; the GUI's environment carries
+  short ones for the journey (`ZFSUTILITIES_INPUT_HOLD_TIMEOUT`,
+  `ZFSUTILITIES_HEADLESS_LOCK_WAIT_SECONDS`, `ZFSLOCK_WAIT_INTERVAL`).
+- A bounded background holder takes the source dataset's lock the way a
+  job does, so the run's first step meets a lock conflict and has a
+  question to ask.
+- Navigation is by mouse at fixed offsets from the window's client
+  corner: the sidebar's Schedule entry, the profile row's Name column
+  (not the Active toggle), and Run Now. The desktop's own first-run
+  screen (Linux Mint's welcome window) is closed by title first.
+- Every leg is read from outside the process through the run's session
+  log, which says `INFO: Waiting on the operator` while a question is
+  held. Held and answered: `1 S` typed on the keyboard skips the dataset
+  and the run finishes (rc 0). Unanswered: the question is released at
+  the bound, the bounded headless wait follows, and the run ends with
+  the lock abort (rc 9). GUI killed while the question is held: the
+  kernel hangs the step up with its terminal, the run records it and ends
+  rc 9, and no process is left. Each leg also checks that nothing was
+  sent, that no unattended marker or profile lock remains, and that the
+  run's own record is complete (its session-log trailer and the newest
+  history entry).
+- The two real-pool payload scenarios (`lock-conflict-held-prompt`,
+  `lock-conflict-unattended`) then run on the same lab with j11's
+  staging, followed by j11's pool-residue check.
+- Screenshots (start, schedule page, held, typed, answered, unanswered,
+  after the kill) and the runs' session logs come back into the run
+  directory: the look is the operator's to judge.
+
+j29 is dev-tarball only.
 
 ## Fast fix verification: `journey run --rerun`
 
