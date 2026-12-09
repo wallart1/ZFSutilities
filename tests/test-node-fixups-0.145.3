@@ -1007,7 +1007,9 @@ test_lvm_filter_dry_run_names_the_candidate() {
     write_lvm_world
     run_script --dry-run --only lvm-filter
     local want
-    for want in "would hide the volume group guestvg on /dev/sda" \
+    for want in "proven with LVM: under that filter the scan lists exactly" \
+        "the root's volume group pve stays whole and no duplicate-group warning remains" \
+        "would hide the volume group guestvg on /dev/sda" \
         "would hide the unassigned physical volume /dev/sdb" \
         "would set global_filter in $_lvm_conf to admit only /dev/nvme0n1p3" \
         "would rebuild 2 initramfs image(s)"; do
@@ -1176,7 +1178,8 @@ test_lvm_filter_partial_root_group_is_refused() {
     printf '  partial\n' > "$_mock_vgs_partial"
     run_script --yes --only lvm-filter
     lvm_state "$lvm_old_conf" "$lvm_old_line"
-    if [[ $rc -eq 0 || "$out" != *"is partial; the filter is left as it is"* ]] \
+    if [[ $rc -eq 0 || "$out" != *"is partial; the filter is left as it is"* \
+            || "$out" == *"proven with LVM"* ]] \
             || [[ $lvm_state == changed ]] \
             || grep -qE '^(lvmconfig|update-initramfs) ' "$_mock_log"; then
         test_fail "rc=$rc; output:\n$out\ncalls:\n$(cat "$_mock_log")"

@@ -641,6 +641,10 @@ _lvm_filter_scan() {
         return
     fi
 
+    # Said in the report, so a dry run shows that the proofs above ran.
+    _note "lvm-filter: proven with LVM: under that filter the scan lists exactly" \
+        "${_lvm_root_pvs[*]}, the root's volume group $vg stays whole and no" \
+        "duplicate-group warning remains"
     _lvm_filter_count=$(grep -c '^[[:space:]]*global_filter[[:space:]]*=' "$fix_lvm_conf" \
         || true)
     if (( _lvm_filter_count > 1 )); then
