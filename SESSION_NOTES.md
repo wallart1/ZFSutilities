@@ -373,13 +373,17 @@ here. Pruned history remains recoverable from git.
 - `zfs unmount` does not remove the mountpoint directory (measured on the
   lab guest, ZFS 2.3.9).
 - Never start a test's helper process on `/dev/zero`: `tail -f /dev/zero`
-  never sees a line end and keeps everything it reads, about a gigabyte of
-  memory a second. A helper that only has to stay alive follows
-  `/dev/null`.
-- CI runs the Python layer on Python 3.14 with the newest pytest; the
-  development host has 3.12 and pytest 7.4. A test can pass here and fail
-  there. To compare, install the CI's versions into a scratch folder
-  (`pip install --target`) and put that folder first on `PYTHONPATH`.
+  never sees a line end, so it keeps everything it reads (about a gigabyte
+  of memory a second on Ubuntu 24.04) or writes it out (newer coreutils).
+  A helper that only has to stay alive follows `/dev/null`.
+- CI's `ubuntu-latest` runner is Ubuntu 26.04 (Python 3.14, a newer
+  coreutils, a newer pytest); the development host and the dev container
+  match Ubuntu 24.04 (Python 3.12, pytest 7.4). A test can pass here and
+  fail there. To compare, install the CI's pytest into a scratch folder
+  (`pip install --target`) and put that folder first on `PYTHONPATH`; a
+  difference in a system tool such as `tail` can only be read from the
+  CI log. A test helper that only has to stay alive follows a regular
+  file, never standard input.
 - Under pytest 9 every report carries the test's captured output, passing
   reports included, and pytest-xdist cannot send a report of 2 GiB or
   more: the worker dies and the run ends with an internal error that names

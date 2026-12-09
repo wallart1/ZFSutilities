@@ -34,9 +34,11 @@ class _GroupCase(unittest.TestCase):
     def start_group(self, *command):
         process, blocker = _spawn_group(*command)
         self.addCleanup(lambda: self._reap(process, blocker))
+        members = _wait_until(lambda: pc.group_members(process.pid))
+        # The exit status tells a process that ended from one the listing
+        # cannot see; both have left the run red without a word.
         self.assertTrue(
-            _wait_until(lambda: pc.group_members(process.pid)),
-            "the group's members did not appear",
+            members, f"the group's members did not appear; exit status {process.poll()}"
         )
         return process
 
@@ -83,7 +85,10 @@ class TestGroupMembers(_GroupCase):
         self.assertNotEqual(wait_channel, "unknown")
 
     def test_a_child_process_counts_as_a_member(self):
-        process = self.start_group("bash", "-c", "tail -n +1 -f")
+        # "$0" is the blocker, a file nothing appends to: tail waits on the
+        # file. Standard input is not used — a tail that follows standard
+        # input at its end does not stay alive on every system.
+        process = self.start_group("bash", "-c", 'tail -n +1 -f "$0"')
 
         def names():
             return {name for _pid, name, _state, _wait in pc.group_members(process.pid)}
@@ -99,7 +104,7 @@ class TestGroupMembers(_GroupCase):
 
 class TestSignalGroup(_GroupCase):
     def test_sigterm_ends_the_whole_group(self):
-        process = self.start_group("bash", "-c", "tail -n +1 -f | cat")
+        process = self.start_group("bash", "-c", 'tail -n +1 -f "$0" | cat')
         self.assertTrue(pc.signal_group(process.pid, signal.SIGTERM))
         process.wait(timeout=10)
         self.assertTrue(_wait_until(lambda: pc.group_members(process.pid) == []))
@@ -172,8 +177,8 @@ class TestTerminatePid(unittest.TestCase):
         return pc.terminate_pid(process.pid, timeout=timeout, sleep_fn=collect)
 
     # The process follows /dev/null: it blocks, writes nothing, and keeps no
-    # memory. A source that never ends (/dev/zero) has no line to end, so tail
-    # keeps everything it reads: about a gigabyte of memory a second.
+    # memory. A source that never ends (/dev/zero) has no line to end, so
+    # tail keeps or writes everything it reads: about a gigabyte a second.
     def test_a_process_that_ends_on_sigterm_is_gone(self):
         process = self._spawn("exec tail -f /dev/null")
         time.sleep(0.2)

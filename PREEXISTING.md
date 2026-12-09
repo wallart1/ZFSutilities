@@ -2,6 +2,31 @@
 
 ---
 
+## CI: the test and soak jobs follow a runner image that changes on its own
+
+- Where: `.github/workflows/tests.yml`, jobs `test` and `soak`
+  (`runs-on: ubuntu-latest`). The `lint` job is pinned to `ubuntu-24.04`.
+  Seen 2026-12-09, in the CI runs of the 0.145.3 release.
+- Cause: `ubuntu-latest` now resolves to the ubuntu-26.04 image (runner
+  image 20261129.15). It carries Python 3.14 and a newer coreutils than
+  Ubuntu 24.04, which the dev container builds and which the development
+  host matches. Two tests of `tests/python/test_process_control.py`
+  behaved differently there: `tail -f /dev/zero` wrote its input out
+  instead of keeping it in memory, and a `tail -f` that follows standard
+  input at its end did not stay alive. Both tests were made independent
+  of that difference on 2026-12-09.
+- What is fine today: the suite runs on either system.
+- Why it matters: a run can turn red or green with no change in the
+  repository, and a failure that appears only on the newer image cannot
+  be reproduced on the development host or in the dev container.
+- Decision for the owner: pin both jobs to `ubuntu-24.04`, as `lint` is,
+  so that CI judges every change on the system the change was written on,
+  and move the three pins together when the dev container moves. Or keep
+  following the newest image on purpose; then say so in a comment and in
+  `developer-guide/testing.md`, and add an Ubuntu 26.04 leg to the dev
+  container.
+
+---
 
 ## tweety: the host's LVM scan sees the volume groups inside the ITF base VMs (duplicate `VG name` warnings)
 
