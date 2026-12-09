@@ -865,7 +865,7 @@ next release prune.)
   carries over is private displays only — never the live session — not
   the X11 protocol.
 
-- **Node follow-up script for 0.145.3 (2026-12-08, uncommitted).**
+- **Node follow-up script for 0.145.3 (2026-12-08, committed in 82873d3).**
   `share/maintenance/node-fixups-0.145.3` with `tests/test-node-fixups-0.145.3`
   performs the three post-deploy node tasks (`locks`, `mirror`, `log-acl`);
   the installation guide documents it ("Node follow-up tasks after activating
@@ -875,6 +875,35 @@ next release prune.)
   the CI lint job. The two node entries in PREEXISTING.md stay until the
   nodes have been checked after the deploy. The script has not been run on
   either node.
+  - Before that commit: the new line of the CI lint step sat at the wrong
+    indentation inside its `run: |` block, so the workflow file did not
+    parse. Parse `.github/workflows/*.yml` with PyYAML after editing one.
+
+- **0.145.3 lane merge (2026-12-08; pub2 then pub3 into pub).**
+  - `profile_runner`'s step reader is pub's cancel-aware one; pub2's
+    launcher relay and question-marker handling run inside it, and pub2's
+    hangup checks follow the exit code it returns.
+  - `zfshold`: pub3's counterpart check decides whether a snapshot is held;
+    pub's `_zfshold_one` then applies it under the slow-hold resolution.
+  - `e2e_support.py`: both lanes added `msg_level` and inserted scenarios
+    at one anchor, and git interleaved the two insertions line by line.
+    Take each lane's scenarios whole from its own commit, then prove the
+    result by comparing each scenario's text with its commit.
+  - A lane that branched before the CI lint job existed cannot update it.
+    At a lane merge, compare the documented ShellCheck command with the
+    lint job's command word for word (pub2 had added
+    `tests/integrated/survey/*.sh` to the documentation only).
+  - The test catalog (`developer-guide/testing.md`): when both lanes
+    extended one row, pub's row takes pub's position and the other lane's
+    clause goes where that lane put it. A row one lane added is kept.
+  - GLOSSARY.md had six entries out of the file's sort order in pub alone
+    (both lanes were in order); they were moved, wording unchanged. Check
+    adjacent pairs at every wrap-up, not only after a merge.
+  - A parenthesized `global` statement is not Python: a long one is two
+    statements.
+  - j22 with the busy world was green on the merged tree; its archive is
+    the tracked reference now. A random draw does not reach every changed
+    command: name the ones it missed in the report.
 
 ## 2026-12-05 (pub2) — Interactive Run Now (wrapped up 2026-12-06; prune at the next release prune)
 

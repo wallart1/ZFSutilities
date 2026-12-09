@@ -1,16 +1,16 @@
 {
  "format": 1,
- "created": "2026-12-05T18:00:25-0500",
- "seed": "5",
+ "created": "2026-12-08T21:14:32-0500",
+ "seed": "b7c905b3ef44",
  "fraction": 0.5,
  "sw": {
   "mode": "tree"
  },
  "world": {
-  "variant": "lived-in",
-  "seed": "5",
-  "anchor": 1796511625,
-  "digest": "828e9dccc8d2fb29"
+  "variant": "busy",
+  "seed": "b7c905b3ef44",
+  "anchor": 1796782472,
+  "digest": "9e224988274430a6"
  },
  "universe_digest": "f1cdb48c332dd671",
  "universe_counts": {
@@ -21,174 +21,41 @@
   "gui-composite": 12
  },
  "sample_counts": {
-  "cli": 35,
-  "gui-button": 42,
   "gui-widget": 23,
-  "gui-composite": 7
+  "gui-composite": 8,
+  "gui-button": 46,
+  "cli": 30
  },
  "items": [
   {
-   "id": "cli-reconcile-iscsi-state",
-   "kind": "cli",
-   "name": "reconcile-iscsi-state",
-   "lab": "two",
-   "node": "storage",
-   "depth": "deep",
-   "profile": "cancel"
-  },
-  {
-   "id": "gui-b-offsite-Save Config",
-   "kind": "gui-button",
-   "name": "Save Config",
-   "page": "offsite",
-   "profile": "decline"
-  },
-  {
-   "id": "cli-remove-vm",
-   "kind": "cli",
-   "name": "remove-vm",
-   "lab": "two",
-   "node": "compute",
-   "depth": "argcheck",
-   "profile": "invalid"
-  },
-  {
-   "id": "gui-b-backup-Cancel",
-   "kind": "gui-button",
-   "name": "Cancel",
+   "id": "gui-w-backup-select-step",
+   "kind": "gui-widget",
+   "name": "select a backup step row",
    "page": "backup",
-   "profile": "accept"
+   "role": "select-first",
+   "profile": "cancel"
   },
   {
-   "id": "gui-b-pools-Stop Scrub",
-   "kind": "gui-button",
-   "name": "Stop Scrub",
-   "page": "pools",
-   "profile": "invalid"
+   "id": "gui-w-disks-select-disk",
+   "kind": "gui-widget",
+   "name": "select a disk row",
+   "page": "disks",
+   "role": "select-first",
+   "profile": "cancel"
   },
   {
-   "id": "gui-b-datasets-Show Details in Log",
-   "kind": "gui-button",
-   "name": "Show Details in Log",
+   "id": "gui-c-datasets-selection-scopes-snapshot",
+   "kind": "gui-composite",
+   "name": "selection drives Snapshot sensitivity and scope",
    "page": "datasets",
-   "profile": "cancel"
-  },
-  {
-   "id": "gui-b-disks-Expand Vdev\u2026",
-   "kind": "gui-button",
-   "name": "Expand Vdev\u2026",
-   "page": "disks",
    "profile": "decline"
-  },
-  {
-   "id": "gui-b-schedule-Revert",
-   "kind": "gui-button",
-   "name": "Revert",
-   "page": "schedule",
-   "profile": "decline"
-  },
-  {
-   "id": "cli-attach-vm-disk",
-   "kind": "cli",
-   "name": "attach-vm-disk",
-   "lab": "two",
-   "node": "compute",
-   "depth": "bespoke",
-   "profile": "cancel"
-  },
-  {
-   "id": "gui-b-disks-Replace\u2026",
-   "kind": "gui-button",
-   "name": "Replace\u2026",
-   "page": "disks",
-   "profile": "invalid"
-  },
-  {
-   "id": "gui-b-pools-Add",
-   "kind": "gui-button",
-   "name": "Add",
-   "page": "pools",
-   "profile": "decline"
-  },
-  {
-   "id": "gui-w-schedule-select-multi",
-   "kind": "gui-widget",
-   "name": "multi-select schedule entries",
-   "page": "schedule",
-   "role": "select-multi",
-   "profile": "cancel"
-  },
-  {
-   "id": "gui-w-offsite-toggle-step-active",
-   "kind": "gui-widget",
-   "name": "toggle a step row active",
-   "page": "offsite",
-   "role": "toggle-active",
-   "profile": "cancel"
-  },
-  {
-   "id": "cli-move-vm-disk",
-   "kind": "cli",
-   "name": "move-vm-disk",
-   "lab": "two",
-   "node": "compute",
-   "depth": "bespoke",
-   "profile": "cancel"
   },
   {
    "id": "gui-c-pools-scrub-selection-drives-buttons",
    "kind": "gui-composite",
    "name": "scrub-queue selection drives scrub buttons",
    "page": "pools",
-   "profile": "invalid"
-  },
-  {
-   "id": "cli-zfswipe",
-   "kind": "cli",
-   "name": "zfswipe",
-   "lab": "single",
-   "node": "storage",
-   "depth": "argcheck",
-   "profile": "cancel"
-  },
-  {
-   "id": "gui-w-datasets-select-multi",
-   "kind": "gui-widget",
-   "name": "multi-select dataset rows",
-   "page": "datasets",
-   "role": "select-multi",
-   "profile": "invalid"
-  },
-  {
-   "id": "cli-repair-iscsi-luns",
-   "kind": "cli",
-   "name": "repair-iscsi-luns",
-   "lab": "two",
-   "node": "storage",
-   "depth": "deep",
    "profile": "decline"
-  },
-  {
-   "id": "gui-w-offsite-dry-run",
-   "kind": "gui-widget",
-   "name": "toggle Dry Run",
-   "page": "offsite",
-   "role": "toggle-dry-run",
-   "profile": "decline"
-  },
-  {
-   "id": "gui-b-backup-Select All",
-   "kind": "gui-button",
-   "name": "Select All",
-   "page": "backup",
-   "profile": "cancel"
-  },
-  {
-   "id": "gui-b-disks-Surface Test\u2026",
-   "kind": "gui-button",
-   "name": "Surface Test\u2026",
-   "page": "disks",
-   "profile": "accept"
   },
   {
    "id": "gui-w-retention-select-policy",
@@ -196,160 +63,6 @@
    "name": "select a retention policy row",
    "page": "retention",
    "role": "select-first",
-   "profile": "decline"
-  },
-  {
-   "id": "cli-unarchive-vm",
-   "kind": "cli",
-   "name": "unarchive-vm",
-   "lab": "two",
-   "node": "compute",
-   "depth": "argcheck",
-   "profile": "invalid"
-  },
-  {
-   "id": "cli-zfsdelholds",
-   "kind": "cli",
-   "name": "zfsdelholds",
-   "lab": "single",
-   "node": "storage",
-   "depth": "deep",
-   "profile": "accept"
-  },
-  {
-   "id": "cli-repair-vm-disk-sizes",
-   "kind": "cli",
-   "name": "repair-vm-disk-sizes",
-   "lab": "two",
-   "node": "compute",
-   "depth": "deep",
-   "profile": "accept"
-  },
-  {
-   "id": "cli-zfssend",
-   "kind": "cli",
-   "name": "zfssend",
-   "lab": "single",
-   "node": "storage",
-   "depth": "bespoke",
-   "profile": "accept"
-  },
-  {
-   "id": "gui-w-dashboard-select-task",
-   "kind": "gui-widget",
-   "name": "select a task row",
-   "page": "dashboard",
-   "role": "select-first",
-   "profile": "decline"
-  },
-  {
-   "id": "gui-b-schedule-Save",
-   "kind": "gui-button",
-   "name": "Save",
-   "page": "schedule",
-   "profile": "invalid"
-  },
-  {
-   "id": "cli-zfslistkeys",
-   "kind": "cli",
-   "name": "zfslistkeys",
-   "lab": "single",
-   "node": "storage",
-   "depth": "deep",
-   "profile": "invalid"
-  },
-  {
-   "id": "gui-b-disks-Set Max I/O Rate\u2026",
-   "kind": "gui-button",
-   "name": "Set Max I/O Rate\u2026",
-   "page": "disks",
-   "profile": "cancel"
-  },
-  {
-   "id": "cli-watchall",
-   "kind": "cli",
-   "name": "watchall",
-   "lab": "single",
-   "node": "storage",
-   "depth": "bespoke",
-   "profile": "accept"
-  },
-  {
-   "id": "gui-w-restore-toggle-step-active",
-   "kind": "gui-widget",
-   "name": "toggle a restore option",
-   "page": "restore",
-   "role": "toggle-check",
-   "profile": "cancel"
-  },
-  {
-   "id": "gui-c-backup-edit-makes-dirty-save-persists",
-   "kind": "gui-composite",
-   "name": "step edit flips dirty, Save persists, Revert restores",
-   "page": "backup",
-   "profile": "cancel"
-  },
-  {
-   "id": "gui-w-offsite-navigate",
-   "kind": "gui-widget",
-   "name": "open the Offsite page",
-   "page": "offsite",
-   "role": "navigate",
-   "profile": "accept"
-  },
-  {
-   "id": "cli-rescan-storage",
-   "kind": "cli",
-   "name": "rescan-storage",
-   "lab": "two",
-   "node": "compute",
-   "depth": "deep",
-   "profile": "cancel"
-  },
-  {
-   "id": "gui-b-checkagainst-Save",
-   "kind": "gui-button",
-   "name": "Save",
-   "page": "checkagainst",
-   "profile": "decline"
-  },
-  {
-   "id": "gui-w-memory-select-row",
-   "kind": "gui-widget",
-   "name": "select a blocksize-scan row",
-   "page": "memory",
-   "role": "select-first",
-   "profile": "invalid"
-  },
-  {
-   "id": "gui-w-backup-navigate",
-   "kind": "gui-widget",
-   "name": "open the Backup page",
-   "page": "backup",
-   "role": "navigate",
-   "profile": "invalid"
-  },
-  {
-   "id": "gui-c-datasets-expand-selected-tree",
-   "kind": "gui-composite",
-   "name": "Expand Selected / Collapse All track tree state",
-   "page": "datasets",
-   "profile": "decline"
-  },
-  {
-   "id": "cli-sever-vm-clone",
-   "kind": "cli",
-   "name": "sever-vm-clone",
-   "lab": "two",
-   "node": "compute",
-   "depth": "argcheck",
-   "profile": "cancel"
-  },
-  {
-   "id": "gui-b-datasets-Mount",
-   "kind": "gui-button",
-   "name": "Mount",
-   "page": "datasets",
    "profile": "cancel"
   },
   {
@@ -361,213 +74,180 @@
    "profile": "decline"
   },
   {
-   "id": "gui-b-disks-SMART Details",
+   "id": "gui-b-restore-Cancel",
    "kind": "gui-button",
-   "name": "SMART Details",
-   "page": "disks",
-   "profile": "invalid"
+   "name": "Cancel",
+   "page": "restore",
+   "profile": "accept"
   },
   {
-   "id": "gui-b-pools-Save",
+   "id": "gui-b-pools-Remove",
    "kind": "gui-button",
-   "name": "Save",
+   "name": "Remove",
    "page": "pools",
    "profile": "invalid"
   },
   {
-   "id": "gui-b-schedule-Delete",
-   "kind": "gui-button",
-   "name": "Delete",
-   "page": "schedule",
-   "profile": "invalid"
-  },
-  {
-   "id": "cli-resize-vm-disk",
+   "id": "cli-unarchive-vm",
    "kind": "cli",
-   "name": "resize-vm-disk",
+   "name": "unarchive-vm",
    "lab": "two",
    "node": "compute",
-   "depth": "bespoke",
+   "depth": "argcheck",
    "profile": "cancel"
   },
   {
-   "id": "gui-b-pools-Add Profile to Schedule",
-   "kind": "gui-button",
-   "name": "Add Profile to Schedule",
-   "page": "pools",
-   "profile": "cancel"
+   "id": "cli-repair-vm-disk-refs",
+   "kind": "cli",
+   "name": "repair-vm-disk-refs",
+   "lab": "two",
+   "node": "compute",
+   "depth": "deep",
+   "profile": "accept"
   },
   {
-   "id": "gui-w-checkagainst-edit-cell",
-   "kind": "gui-widget",
-   "name": "edit a comparison cell",
-   "page": "checkagainst",
-   "role": "edit-cell",
-   "profile": "decline"
-  },
-  {
-   "id": "gui-b-disks-Detach\u2026",
+   "id": "gui-b-disks-Expand Vdev\u2026",
    "kind": "gui-button",
-   "name": "Detach\u2026",
+   "name": "Expand Vdev\u2026",
    "page": "disks",
    "profile": "accept"
   },
   {
-   "id": "gui-w-datasets-expand-first",
-   "kind": "gui-widget",
-   "name": "expand a dataset row",
-   "page": "datasets",
-   "role": "expand-first",
-   "profile": "invalid"
+   "id": "gui-b-retention-Add Policy",
+   "kind": "gui-button",
+   "name": "Add Policy",
+   "page": "retention",
+   "profile": "decline"
   },
   {
-   "id": "cli-zfs-migrate-send",
+   "id": "cli-check-prerequisites",
    "kind": "cli",
-   "name": "zfs-migrate-send",
+   "name": "check-prerequisites",
    "lab": "single",
+   "node": "storage",
+   "depth": "deep",
+   "profile": "accept"
+  },
+  {
+   "id": "gui-w-datasets-collapse-all",
+   "kind": "gui-widget",
+   "name": "collapse the dataset tree",
+   "page": "datasets",
+   "role": "collapse-all",
+   "profile": "cancel"
+  },
+  {
+   "id": "cli-remove-vm",
+   "kind": "cli",
+   "name": "remove-vm",
+   "lab": "two",
+   "node": "compute",
+   "depth": "argcheck",
+   "profile": "accept"
+  },
+  {
+   "id": "cli-ensure-restored-vm-iscsi",
+   "kind": "cli",
+   "name": "ensure-restored-vm-iscsi",
+   "lab": "two",
    "node": "storage",
    "depth": "argcheck",
    "profile": "decline"
   },
   {
-   "id": "gui-c-checkagainst-add-remove-row",
-   "kind": "gui-composite",
-   "name": "Add Row then Remove Row track row count",
-   "page": "checkagainst",
-   "profile": "invalid"
-  },
-  {
-   "id": "gui-w-disks-select-disk",
-   "kind": "gui-widget",
-   "name": "select a disk row",
-   "page": "disks",
-   "role": "select-first",
-   "profile": "invalid"
-  },
-  {
-   "id": "cli-zfsholds",
-   "kind": "cli",
-   "name": "zfsholds",
-   "lab": "single",
-   "node": "storage",
-   "depth": "deep",
-   "profile": "decline"
-  },
-  {
-   "id": "gui-w-restore-select-step",
-   "kind": "gui-widget",
-   "name": "edit a restore step field",
-   "page": "restore",
-   "role": "set-entry",
-   "profile": "decline"
-  },
-  {
-   "id": "gui-b-checkagainst-Get Entries",
+   "id": "gui-b-logs-Refresh",
    "kind": "gui-button",
-   "name": "Get Entries",
-   "page": "checkagainst",
-   "profile": "decline"
-  },
-  {
-   "id": "gui-b-pools-Watch",
-   "kind": "gui-button",
-   "name": "Watch",
-   "page": "pools",
-   "profile": "decline"
-  },
-  {
-   "id": "cli-show-lun-map",
-   "kind": "cli",
-   "name": "show-lun-map",
-   "lab": "two",
-   "node": "compute",
-   "depth": "deep",
-   "profile": "decline"
-  },
-  {
-   "id": "gui-c-datasets-selection-scopes-snapshot",
-   "kind": "gui-composite",
-   "name": "selection drives Snapshot sensitivity and scope",
-   "page": "datasets",
+   "name": "Refresh",
+   "page": "logs",
    "profile": "accept"
   },
   {
-   "id": "gui-b-offsite-Select All",
+   "id": "gui-b-disks-Set Max I/O Rate\u2026",
    "kind": "gui-button",
-   "name": "Select All",
-   "page": "offsite",
-   "profile": "decline"
-  },
-  {
-   "id": "gui-b-retention-Add Profile to Schedule",
-   "kind": "gui-button",
-   "name": "Add Profile to Schedule",
-   "page": "retention",
+   "name": "Set Max I/O Rate\u2026",
+   "page": "disks",
    "profile": "cancel"
   },
   {
-   "id": "gui-w-datasets-navigate",
+   "id": "gui-w-offsite-select-step",
    "kind": "gui-widget",
-   "name": "open the Datasets page",
-   "page": "datasets",
-   "role": "navigate",
-   "profile": "invalid"
+   "name": "select an offsite step row",
+   "page": "offsite",
+   "role": "select-first",
+   "profile": "cancel"
   },
   {
-   "id": "gui-w-backup-dry-run",
-   "kind": "gui-widget",
-   "name": "toggle Dry Run",
-   "page": "backup",
-   "role": "toggle-dry-run",
+   "id": "gui-b-datasets-Add Hold",
+   "kind": "gui-button",
+   "name": "Add Hold",
+   "page": "datasets",
    "profile": "decline"
   },
   {
-   "id": "cli-zfsreapplyholds",
-   "kind": "cli",
-   "name": "zfsreapplyholds",
-   "lab": "single",
-   "node": "storage",
-   "depth": "deep",
-   "profile": "invalid"
-  },
-  {
-   "id": "gui-b-datasets-Rollback",
-   "kind": "gui-button",
-   "name": "Rollback",
+   "id": "gui-c-datasets-expand-selected-tree",
+   "kind": "gui-composite",
+   "name": "Expand Selected / Collapse All track tree state",
    "page": "datasets",
    "profile": "accept"
   },
   {
-   "id": "cli-iscsi-add-encrypted-luns",
-   "kind": "cli",
-   "name": "iscsi-add-encrypted-luns",
-   "lab": "two",
-   "node": "storage",
-   "depth": "deep",
+   "id": "gui-b-offsite-Revert Config",
+   "kind": "gui-button",
+   "name": "Revert Config",
+   "page": "offsite",
    "profile": "invalid"
   },
   {
-   "id": "cli-zfsrestoresendstream",
-   "kind": "cli",
-   "name": "zfsrestoresendstream",
-   "lab": "single",
-   "node": "storage",
-   "depth": "bespoke",
-   "profile": "decline"
+   "id": "gui-b-datasets-Show Big Stuff",
+   "kind": "gui-button",
+   "name": "Show Big Stuff",
+   "page": "datasets",
+   "profile": "accept"
   },
   {
    "id": "gui-c-sidebar-visits-every-page",
    "kind": "gui-composite",
    "name": "sidebar navigation builds and shows every page",
    "page": "*",
+   "profile": "accept"
+  },
+  {
+   "id": "cli-reconcile-iscsi-state",
+   "kind": "cli",
+   "name": "reconcile-iscsi-state",
+   "lab": "two",
+   "node": "storage",
+   "depth": "deep",
+   "profile": "decline"
+  },
+  {
+   "id": "gui-b-dashboard-Repair Mount Order",
+   "kind": "gui-button",
+   "name": "Repair Mount Order",
+   "page": "dashboard",
    "profile": "invalid"
   },
   {
-   "id": "gui-w-pools-select-scrub",
+   "id": "gui-w-datasets-select-dataset",
    "kind": "gui-widget",
-   "name": "select a scrub-queue row",
-   "page": "pools",
-   "role": "select-second",
+   "name": "select a dataset row",
+   "page": "datasets",
+   "role": "select-first",
+   "profile": "cancel"
+  },
+  {
+   "id": "gui-w-dashboard-select-task",
+   "kind": "gui-widget",
+   "name": "select a task row",
+   "page": "dashboard",
+   "role": "select-first",
+   "profile": "cancel"
+  },
+  {
+   "id": "gui-b-offsite-Run Offsite",
+   "kind": "gui-button",
+   "name": "Run Offsite",
+   "page": "offsite",
    "profile": "cancel"
   },
   {
@@ -577,67 +257,16 @@
    "lab": "two",
    "node": "compute",
    "depth": "deep",
-   "profile": "cancel"
-  },
-  {
-   "id": "gui-b-datasets-Show Big Stuff",
-   "kind": "gui-button",
-   "name": "Show Big Stuff",
-   "page": "datasets",
-   "profile": "invalid"
-  },
-  {
-   "id": "gui-b-retention-Prune",
-   "kind": "gui-button",
-   "name": "Prune",
-   "page": "retention",
    "profile": "decline"
   },
   {
-   "id": "gui-b-offsite-Run Offsite",
-   "kind": "gui-button",
-   "name": "Run Offsite",
-   "page": "offsite",
-   "profile": "decline"
-  },
-  {
-   "id": "gui-b-restore-Save Config",
-   "kind": "gui-button",
-   "name": "Save Config",
-   "page": "restore",
-   "profile": "cancel"
-  },
-  {
-   "id": "cli-zfsrestore",
+   "id": "cli-backup-settings",
    "kind": "cli",
-   "name": "zfsrestore",
+   "name": "backup-settings",
    "lab": "single",
    "node": "storage",
    "depth": "bespoke",
-   "profile": "decline"
-  },
-  {
-   "id": "cli-remove-vm-disk",
-   "kind": "cli",
-   "name": "remove-vm-disk",
-   "lab": "two",
-   "node": "compute",
-   "depth": "bespoke",
-   "profile": "invalid"
-  },
-  {
-   "id": "gui-b-dashboard-Refresh",
-   "kind": "gui-button",
-   "name": "Refresh",
-   "page": "dashboard",
    "profile": "accept"
-  },
-  {
-   "id": "gui-b-disks-Create Pool\u2026",
-   "kind": "gui-button",
-   "name": "Create Pool\u2026",
-   "page": "disks",
-   "profile": "cancel"
   },
   {
    "id": "cli-zfsaddisk",
@@ -646,46 +275,200 @@
    "lab": "two",
    "node": "compute",
    "depth": "argcheck",
+   "profile": "cancel"
+  },
+  {
+   "id": "gui-w-checkagainst-navigate",
+   "kind": "gui-widget",
+   "name": "open the Check Against page",
+   "page": "checkagainst",
+   "role": "navigate",
    "profile": "invalid"
   },
   {
-   "id": "cli-zfsdelfs",
+   "id": "cli-zfssendoffsite",
    "kind": "cli",
-   "name": "zfsdelfs",
+   "name": "zfssendoffsite",
    "lab": "single",
    "node": "storage",
    "depth": "deep",
    "profile": "accept"
   },
   {
-   "id": "gui-b-restore-Recall Profile",
+   "id": "gui-b-backup-Recall Profile",
    "kind": "gui-button",
    "name": "Recall Profile",
-   "page": "restore",
-   "profile": "cancel"
+   "page": "backup",
+   "profile": "accept"
   },
   {
-   "id": "gui-b-retention-Add Bucket",
+   "id": "gui-b-retention-Cancel",
    "kind": "gui-button",
-   "name": "Add Bucket",
+   "name": "Cancel",
    "page": "retention",
+   "profile": "accept"
+  },
+  {
+   "id": "gui-b-offsite-Select All",
+   "kind": "gui-button",
+   "name": "Select All",
+   "page": "offsite",
    "profile": "cancel"
   },
   {
-   "id": "cli-zfsdelallsnaps",
+   "id": "cli-sever-vm-clone",
    "kind": "cli",
-   "name": "zfsdelallsnaps",
-   "lab": "single",
-   "node": "storage",
-   "depth": "bespoke",
+   "name": "sever-vm-clone",
+   "lab": "two",
+   "node": "compute",
+   "depth": "argcheck",
    "profile": "invalid"
   },
   {
-   "id": "gui-b-datasets-Browse",
+   "id": "gui-b-checkagainst-Save",
    "kind": "gui-button",
-   "name": "Browse",
+   "name": "Save",
+   "page": "checkagainst",
+   "profile": "cancel"
+  },
+  {
+   "id": "cli-zfsdailybackup",
+   "kind": "cli",
+   "name": "zfsdailybackup",
+   "lab": "single",
+   "node": "storage",
+   "depth": "deep",
+   "profile": "cancel"
+  },
+  {
+   "id": "gui-b-backup-Save Config",
+   "kind": "gui-button",
+   "name": "Save Config",
+   "page": "backup",
+   "profile": "accept"
+  },
+  {
+   "id": "gui-w-logs-select-log",
+   "kind": "gui-widget",
+   "name": "select a log row",
+   "page": "logs",
+   "role": "select-first",
+   "profile": "decline"
+  },
+  {
+   "id": "cli-enroll-iscsi-pool",
+   "kind": "cli",
+   "name": "enroll-iscsi-pool",
+   "lab": "two",
+   "node": "storage",
+   "depth": "deep",
+   "profile": "invalid"
+  },
+  {
+   "id": "cli-detach-vm-disk",
+   "kind": "cli",
+   "name": "detach-vm-disk",
+   "lab": "two",
+   "node": "compute",
+   "depth": "bespoke",
+   "profile": "accept"
+  },
+  {
+   "id": "cli-list-vm-disks",
+   "kind": "cli",
+   "name": "list-vm-disks",
+   "lab": "two",
+   "node": "compute",
+   "depth": "deep",
+   "profile": "invalid"
+  },
+  {
+   "id": "gui-b-datasets-Apply Profile\u2026",
+   "kind": "gui-button",
+   "name": "Apply Profile\u2026",
+   "page": "datasets",
+   "profile": "accept"
+  },
+  {
+   "id": "gui-c-logs-selection-drives-delete",
+   "kind": "gui-composite",
+   "name": "log selection drives Delete Selected",
+   "page": "logs",
+   "profile": "decline"
+  },
+  {
+   "id": "gui-b-datasets-Sever Clone",
+   "kind": "gui-button",
+   "name": "Sever Clone",
+   "page": "datasets",
+   "profile": "invalid"
+  },
+  {
+   "id": "gui-b-disks-Detach\u2026",
+   "kind": "gui-button",
+   "name": "Detach\u2026",
+   "page": "disks",
+   "profile": "decline"
+  },
+  {
+   "id": "gui-b-datasets-Rewrite Data",
+   "kind": "gui-button",
+   "name": "Rewrite Data",
+   "page": "datasets",
+   "profile": "cancel"
+  },
+  {
+   "id": "gui-b-dashboard-Fix Locks",
+   "kind": "gui-button",
+   "name": "Fix Locks",
+   "page": "dashboard",
+   "profile": "accept"
+  },
+  {
+   "id": "gui-w-pools-navigate",
+   "kind": "gui-widget",
+   "name": "open the Pools page",
+   "page": "pools",
+   "role": "navigate",
+   "profile": "cancel"
+  },
+  {
+   "id": "gui-w-schedule-select-multi",
+   "kind": "gui-widget",
+   "name": "multi-select schedule entries",
+   "page": "schedule",
+   "role": "select-multi",
+   "profile": "accept"
+  },
+  {
+   "id": "gui-b-datasets-Mount",
+   "kind": "gui-button",
+   "name": "Mount",
    "page": "datasets",
    "profile": "decline"
+  },
+  {
+   "id": "cli-restart-iscsi-services",
+   "kind": "cli",
+   "name": "restart-iscsi-services",
+   "lab": "two",
+   "node": "storage",
+   "depth": "deep",
+   "profile": "decline"
+  },
+  {
+   "id": "gui-b-restore-Revert Config",
+   "kind": "gui-button",
+   "name": "Revert Config",
+   "page": "restore",
+   "profile": "invalid"
+  },
+  {
+   "id": "gui-b-schedule-Run Now",
+   "kind": "gui-button",
+   "name": "Run Now",
+   "page": "schedule",
+   "profile": "invalid"
   },
   {
    "id": "cli-setup-iscsi-targets",
@@ -697,113 +480,164 @@
    "profile": "invalid"
   },
   {
-   "id": "gui-b-pools-Refresh",
+   "id": "gui-b-datasets-Refresh",
    "kind": "gui-button",
    "name": "Refresh",
-   "page": "pools",
-   "profile": "accept"
+   "page": "datasets",
+   "profile": "decline"
   },
   {
-   "id": "cli-zfsshowbigstuff",
+   "id": "gui-b-restore-Save Config",
+   "kind": "gui-button",
+   "name": "Save Config",
+   "page": "restore",
+   "profile": "cancel"
+  },
+  {
+   "id": "cli-zfslistkeys",
    "kind": "cli",
-   "name": "zfsshowbigstuff",
+   "name": "zfslistkeys",
    "lab": "single",
    "node": "storage",
    "depth": "deep",
-   "profile": "invalid"
-  },
-  {
-   "id": "cli-rename-vm-disk",
-   "kind": "cli",
-   "name": "rename-vm-disk",
-   "lab": "two",
-   "node": "compute",
-   "depth": "bespoke",
-   "profile": "decline"
-  },
-  {
-   "id": "gui-b-offsite-Cancel",
-   "kind": "gui-button",
-   "name": "Cancel",
-   "page": "offsite",
    "profile": "accept"
   },
   {
-   "id": "gui-b-retention-Recall Profile",
+   "id": "gui-b-checkagainst-Add Row",
    "kind": "gui-button",
-   "name": "Recall Profile",
-   "page": "retention",
-   "profile": "decline"
+   "name": "Add Row",
+   "page": "checkagainst",
+   "profile": "accept"
   },
   {
-   "id": "cli-repair-vm-disk-refs",
-   "kind": "cli",
-   "name": "repair-vm-disk-refs",
-   "lab": "two",
-   "node": "compute",
-   "depth": "deep",
-   "profile": "decline"
-  },
-  {
-   "id": "gui-w-dashboard-navigate",
+   "id": "gui-w-offsite-navigate",
    "kind": "gui-widget",
-   "name": "open the Dashboard page",
-   "page": "dashboard",
+   "name": "open the Offsite page",
+   "page": "offsite",
    "role": "navigate",
    "profile": "cancel"
   },
   {
-   "id": "gui-b-retention-Add Policy",
+   "id": "gui-w-restore-navigate",
+   "kind": "gui-widget",
+   "name": "open the Restore page",
+   "page": "restore",
+   "role": "navigate",
+   "profile": "cancel"
+  },
+  {
+   "id": "gui-b-disks-Advanced: Manage Pool Profiles\u2026",
    "kind": "gui-button",
-   "name": "Add Policy",
+   "name": "Advanced: Manage Pool Profiles\u2026",
+   "page": "disks",
+   "profile": "invalid"
+  },
+  {
+   "id": "gui-b-retention-Add Profile to Schedule",
+   "kind": "gui-button",
+   "name": "Add Profile to Schedule",
    "page": "retention",
    "profile": "cancel"
   },
   {
-   "id": "gui-b-restore-Run Restore",
+   "id": "gui-c-dashboard-selection-drives-task-actions",
+   "kind": "gui-composite",
+   "name": "task selection drives View Log / Cancel / Remove",
+   "page": "dashboard",
+   "profile": "accept"
+  },
+  {
+   "id": "gui-b-disks-Migrate\u2026",
    "kind": "gui-button",
-   "name": "Run Restore",
-   "page": "restore",
+   "name": "Migrate\u2026",
+   "page": "disks",
+   "profile": "invalid"
+  },
+  {
+   "id": "gui-b-pools-Pause Scrub",
+   "kind": "gui-button",
+   "name": "Pause Scrub",
+   "page": "pools",
    "profile": "decline"
   },
   {
-   "id": "cli-check-prerequisites",
+   "id": "gui-c-checkagainst-add-remove-row",
+   "kind": "gui-composite",
+   "name": "Add Row then Remove Row track row count",
+   "page": "checkagainst",
+   "profile": "invalid"
+  },
+  {
+   "id": "gui-b-backup-Cancel",
+   "kind": "gui-button",
+   "name": "Cancel",
+   "page": "backup",
+   "profile": "invalid"
+  },
+  {
+   "id": "cli-iscsi-restore-luns",
    "kind": "cli",
-   "name": "check-prerequisites",
+   "name": "iscsi-restore-luns",
+   "lab": "two",
+   "node": "storage",
+   "depth": "deep",
+   "profile": "decline"
+  },
+  {
+   "id": "cli-zfsholds",
+   "kind": "cli",
+   "name": "zfsholds",
    "lab": "single",
    "node": "storage",
    "depth": "deep",
    "profile": "invalid"
   },
   {
-   "id": "gui-w-retention-adjust-spin",
-   "kind": "gui-widget",
-   "name": "adjust a bucket spin cell",
-   "page": "retention",
-   "role": "edit-spin-cell",
-   "profile": "accept"
+   "id": "gui-b-datasets-Advanced: Manage Profiles\u2026",
+   "kind": "gui-button",
+   "name": "Advanced: Manage Profiles\u2026",
+   "page": "datasets",
+   "profile": "decline"
   },
   {
-   "id": "cli-zfsreadthru",
-   "kind": "cli",
-   "name": "zfsreadthru",
-   "lab": "single",
-   "node": "storage",
-   "depth": "deep",
+   "id": "gui-w-checkagainst-edit-cell",
+   "kind": "gui-widget",
+   "name": "edit a comparison cell",
+   "page": "checkagainst",
+   "role": "edit-cell",
+   "profile": "decline"
+  },
+  {
+   "id": "gui-w-schedule-navigate",
+   "kind": "gui-widget",
+   "name": "open the Schedule page",
+   "page": "schedule",
+   "role": "navigate",
    "profile": "cancel"
   },
   {
-   "id": "gui-b-offsite-Add Profile to Schedule",
+   "id": "gui-b-dashboard-Cancel Selected Tasks",
    "kind": "gui-button",
-   "name": "Add Profile to Schedule",
-   "page": "offsite",
-   "profile": "accept"
+   "name": "Cancel Selected Tasks",
+   "page": "dashboard",
+   "profile": "invalid"
   },
   {
-   "id": "gui-b-datasets-Snapshot",
-   "kind": "gui-button",
-   "name": "Snapshot",
-   "page": "datasets",
+   "id": "cli-zfsreplayprops",
+   "kind": "cli",
+   "name": "zfsreplayprops",
+   "lab": "single",
+   "node": "storage",
+   "depth": "bespoke",
+   "profile": "cancel"
+  },
+  {
+   "id": "cli-zfssend",
+   "kind": "cli",
+   "name": "zfssend",
+   "lab": "single",
+   "node": "storage",
+   "depth": "bespoke",
    "profile": "decline"
   },
   {
@@ -812,62 +646,218 @@
    "name": "edit a step cell",
    "page": "offsite",
    "role": "edit-cell",
-   "profile": "decline"
+   "profile": "accept"
   },
   {
-   "id": "gui-b-restore-Cancel",
+   "id": "gui-b-disks-Surface Test\u2026",
    "kind": "gui-button",
-   "name": "Cancel",
-   "page": "restore",
+   "name": "Surface Test\u2026",
+   "page": "disks",
+   "profile": "accept"
+  },
+  {
+   "id": "gui-b-checkagainst-Get Entries",
+   "kind": "gui-button",
+   "name": "Get Entries",
+   "page": "checkagainst",
+   "profile": "cancel"
+  },
+  {
+   "id": "cli-zfswipe",
+   "kind": "cli",
+   "name": "zfswipe",
+   "lab": "single",
+   "node": "storage",
+   "depth": "argcheck",
    "profile": "invalid"
   },
   {
-   "id": "gui-w-retention-navigate",
-   "kind": "gui-widget",
-   "name": "open the Retention page",
-   "page": "retention",
-   "role": "navigate",
-   "profile": "accept"
-  },
-  {
-   "id": "cli-list-vm-disks",
+   "id": "cli-show-lun-map",
    "kind": "cli",
-   "name": "list-vm-disks",
+   "name": "show-lun-map",
    "lab": "two",
    "node": "compute",
    "depth": "deep",
+   "profile": "invalid"
+  },
+  {
+   "id": "gui-b-datasets-Browse",
+   "kind": "gui-button",
+   "name": "Browse",
+   "page": "datasets",
+   "profile": "decline"
+  },
+  {
+   "id": "gui-w-backup-navigate",
+   "kind": "gui-widget",
+   "name": "open the Backup page",
+   "page": "backup",
+   "role": "navigate",
+   "profile": "cancel"
+  },
+  {
+   "id": "gui-b-pools-Resume Scrub",
+   "kind": "gui-button",
+   "name": "Resume Scrub",
+   "page": "pools",
+   "profile": "invalid"
+  },
+  {
+   "id": "gui-w-retention-adjust-spin",
+   "kind": "gui-widget",
+   "name": "adjust a bucket spin cell",
+   "page": "retention",
+   "role": "edit-spin-cell",
+   "profile": "cancel"
+  },
+  {
+   "id": "gui-b-pools-Details",
+   "kind": "gui-button",
+   "name": "Details",
+   "page": "pools",
    "profile": "accept"
   },
   {
-   "id": "gui-c-dashboard-selection-drives-task-actions",
-   "kind": "gui-composite",
-   "name": "task selection drives View Log / Cancel / Remove",
-   "page": "dashboard",
-   "profile": "cancel"
-  },
-  {
-   "id": "gui-w-restore-dry-run",
-   "kind": "gui-widget",
-   "name": "toggle Dry Run",
-   "page": "restore",
-   "role": "toggle-dry-run",
-   "profile": "cancel"
-  },
-  {
-   "id": "gui-b-pools-Import",
+   "id": "gui-b-retention-Recall Profile",
    "kind": "gui-button",
-   "name": "Import",
+   "name": "Recall Profile",
+   "page": "retention",
+   "profile": "invalid"
+  },
+  {
+   "id": "gui-b-backup-Run Backup",
+   "kind": "gui-button",
+   "name": "Run Backup",
+   "page": "backup",
+   "profile": "decline"
+  },
+  {
+   "id": "cli-startdocserver",
+   "kind": "cli",
+   "name": "startdocserver",
+   "lab": "single",
+   "node": "storage",
+   "depth": "bespoke",
+   "profile": "cancel"
+  },
+  {
+   "id": "gui-b-pools-Watch",
+   "kind": "gui-button",
+   "name": "Watch",
    "page": "pools",
    "profile": "decline"
   },
   {
-   "id": "cli-backup-settings",
+   "id": "cli-resize-vm-disk",
    "kind": "cli",
-   "name": "backup-settings",
+   "name": "resize-vm-disk",
+   "lab": "two",
+   "node": "compute",
+   "depth": "bespoke",
+   "profile": "accept"
+  },
+  {
+   "id": "gui-b-datasets-Unmount",
+   "kind": "gui-button",
+   "name": "Unmount",
+   "page": "datasets",
+   "profile": "cancel"
+  },
+  {
+   "id": "gui-w-checkagainst-select-row",
+   "kind": "gui-widget",
+   "name": "select a comparison row",
+   "page": "checkagainst",
+   "role": "select-first",
+   "profile": "cancel"
+  },
+  {
+   "id": "cli-zfsmount",
+   "kind": "cli",
+   "name": "zfsmount",
    "lab": "single",
    "node": "storage",
-   "depth": "bespoke",
+   "depth": "deep",
+   "profile": "accept"
+  },
+  {
+   "id": "gui-b-datasets-Rollback",
+   "kind": "gui-button",
+   "name": "Rollback",
+   "page": "datasets",
+   "profile": "cancel"
+  },
+  {
+   "id": "cli-export-iscsi-state",
+   "kind": "cli",
+   "name": "export-iscsi-state",
+   "lab": "two",
+   "node": "storage",
+   "depth": "deep",
+   "profile": "accept"
+  },
+  {
+   "id": "gui-c-disks-selection-drives-wipe",
+   "kind": "gui-composite",
+   "name": "disk selection drives Wipe Labels sensitivity",
+   "page": "disks",
    "profile": "invalid"
+  },
+  {
+   "id": "gui-b-retention-Save",
+   "kind": "gui-button",
+   "name": "Save",
+   "page": "retention",
+   "profile": "invalid"
+  },
+  {
+   "id": "gui-w-dashboard-navigate",
+   "kind": "gui-widget",
+   "name": "open the Dashboard page",
+   "page": "dashboard",
+   "role": "navigate",
+   "profile": "decline"
+  },
+  {
+   "id": "gui-w-logs-select-multi",
+   "kind": "gui-widget",
+   "name": "multi-select log rows",
+   "page": "logs",
+   "role": "select-multi",
+   "profile": "invalid"
+  },
+  {
+   "id": "cli-zfsdelfs",
+   "kind": "cli",
+   "name": "zfsdelfs",
+   "lab": "single",
+   "node": "storage",
+   "depth": "deep",
+   "profile": "invalid"
+  },
+  {
+   "id": "cli-attach-vm-disk",
+   "kind": "cli",
+   "name": "attach-vm-disk",
+   "lab": "two",
+   "node": "compute",
+   "depth": "bespoke",
+   "profile": "decline"
+  },
+  {
+   "id": "gui-w-offsite-dry-run",
+   "kind": "gui-widget",
+   "name": "toggle Dry Run",
+   "page": "offsite",
+   "role": "toggle-dry-run",
+   "profile": "decline"
+  },
+  {
+   "id": "gui-b-dashboard-View Log",
+   "kind": "gui-button",
+   "name": "View Log",
+   "page": "dashboard",
+   "profile": "decline"
   }
  ]
 }
