@@ -38,7 +38,41 @@ reset_state() {
     _mock_zfs_send_rc=0
     _mock_zfs_send_err=""
     _mock_zfs_cmd_rc=0
+    _mock_zfs_receive_err=""
+    transfer_stderr_capture_file=""
+    : > "$_tl_live_counter" 2>/dev/null || true
+    _tl_live_polls=0
 }
+
+# ---------------------------------------------------------------------------
+# Refused-resume fixtures. The engine's capture files land in the mock
+# state dir (removed with it).
+# ---------------------------------------------------------------------------
+
+TMPDIR="$_mock_zfs_state_dir"
+
+# Live-receive probe: a scripted answer to the process-table read. The stub
+# runs inside a process substitution, so its counter is a file. The first
+# $_tl_live_polls calls answer with one receive (pid 4242, running 8268 s);
+# every later call answers with none.
+_tl_live_counter="$_mock_zfs_state_dir/tl_live_polls"
+_tl_live_polls=0
+_tl_real_probe=$(declare -f transfer_live_receive_processes)
+_tl_real_sleep=$(declare -f transfer_wait_sleep)
+_install_live_probe_stub() {
+    transfer_live_receive_processes() {
+        local _tls_n
+        _tls_n=$(wc -l 2>/dev/null < "$_tl_live_counter") || _tls_n=0
+        echo x >> "$_tl_live_counter"
+        if (( _tls_n < _tl_live_polls )); then
+            printf '%s\n' "4242 8268 zfs receive -s -u pool/dest"
+        fi
+    }
+}
+_install_live_probe_stub
+
+# No real sleeps inside the bounded wait.
+transfer_wait_sleep() { :; }
 
 # Override zfs to record invocations to a file (pipeline stages run in
 # subshells, so arrays would not survive); serves `zfs get` from
@@ -117,6 +151,9 @@ zfs() {
             return "${_mock_zfs_cmd_rc:-0}"
             ;;
         receive)
+            if [[ -n "${_mock_zfs_receive_err:-}" ]]; then
+                echo "$_mock_zfs_receive_err" >&2
+            fi
             return "${_mock_zfs_cmd_rc:-0}"
             ;;
         *)
@@ -308,6 +345,16 @@ test_abort_token_dryrun() {
     test_pass
 }
 
+test_abort_token_failure() {
+    test_start "transfer_abort_resume_token returns zfs's status when the discard fails"
+    reset_state
+    _mock_zfs_cmd_rc=1
+    _mock_zfs_receive_err="cannot receive: dataset is busy"
+    local rc=0
+    transfer_abort_resume_token "pool/dest" 2>/dev/null || rc=$?
+    assert_rc 1 "$rc"
+}
+
 # ---------------------------------------------------------------------------
 # transfer_check_space
 # ---------------------------------------------------------------------------
@@ -484,6 +531,250 @@ test_transfer_do_failure_logs_fatal() {
     local log
     log=$(get_log)
     assert_contains "$log" "FATAL: Send/receive failed. RC=3"
+}
+
+# ---------------------------------------------------------------------------
+# A resumed receive that ZFS refuses to start
+# ---------------------------------------------------------------------------
+
+_tl_live_text='cannot receive resume stream: destination pool/dest contains'
+_tl_live_text+=' partially-complete state from "zfs receive -s".'
+
+test_refused_by_live_receive() {
+    test_start "transfer_refused_by_live_receive matches only the still-running refusal"
+    reset_state
+    local s
+    for s in "$_tl_live_text" "prefix $_tl_live_text suffix"; do
+        if ! transfer_refused_by_live_receive "$s"; then
+            test_fail "Expected the live-receive classification for '$s'"
+            return
+        fi
+    done
+    for s in "cannot receive: out of space" \
+            "cannot receive resume stream: dataset's resume token is corrupt" \
+            "cannot receive resume stream: Invalid argument" \
+            "cannot resume send: snapshot no longer exists" ""; do
+        if transfer_refused_by_live_receive "$s"; then
+            test_fail "Unexpected live-receive classification for '$s'"
+            return
+        fi
+    done
+    test_pass
+}
+
+test_refused_unusable_token() {
+    test_start "transfer_refused_unusable_token matches a refused start with a stale token"
+    reset_state
+    local s
+    for s in "cannot receive resume stream: dataset's resume token is corrupt" \
+            "cannot receive resume stream: Invalid argument" \
+            "cannot receive resume stream: provided resume token does not match dataset"; do
+        if ! transfer_refused_unusable_token "$s"; then
+            test_fail "Expected the unusable-token classification for '$s'"
+            return
+        fi
+    done
+    # The live receive is a wait, and a transfer that broke mid-stream must
+    # keep its token.
+    for s in "$_tl_live_text" "cannot receive: out of space" \
+            "cannot resume send: snapshot no longer exists" ""; do
+        if transfer_refused_unusable_token "$s"; then
+            test_fail "Unexpected unusable-token classification for '$s'"
+            return
+        fi
+    done
+    test_pass
+}
+
+test_token_stale_corrupt() {
+    test_start "transfer_resume_token_stale recognizes a corrupt resume token"
+    reset_state
+    local _tl_corrupt="cannot receive resume stream: dataset's resume token is corrupt"
+    if ! transfer_resume_token_stale "$_tl_corrupt"; then
+        test_fail "Expected stale classification for a corrupt resume token"
+        return
+    fi
+    test_pass
+}
+
+test_age_label() {
+    test_start "transfer_age_label renders seconds as 45s, 18m, 2h17m"
+    reset_state
+    assert_equals "45s" "$(transfer_age_label 45)"
+    assert_equals "18m" "$(transfer_age_label 1100)"
+    assert_equals "2h17m" "$(transfer_age_label 8268)"
+    assert_equals "?" "$(transfer_age_label "")"
+    assert_equals "?" "$(transfer_age_label abc)"
+}
+
+test_live_receives_filters_the_process_table() {
+    test_start "transfer_live_receives keeps only receives whose last word is the dataset"
+    reset_state
+    transfer_live_receive_processes() {
+        cat <<'EOF'
+   101     8268 zfs send -t 1-abc
+   102     8268 zfs receive -uvs pool/dest
+   103       12 /sbin/zfs recv pool/other
+   104        7 zfs receive -s pool/dest/child
+   105        3 bash -c zfs receive -s pool/dest
+   106        2 zfs send pool/dest
+   107        1 pv -fpterb
+   109      700 zfs receive -s -u pool/dest
+EOF
+    }
+    local out
+    out=$(transfer_live_receives pool/dest)
+    _install_live_probe_stub
+    assert_equals 2 "$(grep -c . <<< "$out")"
+    assert_contains "$out" "102 8268 zfs receive -uvs pool/dest"
+    assert_contains "$out" "109 700 zfs receive -s -u pool/dest"
+    if [[ "$out" == *"pool/other"* || "$out" == *"pool/dest/child"* || "$out" == *"bash -c"* \
+            || "$out" == *"zfs send"* ]]; then
+        test_fail "Senders, other datasets and quoting command lines must not count: $out"
+        return
+    fi
+    test_pass
+}
+
+test_live_receive_processes_reads_process_table() {
+    test_start "the real process-table read lists pid, seconds and command line"
+    reset_state
+    eval "$_tl_real_probe"
+    local out
+    out=$(transfer_live_receive_processes)
+    _install_live_probe_stub
+    # This suite's own shell: pid, an age in seconds, then its command line
+    # (ps pads its columns, so the fields are separated by blanks).
+    if ! grep -Eq "^ *$$[[:space:]]+[0-9]+[[:space:]]+[^ ]" <<< "$out"; then
+        test_fail "The suite's own process is missing from the process table"
+        return
+    fi
+    test_pass
+}
+
+test_receive_is_live_and_label() {
+    test_start "transfer_receive_is_live and transfer_live_receive_label describe the receives"
+    reset_state
+    transfer_live_receive_processes() {
+        cat <<'EOF'
+   102     8268 zfs receive -uvs pool/dest
+   109      700 zfs receive -s -u pool/dest
+EOF
+    }
+    local rc=0
+    transfer_receive_is_live pool/dest || rc=1
+    assert_rc 0 "$rc"
+    rc=0
+    transfer_receive_is_live pool/other || rc=1
+    assert_rc 1 "$rc"
+    local _tl_expected="pid 102 (2h17m): zfs receive -uvs pool/dest,"
+    _tl_expected+=" pid 109 (11m): zfs receive -s -u pool/dest"
+    assert_equals "$_tl_expected" "$(transfer_live_receive_label pool/dest)"
+    _install_live_probe_stub
+    assert_equals "" "$(transfer_live_receive_label pool/dest)"
+    test_pass
+}
+
+test_wait_ends_when_the_receive_ends() {
+    test_start "transfer_wait_live_receive returns 0 once no receive is left"
+    reset_state
+    _tl_live_polls=2
+    local rc=0
+    transfer_wait_live_receive pool/dest 10 1 || rc=1
+    assert_rc 0 "$rc"
+    # Two live answers, then the check that found none.
+    assert_equals 3 "$(wc -l < "$_tl_live_counter")"
+}
+
+test_wait_times_out_at_the_bound() {
+    test_start "transfer_wait_live_receive returns 1 after wait/poll sleeps"
+    reset_state
+    _tl_live_polls=1000000
+    local rc=0
+    transfer_wait_live_receive pool/dest 10 5 || rc=1
+    assert_rc 1 "$rc"
+    # One check before each of the two sleeps, and one after the last.
+    assert_equals 3 "$(wc -l < "$_tl_live_counter")"
+}
+
+test_wait_zero_does_not_wait() {
+    test_start "a wait of 0 seconds checks once and gives up"
+    reset_state
+    _tl_live_polls=1000000
+    local rc=0
+    transfer_wait_live_receive pool/dest 0 1 || rc=1
+    assert_rc 1 "$rc"
+    assert_equals 1 "$(wc -l < "$_tl_live_counter")"
+}
+
+test_wait_rejects_bad_values() {
+    test_start "a non-numeric wait and a zero poll fall back to the defaults"
+    reset_state
+    _tl_live_polls=1000000
+    local rc=0
+    transfer_wait_live_receive pool/dest garbage 0 || rc=1
+    assert_rc 1 "$rc"
+    # Defaults 120 s / 5 s: 24 sleeps, so 25 checks.
+    assert_equals 25 "$(wc -l < "$_tl_live_counter")"
+}
+
+test_wait_reads_leading_zeros_as_seconds() {
+    test_start "a wait of 08 seconds is eight seconds, not an octal error"
+    reset_state
+    _tl_live_polls=1000000
+    local rc=0
+    # 08 / 1: 8 sleeps, so 9 checks. Read as octal, 08 is an arithmetic
+    # error and the wait would end after a single check.
+    transfer_wait_live_receive pool/dest 08 1 || rc=1
+    assert_rc 1 "$rc"
+    assert_equals 9 "$(wc -l < "$_tl_live_counter")"
+    reset_state
+    _tl_live_polls=1000000
+    # 10 / 2.5: 4 sleeps, so 5 checks — a fractional poll divides exactly.
+    transfer_wait_live_receive pool/dest 10 2.5 || rc=1
+    assert_rc 1 "$rc"
+    assert_equals 5 "$(wc -l < "$_tl_live_counter")"
+}
+
+test_transfer_do_capture_replays_the_receive_stderr() {
+    test_start "caller-classifies mode replays the receive's stderr and logs no FATAL"
+    reset_state
+    _mock_zfs_cmd_rc=1
+    _mock_zfs_receive_err="$_tl_live_text"
+    transfer_stderr_capture_file=$(mktemp "$_mock_zfs_state_dir/cap.XXXXXX")
+    local rc=0 out
+    out=$(transfer_do "resume transfer" "-t tok" "" "N" "0" "ignored" "pool/dest" 2>&1) || rc=$?
+    assert_rc 1 "$rc"
+    assert_equals 1 "$(grep -c "partially-complete state" <<< "$out")"
+    if [[ -s "$transfer_stderr_capture_file" ]]; then
+        assert_contains "$(cat "$transfer_stderr_capture_file")" "cannot receive resume stream"
+    else
+        test_fail "The receive's stderr was not captured"
+    fi
+    local log
+    log=$(get_log)
+    if [[ "$log" == *"FATAL:"* || "$out" == *"FATAL:"* ]]; then
+        test_fail "Caller-classifies mode must not log a FATAL line"
+        return
+    fi
+    rm -f "$transfer_stderr_capture_file"
+    test_pass
+}
+
+test_transfer_do_capture_is_silent_on_success() {
+    test_start "caller-classifies mode prints nothing when the receive succeeds"
+    reset_state
+    transfer_stderr_capture_file=$(mktemp "$_mock_zfs_state_dir/cap.XXXXXX")
+    local rc=0 out
+    out=$(transfer_do "resume transfer" "-t tok" "" "N" "0" "ignored" "pool/dest" 2>&1) || rc=$?
+    assert_rc 0 "$rc"
+    assert_equals "" "$out"
+    if [[ -s "$transfer_stderr_capture_file" ]]; then
+        test_fail "Nothing was expected in the capture file"
+        return
+    fi
+    rm -f "$transfer_stderr_capture_file"
+    test_pass
 }
 
 # ---------------------------------------------------------------------------
@@ -666,6 +957,7 @@ test_validate_token_success
 test_validate_token_failure
 test_abort_token_live
 test_abort_token_dryrun
+test_abort_token_failure
 test_space_check_sufficient
 test_space_check_insufficient
 test_space_check_unknown_availability
@@ -677,6 +969,20 @@ test_transfer_do_with_pacer_and_pv_when_inherit
 test_transfer_do_with_pacer_headless
 test_transfer_do_incremental_appends_second_target
 test_transfer_do_failure_logs_fatal
+test_refused_by_live_receive
+test_refused_unusable_token
+test_token_stale_corrupt
+test_age_label
+test_live_receives_filters_the_process_table
+test_live_receive_processes_reads_process_table
+test_receive_is_live_and_label
+test_wait_ends_when_the_receive_ends
+test_wait_times_out_at_the_bound
+test_wait_zero_does_not_wait
+test_wait_rejects_bad_values
+test_wait_reads_leading_zeros_as_seconds
+test_transfer_do_capture_replays_the_receive_stderr
+test_transfer_do_capture_is_silent_on_success
 test_pace_args_cap_without_activity_rate
 test_pace_args_resolver_min_combination_call
 test_pace_args_resolver_same_pool_deduplicated

@@ -47,7 +47,8 @@ function send {
     doincrementals='Y'      # Whether to do full copies (N) or incrementals (Y).
         # NOTE: If you need a full copy AND all the snapshots, use the zfsrestore script.
     # shellcheck disable=SC2034
-    dointermediates='N'     # If $doincrementals = 'N', this has no effect.
+    dointermediates='N'     # 'N' skips intermediate snapshots; a full copy
+                            # then sends only the newest snapshot.
     # shellcheck disable=SC2034
     force='N'               # Whether full copy is done even if one was already done.
     # shellcheck disable=SC2034

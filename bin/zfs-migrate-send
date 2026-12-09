@@ -33,6 +33,13 @@
 #   $fromsnap      optional bare from-snapshot name for the incremental
 #                  catch-up send (no leading @); empty = full -Rw send
 #   $transfer_rate_limit optional rate limit (e.g. 100m); empty = unlimited
+#   $resume_live_receive_wait_seconds
+#                optional: how long to wait for a receive that is still
+#                writing the destination when it refuses a resume (fractional
+#                seconds allowed; 0 = do not wait). Default 120.
+#   $resume_live_receive_poll_seconds
+#                optional pause, in seconds, between the checks of that
+#                wait. Default 5.
 #   $restart_hint optional name of the operation that should be re-run to
 #                resume an interrupted transfer, used in the failure
 #                remediation text (default: Migrate Pool). Callers that drive
@@ -89,7 +96,12 @@ zfs_migrate_send() {
                         "unexpected error:\n\t$resumedata"
                     log_msg "WARN: Aborting resume token and retrying..."
                 fi
-                transfer_abort_resume_token "$destfs"
+                # A discard that fails is logged here and the fresh send
+                # below answers for the partial state that remains; it must
+                # not end the script with zfs's own exit status.
+                transfer_abort_resume_token "$destfs" \
+                    || log_msg "WARN: The partial receive on $destfs could not" \
+                        "be discarded; see the ZFS error above."
             else
                 local datatosend=$resumedata
                 log_verb "datatosend=$datatosend"
@@ -100,14 +112,69 @@ zfs_migrate_send() {
                 # The send target names the source dataset for rate
                 # resolution only; transfer_do omits it from the send argv
                 # because -t's token already encodes the snapshot.
-                if transfer_do "resume transfer for $destfs" "-t $resumetoken" "-v" \
-                        "Y" "$datatosend" "$sourcefs" "$destfs"; then
-                    return 0
+                # A resume that ZFS refuses to start is handled the way
+                # zfs-send-receive handles it (its resume_transfer): a
+                # receive still writing the destination is waited for
+                # (bounded, at most twice), a partial state that cannot be
+                # resumed from is discarded and the fresh send below takes
+                # over, and anything else keeps the token and returns 8.
+                local _ms_rc=0 _ms_text="" _ms_label _ms_trap _ms_waits=0
+                while true; do
+                    # Each attempt is judged on its own outcome.
+                    _ms_rc=0
+                    _ms_text=""
+                    transfer_stderr_capture_file=$(mktemp \
+                        "${TMPDIR:-/tmp}/zfs-migrate-send-resume-stderr.XXXXXX")
+                    _ms_trap='[[ -z "${transfer_stderr_capture_file:-}" ]]'
+                    _ms_trap+=' || rm -f "$transfer_stderr_capture_file"'
+                    append_exit_trap "$_ms_trap"
+                    transfer_do "resume transfer for $destfs" "-t $resumetoken" "-v" \
+                        "Y" "$datatosend" "$sourcefs" "$destfs" || _ms_rc=$?
+                    if [[ -s "$transfer_stderr_capture_file" ]]; then
+                        _ms_text=$(cat "$transfer_stderr_capture_file" || true)
+                    fi
+                    rm -f "$transfer_stderr_capture_file"
+                    transfer_stderr_capture_file=""
+                    [[ $_ms_rc -eq 0 ]] && return 0
+                    transfer_refused_by_live_receive "$_ms_text" || break
+                    _ms_label=$(transfer_live_receive_label "$destfs")
+                    [[ -n "$_ms_label" ]] && _ms_label=" ($_ms_label)"
+                    log_msg "WARN: Resume of $destfs refused;" \
+                        "a receive is still running$_ms_label."
+                    if (( _ms_waits >= 2 )); then
+                        log_msg "FATAL: ${restart_hint} transfer not started;" \
+                            "a receive is still running$_ms_label on $destfs."
+                        log_msg "FATAL: Re-run ${restart_hint} to resume" \
+                            "from the receive resume token."
+                        return 8
+                    fi
+                    (( _ms_waits += 1 )) || true
+                    log_msg "INFO: Waiting up to ${resume_live_receive_wait_seconds:-120}s" \
+                        "for it to finish."
+                    if ! transfer_wait_live_receive "$destfs"; then
+                        _ms_label=$(transfer_live_receive_label "$destfs")
+                        [[ -n "$_ms_label" ]] && _ms_label=" ($_ms_label)"
+                        log_msg "FATAL: ${restart_hint} transfer not started;" \
+                            "a receive is still running$_ms_label on $destfs."
+                        log_msg "FATAL: Re-run ${restart_hint} to resume" \
+                            "from the receive resume token."
+                        return 8
+                    fi
+                    log_msg "INFO: The receive on $destfs has ended; checking again."
+                done
+                if transfer_refused_unusable_token "$_ms_text"; then
+                    log_msg "WARN: Resume token cannot be received; see the ZFS error above."
+                    log_msg "WARN: Aborting resume token and retrying..."
+                    transfer_abort_resume_token "$destfs" \
+                        || log_msg "WARN: The partial receive on $destfs could not" \
+                            "be discarded; see the ZFS error above."
+                else
+                    log_msg "FATAL: resume transfer for $destfs failed. RC=$_ms_rc"
+                    log_msg "FATAL: ${restart_hint} transfer interrupted; re-run" \
+                        "${restart_hint} to resume from the receive resume token" \
+                        "on $destfs."
+                    return 8
                 fi
-                log_msg "FATAL: ${restart_hint} transfer interrupted; re-run" \
-                    "${restart_hint} to resume from the receive resume token" \
-                    "on $destfs."
-                return 8
             fi
         fi
     fi

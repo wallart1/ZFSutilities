@@ -108,7 +108,8 @@ fi
 # shellcheck disable=SC2034
 doincrementals='N'              # 'N' means do full copies.
 # shellcheck disable=SC2034
-dointermediates='N'             # Intermediate snapshots are handled internally.
+dointermediates='Y'             # 'Y' keeps every snapshot: the two-step full copy
+                                # sends the oldest, then all intermediates up to the target.
 # shellcheck disable=SC2034
 commsnap_mostrecent='OLDEST'    # Start with the oldest snapshot.
 

@@ -31,10 +31,12 @@ from gui_helpers import (
     configure_treeview_column,
     create_dialog,
     enable_ctrl_click_deselect,
+    handle_editing_key_press,
     run_dialog,
     set_action_tooltip,
     set_column_header_tooltip,
     setup_row_scroll,
+    show_error,
 )
 from logging_config import log_msg
 from zfs_repository import TopologyNode, ZfsRepository, valid_rate_limit
@@ -89,6 +91,15 @@ ENCLOSURES_MIN_HEIGHT = 90
     COL_E_POOLS,
     COL_E_RATE,
 ) = range(6)
+
+# Enclosure cells edited in place: the name and the rate cap.
+_ENCLOSURE_EDITED_COLS = (COL_E_NAME, COL_E_RATE)
+
+# Visible-column positions of those two cells — Name, then Max I/O Rate —
+# in Tab order. handle_editing_key_press addresses columns by visible
+# position, which differs from the store column here because the id column
+# is not rendered.
+_ENCLOSURE_EDITABLE_COLUMNS = (0, 4)
 
 # Topology pane TreeStore columns:
 #   0 name, 1 type, 2 state, 3 read, 4 write, 5 cksum, 6 ashift,
@@ -316,6 +327,12 @@ def create_disks_page(app):
         ),
     )
     app._disks_syncing_selection = False
+    # An in-place edit of an Enclosures Name or Max I/O Rate cell is open.
+    # GTK cancels such an edit when its row changes or is rebuilt, so the
+    # pane's repopulation waits for it (see _repopulate_enclosures); the
+    # second mark records the rebuild that waited.
+    app._disks_enclosure_editing = False
+    app._disks_enclosure_repopulate_pending = False
 
     page_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
     page_box.set_margin_start(10)
@@ -338,14 +355,30 @@ def create_disks_page(app):
     enc_title = bold_label("Enclosures")
     enclosures_box.pack_start(enc_title, False, False, 0)
 
+    # Names and rate caps are edited in place, except on a two-node compute
+    # host: the settings are made on the storage host, the rule that keeps
+    # the Set Max I/O Rate… button disabled there.
+    cells_editable = not (node_config.is_two_node() and not node_config.is_storage_host())
+    if cells_editable:
+        edit_hint = (
+            " Click a Name or Max I/O Rate cell to edit it; Enter or Tab "
+            "saves the edit and Esc discards it."
+        )
+        cell_tip = "Click the cell to edit (a second click on a row that is not selected yet)."
+    else:
+        edit_hint = " Enclosure names and rates are set on the storage host."
+        cell_tip = "Enclosure names and rates are set on the storage host."
+
     enc_desc = Gtk.Label(
-        label="Multi-bay USB and eSATA enclosures discovered on this system. "
-        "A max I/O rate caps every paced transfer that touches the "
-        "enclosure's disks (backups, archives, clones, restores); when an "
-        "activity limit also applies, the lower one wins. Blank means "
-        "unlimited. ZFSutilities does not have a way to control the "
-        "absolute I/O rate to any device. This section controls only the "
-        "rate at which ZFSutilities scripts issue I/Os at the program level."
+        label=(
+            "Multi-bay USB and eSATA enclosures discovered on this system. "
+            "A max I/O rate caps every paced transfer that touches the "
+            "enclosure's disks (backups, archives, clones, restores); when an "
+            "activity limit also applies, the lower one wins. Blank means "
+            "unlimited. ZFSutilities does not have a way to control the "
+            "absolute I/O rate to any device. This section controls only the "
+            "rate at which ZFSutilities scripts issue I/Os at the program level." + edit_hint
+        )
     )
     enc_desc.set_halign(Gtk.Align.START)
     enc_desc.set_line_wrap(True)
@@ -359,7 +392,12 @@ def create_disks_page(app):
     app.enclosures_view.get_selection().connect("changed", _on_enclosure_selection_changed, app)
 
     enclosure_cols = [
-        (COL_E_NAME, "Name", 190, "Enclosure display name (config name or kind/location)."),
+        (
+            COL_E_NAME,
+            "Name",
+            190,
+            "Enclosure display name (config name or kind/location). " + cell_tip,
+        ),
         (COL_E_KIND, "Kind/Location", 150, "Connection kind and where the enclosure sits."),
         (COL_E_DISKS, "Disks", 60, "Number of disks inside."),
         (COL_E_POOLS, "Pools", 170, "Pools with disks inside this enclosure."),
@@ -367,18 +405,28 @@ def create_disks_page(app):
             COL_E_RATE,
             "Max I/O Rate",
             110,
-            ("Per-enclosure transfer cap for paced operations; 'unlimited' when no cap is set."),
+            "Per-enclosure transfer cap for paced operations; 'unlimited' when no cap is set. "
+            + cell_tip,
         ),
     ]
-    for col_idx, title_text, width, header_tip in enclosure_cols:
+    for visible_idx, (col_idx, title_text, width, header_tip) in enumerate(enclosure_cols):
         renderer = Gtk.CellRendererText()
         renderer.set_property("ellipsize", Pango.EllipsizeMode.END)
+        editable = cells_editable and col_idx in _ENCLOSURE_EDITED_COLS
+        renderer.set_property("editable", editable)
         col = Gtk.TreeViewColumn(title_text, renderer, text=col_idx)
         configure_treeview_column(col, width=width)
         set_column_header_tooltip(col, title_text, header_tip)
         app.enclosures_view.append_column(col)
+        if editable:
+            renderer.connect(
+                "editing-started", _on_enclosure_editing_started, app, col_idx, visible_idx
+            )
+            renderer.connect("edited", _on_enclosure_edited, app, col_idx)
+            renderer.connect("editing-canceled", _on_enclosure_editing_canceled, app)
 
-    app.enable_treeview_copy(app.enclosures_view)
+    # The Copy menu skips the unrendered id column too.
+    app.enable_treeview_copy(app.enclosures_view, offset=1)
     # Cells ellipsize; the shared handler shows the full text on hover.
     # Offset 1: the unrendered id column precedes the visible ones.
     attach_cell_tooltips(app.enclosures_view, app.enclosures_store, 1)
@@ -692,17 +740,27 @@ def _repopulate_enclosures(app):
 
     Discovery data comes from the inventory cache (same TTL refresh as the
     disk list); names and current max rates come from the enclosures config
-    section, so a rate saved through the dialog shows up on the next
-    repopulation without waiting for a device rescan. The Pools column lists
-    managed pools only; unregistered pools appear solely in the Pool
-    Registry (Pools tab).
+    section, so a name or rate saved through the dialog or edited in place
+    shows up on the next repopulation without waiting for a device rescan.
+    The Pools column lists managed pools only; unregistered pools appear
+    solely in the Pool Registry (Pools tab).
+
+    An open in-place edit defers the refill: GTK cancels an edit whose row
+    changes or goes away, so the refill runs once the edit ends (see
+    _end_enclosure_edit).
     """
     store = app.enclosures_store
+
+    # "is True": a MagicMock app answers the getattr with a truthy mock.
+    if getattr(app, "_disks_enclosure_editing", False) is True:
+        app._disks_enclosure_repopulate_pending = True
+        return
 
     # Selection capture mirrors _sync_topology_highlight_from_inventory: a
     # view that answers anything other than a (model, paths) tuple simply
     # has no selection to preserve.
     selected_id = None
+    focused_column = None
     view = getattr(app, "enclosures_view", None)
     if view is not None:
         selection = view.get_selection()
@@ -714,6 +772,9 @@ def _repopulate_enclosures(app):
                 selected_id = model.get_value(tree_iter, COL_E_ID)
             except (IndexError, TypeError, ValueError):
                 selected_id = None
+        if hasattr(view, "get_cursor"):
+            # The column the keyboard works in; the refill must not clear it.
+            focused_column = view.get_cursor()[1]
 
     store.clear()
     data = app._disks_inventory_cache.get()
@@ -733,14 +794,19 @@ def _repopulate_enclosures(app):
         )
 
     # Restore the enclosure selection so a background refresh does not
-    # desensitize the Set Max I/O Rate… button mid-choice.
+    # desensitize the Set Max I/O Rate… button mid-choice. The keyboard
+    # cursor moves with it, column included (set_cursor selects the row
+    # too): GTK opens the in-place editor on the first click only for the
+    # cursor row.
     if selected_id and view is not None:
-        selection = view.get_selection()
         it = store.get_iter_first()
         while it:
             if store.get_value(it, COL_E_ID) == selected_id:
                 path = store.get_path(it)
-                selection.select_path(path)
+                if hasattr(view, "set_cursor"):
+                    view.set_cursor(path, focused_column, False)
+                else:
+                    view.get_selection().select_path(path)
                 break
             it = store.iter_next(it)
 
@@ -923,6 +989,19 @@ def _enclosure_rate_problem(text: str) -> str | None:
     return None
 
 
+# Field help shared by the Set Max I/O Rate dialog's entries and the in-place
+# editors of the Enclosures pane's Name and Max I/O Rate cells.
+_ENCLOSURE_NAME_FIELD_TIP = (
+    "Friendly label for this enclosure shown next to its disks; blank keeps the generated name"
+)
+_ENCLOSURE_RATE_FIELD_TIP = (
+    "Cap on this enclosure's total disk I/O: digits are bytes per second "
+    "(100 = 100 bytes/s); an optional k/m/g/t/p/e suffix (i and b also "
+    "accepted, 1024-based) scales it — 100m = 100 MiB/s, 64KiB = 64 KiB/s; "
+    "zero is refused; blank means unlimited"
+)
+
+
 def _show_enclosure_rate_dialog(app, enclosure: EnclosureInfo, entry: dict):
     """Run the Set Max I/O Rate dialog for *enclosure*.
 
@@ -963,9 +1042,7 @@ def _show_enclosure_rate_dialog(app, enclosure: EnclosureInfo, entry: dict):
     name_entry = Gtk.Entry()
     name_entry.set_text(entry.get("name", ""))
     name_entry.set_placeholder_text(f"e.g. {enclosure.kind}-enclosure")
-    name_entry.set_tooltip_text(
-        "Friendly label for this enclosure shown next to its disks; blank keeps the generated name"
-    )
+    name_entry.set_tooltip_text(_ENCLOSURE_NAME_FIELD_TIP)
     content.pack_start(name_entry, False, False, 0)
 
     rate_label = Gtk.Label(label="Max I/O rate (blank = unlimited)")
@@ -974,12 +1051,7 @@ def _show_enclosure_rate_dialog(app, enclosure: EnclosureInfo, entry: dict):
     rate_entry = Gtk.Entry()
     rate_entry.set_text(entry.get("max_rate", ""))
     rate_entry.set_placeholder_text("e.g. 100m")
-    rate_entry.set_tooltip_text(
-        "Cap on this enclosure's total disk I/O: digits are bytes per second "
-        "(100 = 100 bytes/s); an optional k/m/g/t/p/e suffix (i and b also "
-        "accepted, 1024-based) scales it — 100m = 100 MiB/s, 64KiB = 64 KiB/s; "
-        "zero is refused; blank means unlimited"
-    )
+    rate_entry.set_tooltip_text(_ENCLOSURE_RATE_FIELD_TIP)
     content.pack_start(rate_entry, False, False, 0)
 
     syntax_label = Gtk.Label(label=_ENCLOSURE_RATE_SYNTAX)
@@ -1035,6 +1107,128 @@ def on_disks_set_enclosure_rate(app):
         f"max I/O rate set to {rate or 'unlimited'}"
     )
     refresh_disks_page(app)
+
+
+def _on_enclosure_editing_started(renderer, editable, path, app, store_col, visible_col):
+    """Begin an in-place edit of a Name or Max I/O Rate cell ("editing-started").
+
+    The cells show display text — a generated name, ``unlimited`` — so the
+    editor is reloaded with the SAVED value instead: committing an editor
+    nobody typed in then changes nothing, and the placeholder names what a
+    blank entry means. The pane is marked as editing for the whole life of
+    the edit (a page refresh must not rebuild the table under the editor —
+    GTK cancels an edit whose row changes or goes away), and Tab / Shift+Tab
+    move on to the other editable cell through the shared key handler.
+    """
+    app._disks_enclosure_editing = True
+    store = app.enclosures_store
+    tree_iter = store.get_iter_from_string(path)
+    entry = get_enclosures_config(app.config).get(store.get_value(tree_iter, COL_E_ID)) or {}
+    if store_col == COL_E_NAME:
+        generated_name = store.get_value(tree_iter, COL_E_KIND)
+        editable.set_text(entry.get("name", ""))
+        editable.set_placeholder_text(generated_name if isinstance(generated_name, str) else "")
+        editable.set_tooltip_text(_ENCLOSURE_NAME_FIELD_TIP)
+    else:
+        editable.set_text(entry.get("max_rate", ""))
+        editable.set_placeholder_text("unlimited")
+        editable.set_tooltip_text(_ENCLOSURE_RATE_FIELD_TIP)
+    editable.select_region(0, -1)
+    editable.connect(
+        "key-press-event",
+        handle_editing_key_press,
+        app.enclosures_view,
+        path,
+        visible_col,
+        list(_ENCLOSURE_EDITABLE_COLUMNS),
+    )
+
+
+def _end_enclosure_edit(app) -> None:
+    """Mark the in-place edit finished; a rebuild that waited for it follows from an idle.
+
+    Nothing may rebuild the Enclosures table inside an edit's own end
+    signal. A click elsewhere in the table commits the edit from GTK's
+    button-press handler, and rows rebuilt under that handler leave the
+    click's own selection dead (GTK 3.24). The idle runs after the edit's
+    teardown; should another editor be open by then, _repopulate_enclosures
+    defers the rebuild again.
+    """
+    app._disks_enclosure_editing = False
+    if getattr(app, "_disks_enclosure_repopulate_pending", False) is True:
+        app._disks_enclosure_repopulate_pending = False
+        GLib.idle_add(_repopulate_enclosures, app)
+
+
+def _on_enclosure_edited(renderer, path, new_text, app, store_col):
+    """Commit an edit of a Name or Max I/O Rate cell ("edited").
+
+    GTK emits this for every commit — Enter, Tab, a click elsewhere in the
+    table — including an editor nobody typed in, and never writes the store
+    itself. The setting is saved only when the value really changed; an
+    edit that changes nothing leaves the configuration as it was, so no
+    entry is created for an enclosure that has none. A rate the pacer
+    grammar refuses is left unsaved and reported through the standard
+    error dialog; the cell keeps showing its current value.
+    """
+    store = app.enclosures_store
+    tree_iter = store.get_iter_from_string(path)
+    if tree_iter is None:
+        _end_enclosure_edit(app)
+        return
+    enclosure_id = store.get_value(tree_iter, COL_E_ID)
+    kind_location = store.get_value(tree_iter, COL_E_KIND)
+    display_name = store.get_value(tree_iter, COL_E_NAME)
+    # First, so nothing below is taken for work that must wait for the edit.
+    _end_enclosure_edit(app)
+
+    entries = get_enclosures_config(app.config)
+    entry = entries.get(enclosure_id, {})
+    value = new_text.strip()
+
+    if store_col == COL_E_RATE:
+        problem = _enclosure_rate_problem(value)
+        if problem is not None:
+            # One idle later the editor is fully gone; the dialog then opens
+            # over the page instead of inside the edit's own teardown.
+            GLib.idle_add(
+                show_error, app, f"Enclosure {display_name}: max I/O rate not saved.\n\n{problem}"
+            )
+            return
+        if value == entry.get("max_rate", ""):
+            return
+        # The entry is created only now, by the edit that has something to
+        # save; the reads above work on an enclosure without an entry.
+        entries.setdefault(enclosure_id, {})["max_rate"] = value
+        display = value or "unlimited"
+        log_msg(f"VERB: enclosure {display_name} max I/O rate set to {display}")
+    else:
+        if value == entry.get("name", ""):
+            return
+        entries.setdefault(enclosure_id, {})["name"] = value
+        display = value or kind_location
+        if value:
+            log_msg(f"VERB: enclosure {kind_location} named '{value}'")
+        else:
+            log_msg(f"VERB: enclosure {kind_location} name cleared")
+    save_enclosures_config(app.config, entries)
+    # The committed cell shows its new value at once — the store write every
+    # in-place edit makes, which GTK's own edit teardown expects. The page
+    # refresh (the disk inventory's Enclosure column follows a new name)
+    # runs from an idle instead: GTK is still handling the click or key that
+    # committed the edit, and a table rebuilt under its button-press handler
+    # swallows the click (see _end_enclosure_edit).
+    store.set_value(tree_iter, store_col, display)
+    GLib.idle_add(refresh_disks_page, app)
+
+
+def _on_enclosure_editing_canceled(renderer, app):
+    """Discard an in-place edit ("editing-canceled").
+
+    Esc discards it, and so does GTK itself whenever the editor loses focus
+    or its row changes; nothing of the edit reaches the configuration.
+    """
+    _end_enclosure_edit(app)
 
 
 def _on_disk_selection_changed(selection, app):

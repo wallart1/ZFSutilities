@@ -43,11 +43,57 @@ EOF
     assert_equals "defined" "$result"
 }
 
+test_zfssend_sets_send_parameters() {
+    test_start "zfssend hands the engine an incremental send without intermediates"
+    local _mock_bin
+    _mock_bin=$(mktemp -d)
+
+    # Stub helpers so zfssend can source without touching real ZFS; the
+    # engine stub reports the settings the wrapper hands it.
+    cat > "$_mock_bin/rootcheck" <<'EOF'
+rootcheck() { true; }
+EOF
+    cat > "$_mock_bin/zfssnapbuild" <<'EOF'
+zfssnapbuild() { echo "@test-snap"; }
+EOF
+    cat > "$_mock_bin/zfs-send-receive" <<'EOF'
+send-receive() {
+    echo "doincrementals=$doincrementals"
+    echo "dointermediates=$dointermediates"
+    echo "force=$force"
+    echo "receive_F_option=$receive_F_option"
+}
+EOF
+    cat > "$_mock_bin/zfsoverrides" <<'EOF'
+overrides() { :; }
+EOF
+
+    cp "$mydir/bin/zfssend" "$_mock_bin/zfssend"
+
+    # Sourcing runs the script's strict mode: keep it in a subshell. The
+    # wrapper asks for Enter before it sends (autoproceed='N'), so it is
+    # given one; without it the prompt meets end-of-input and the strict
+    # subshell stops right there.
+    local result
+    result=$(
+        mydir="$_mock_bin"
+        source "$_mock_bin/zfssend" 2>/dev/null
+        send <<< '' 2>/dev/null
+    )
+    rm -rf "$_mock_bin"
+    assert_contains "$result" "doincrementals=Y"
+    # The contract a full copy now honors: 'N' sends only the target snapshot.
+    assert_contains "$result" "dointermediates=N"
+    assert_contains "$result" "force=N"
+    assert_contains "$result" "receive_F_option="
+}
+
 # ------------------------------------------------------------------
 # Run tests
 # ------------------------------------------------------------------
 
 test_send_function_is_defined
+test_zfssend_sets_send_parameters
 
 teardown_test_env
 test_summary

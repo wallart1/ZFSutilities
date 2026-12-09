@@ -1477,6 +1477,153 @@ class TestMount(unittest.TestCase):
             mock_log.assert_any_call("VERB: Mounted tank/vm-100/sub")
             mock_refresh.assert_called_once_with(app)
 
+    # --- Mounting over mounted children (the stewie shape, 2026-12-06) ---
+
+    @staticmethod
+    def _gap_state(mountpoints=None):
+        """get_property answers: every dataset unmounted, canmount=noauto, path mountpoints."""
+
+        def _prop(ds, prop):
+            if prop == "mountpoint":
+                return (mountpoints or {}).get(ds, "/" + ds)
+            if prop == "mounted":
+                return "no"
+            return "noauto"
+
+        return _prop
+
+    def _mount_pool_root(self, da, app, beneath, items=None, on_lock=None):
+        """Run Mount with the children-beneath lookup answering *beneath*.
+
+        *on_lock* runs when the write lock is acquired — the moment another
+        operation's mounts become visible to this one.
+        """
+        with (
+            patch.object(
+                da,
+                "get_tree_selection_items",
+                return_value=items or [{"type": "pool", "name": "tank", "zfs_type": "filesystem"}],
+            ),
+            patch.object(da, "update_mounted_states") as mock_refresh,
+            patch.object(da, "log_msg") as mock_log,
+            patch.object(da, "subprocess") as mock_subprocess,
+            patch.object(da, "zlm") as mock_zlm,
+            patch.object(da, "_warn_busy") as mock_warn,
+            patch.object(da, "mounted_beneath", side_effect=beneath) as mock_beneath,
+        ):
+            if on_lock is not None:
+                mock_zlm.locks.return_value.__enter__.side_effect = on_lock
+            mock_subprocess.run.return_value = MagicMock(returncode=0, stderr="")
+            da.on_datasets_mount(app)
+        return SimpleNamespace(
+            refresh=mock_refresh,
+            log=mock_log,
+            run=mock_subprocess.run,
+            locks=mock_zlm.locks,
+            warn=mock_warn,
+            beneath=mock_beneath,
+        )
+
+    def test_mount_refuses_over_reachable_children(self):
+        # The pool root is canmount=noauto and unmounted, its children
+        # mounted. Mounting the root would cover them, so Mount refuses and
+        # names the Dashboard repair, which brings the children down first.
+        da = self._import_under_mock()
+        app = self._make_app()
+        app.ctx.zfs_repository.get_property.side_effect = self._gap_state()
+        children = [("tank/a", "/tank/a"), ("tank/b", "/tank/b")]
+        seen = self._mount_pool_root(da, app, lambda mountpoint, **kwargs: children)
+        seen.run.assert_not_called()
+        seen.locks.assert_not_called()
+        seen.refresh.assert_not_called()
+        seen.beneath.assert_called_once_with("/tank", reachable_only=True)
+        seen.log.assert_any_call(
+            "WARN: Cannot mount tank: tank/a and tank/b are mounted beneath /tank; "
+            "mounting it would cover them — use Repair Mount Order on the Dashboard"
+        )
+        seen.warn.assert_called_once_with(
+            app,
+            "Could not mount 1 selected item",
+            "• tank: tank/a and tank/b are mounted beneath it; mounting it would cover "
+            "them — use Repair Mount Order on the Dashboard",
+        )
+
+    def test_mount_rechecks_the_children_under_the_lock(self):
+        # The write lock can wait for another operation. One that mounts a
+        # child of the target meanwhile is caught by the check made under
+        # the lock: the first check saw nothing, the mount is still refused.
+        da = self._import_under_mock()
+        app = self._make_app()
+        app.ctx.zfs_repository.get_property.side_effect = self._gap_state()
+        mounted = {"child": False}
+
+        def beneath(mountpoint, **kwargs):
+            return [("tank/a", "/tank/a")] if mounted["child"] else []
+
+        seen = self._mount_pool_root(
+            da, app, beneath, on_lock=lambda *args: mounted.update(child=True)
+        )
+        seen.run.assert_not_called()
+        seen.locks.assert_called_once_with("w", ["tank"])
+        self.assertEqual(seen.beneath.call_count, 2)
+        seen.refresh.assert_not_called()
+        seen.warn.assert_called_once_with(
+            app,
+            "Could not mount 1 selected item",
+            "• tank: tank/a is mounted beneath it; mounting it would cover it — use "
+            "Repair Mount Order on the Dashboard",
+        )
+
+    def test_mount_refuses_when_children_cannot_be_listed(self):
+        da = self._import_under_mock()
+        app = self._make_app()
+        app.ctx.zfs_repository.get_property.side_effect = self._gap_state()
+        seen = self._mount_pool_root(da, app, lambda mountpoint, **kwargs: None)
+        seen.run.assert_not_called()
+        seen.warn.assert_called_once_with(
+            app,
+            "Could not mount 1 selected item",
+            "• tank: could not verify that nothing is mounted beneath /tank",
+        )
+
+    def test_mount_proceeds_when_no_child_is_mounted(self):
+        da = self._import_under_mock()
+        app = self._make_app()
+        app.ctx.zfs_repository.get_property.side_effect = self._gap_state()
+        seen = self._mount_pool_root(da, app, lambda mountpoint, **kwargs: [])
+        seen.run.assert_called_once_with(
+            ["sudo", "zfs", "mount", "tank"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            check=False,
+        )
+        seen.warn.assert_not_called()
+        seen.refresh.assert_called_once_with(app)
+
+    def test_mount_guard_covers_the_ancestors_it_would_mount(self):
+        da = self._import_under_mock()
+        app = self._make_app()
+        app.ctx.zfs_repository.get_property.side_effect = self._gap_state()
+        item = {"type": "dataset", "name": "tank/a/b", "zfs_type": "filesystem"}
+
+        def beneath(mountpoint, **kwargs):
+            return [("tank/x", "/tank/x")] if mountpoint == "/tank" else []
+
+        seen = self._mount_pool_root(da, app, beneath, items=[item])
+        seen.run.assert_not_called()
+        reason = seen.warn.call_args.args[2]
+        self.assertTrue(reason.startswith("• tank: tank/x is mounted beneath it"), reason)
+
+    def test_mount_skips_guard_without_a_path_mountpoint(self):
+        da = self._import_under_mock()
+        app = self._make_app()
+        app.ctx.zfs_repository.get_property.return_value = "no"  # not a path: legacy/none
+        seen = self._mount_pool_root(da, app, lambda mountpoint, **kwargs: [])
+        seen.beneath.assert_not_called()
+        seen.run.assert_called_once()
+        seen.warn.assert_not_called()
+
     def test_mount_skips_selected_dataset_with_canmount_off(self):
         da = self._import_under_mock()
         app = self._make_app()
@@ -2245,6 +2392,55 @@ class TestMount(unittest.TestCase):
             mock_listdir.assert_called_once_with("/tank/vm-100/.zfs/snapshot/snap1")
             mock_log.assert_any_call("VERB: Mounted snapshot tank/vm-100@snap1")
             mock_refresh.assert_called_once_with(app)
+
+    def test_parent_mount_refuses_over_reachable_children(self):
+        # The snapshot's parent chain holds an unmounted dataset with a
+        # mounted child beneath it. Mounting the chain would cover that
+        # child, so the offer's mount is refused and the snapshot then
+        # reports its parent as unmounted.
+        da = self._import_under_mock()
+        app = self._make_app()
+        app.ctx.zfs_repository.get_property.side_effect = lambda ds, prop: (
+            "/" + ds if prop == "mountpoint" else "no"
+        )
+        with (
+            patch.object(
+                da,
+                "get_tree_selection_items",
+                return_value=[
+                    {
+                        "type": "snapshot",
+                        "dataset": "tank/vm-100",
+                        "name": "snap1",
+                        "mounted": False,
+                    }
+                ],
+            ),
+            patch.object(da, "update_mounted_states"),
+            patch.object(da, "log_msg") as mock_log,
+            patch.object(da, "subprocess") as mock_subprocess,
+            patch.object(da, "zlm"),
+            patch.object(da, "create_dialog") as mock_create_dialog,
+            patch.object(da, "add_scrolled_text_view"),
+            patch.object(da, "_warn_busy") as mock_warn,
+            patch.object(da, "mounted_beneath", return_value=[("tank/x", "/tank/x")]),
+        ):
+            mock_create_dialog.return_value.run.return_value = da.Gtk.ResponseType.OK
+            da.on_datasets_mount(app)
+
+        mock_subprocess.run.assert_not_called()
+        titles = [c.args[1] for c in mock_warn.call_args_list]
+        self.assertEqual(
+            titles, ["Could not mount parent dataset(s)", "Could not mount 1 selected item"]
+        )
+        parents_detail = mock_warn.call_args_list[0].args[2]
+        self.assertIn(
+            "tank: tank/x is mounted beneath it; mounting it would cover it", parents_detail
+        )
+        mock_log.assert_any_call(
+            "WARN: Not all parent datasets mounted; selected snapshots "
+            "that remain blocked will report warnings below."
+        )
 
     def test_parent_mount_dialog_lists_datasets_and_snapshots(self):
         da = self._import_under_mock()
@@ -4370,7 +4566,7 @@ class TestMountRepair(unittest.TestCase):
         app = self._make_app()
         rows = [{"name": "tank/a/b", "mountpoint": "/tank/a/b"}]
         with (
-            patch.object(da, "find_unreachable_mounts", return_value=rows),
+            patch.object(da, "find_mount_order_problems", return_value=rows),
             patch.object(
                 da,
                 "mount_order_property_fixes",
@@ -4392,7 +4588,7 @@ class TestMountRepair(unittest.TestCase):
             {"name": "other/x", "mountpoint": "/other/x"},
         ]
         with (
-            patch.object(da, "find_unreachable_mounts", return_value=rows),
+            patch.object(da, "find_mount_order_problems", return_value=rows),
             patch.object(da, "mount_order_property_fixes", return_value=[]),
         ):
             plan = da.plan_mount_repair(app, scope="tank")
@@ -4402,8 +4598,275 @@ class TestMountRepair(unittest.TestCase):
     def test_plan_returns_none_when_clean(self):
         da = self._import_under_mock()
         app = self._make_app()
-        with patch.object(da, "find_unreachable_mounts", return_value=[]):
+        with patch.object(da, "find_mount_order_problems", return_value=[]):
             self.assertIsNone(da.plan_mount_repair(app))
+
+    # --- Unmounted parents (the stewie shape, 2026-12-06) ---
+
+    @staticmethod
+    def _parent_row(name="tank", mountpoint="/tank", children=("tank/a", "tank/b")):
+        return {
+            "name": name,
+            "mountpoint": mountpoint,
+            "kind": "unmounted_parent",
+            "children": [
+                {"name": child, "mountpoint": f"{mountpoint}/{child.rsplit('/', 1)[-1]}"}
+                for child in children
+            ],
+        }
+
+    @staticmethod
+    def _gap_state(unmounted=("tank",), mountpoints=None, off=()):
+        """get_property answers: *unmounted* datasets report mounted=no, the rest yes.
+
+        Datasets in *off* report canmount=off, the others canmount=on.
+        """
+
+        def _prop(ds, prop):
+            if prop == "mountpoint":
+                return (mountpoints or {}).get(ds, "/" + ds)
+            if prop == "mounted":
+                return "no" if ds in unmounted else "yes"
+            return "off" if ds in off else "on"
+
+        return _prop
+
+    def _gap_plan(self, da, app, rows):
+        with (
+            patch.object(da, "find_mount_order_problems", return_value=rows),
+            patch.object(da, "mount_order_property_fixes", return_value=[]),
+        ):
+            return da.plan_mount_repair(app)
+
+    def test_plan_for_unmounted_parent_unmounts_children_then_mounts_it_first(self):
+        da = self._import_under_mock()
+        app = self._make_app()
+        app.ctx.zfs_repository.get_property.side_effect = self._gap_state()
+        plan = self._gap_plan(da, app, [self._parent_row()])
+        # The parent is not mounted, so only its children come down.
+        self.assertEqual(plan["unmount"], ["tank/a", "tank/b"])
+        self.assertEqual(plan["remount"], ["tank", "tank/a", "tank/b"])
+
+    def test_plan_orders_by_mountpoint_not_by_name(self):
+        # zother's name sorts before tank, but its mountpoint sits beneath
+        # tank's. Mounted by name first, tank would then cover it.
+        row = self._parent_row(children=("zother",))
+        row["children"][0]["mountpoint"] = "/tank/z"
+        da = self._import_under_mock()
+        app = self._make_app()
+        app.ctx.zfs_repository.get_property.side_effect = self._gap_state(
+            mountpoints={"zother": "/tank/z"}
+        )
+        plan = self._gap_plan(da, app, [row])
+        self.assertEqual(plan["unmount"], ["zother"])
+        self.assertEqual(plan["remount"], ["tank", "zother"])
+
+    def test_plan_leaves_a_canmount_off_ancestor_out_of_the_remount(self):
+        row = {
+            "name": "tank",
+            "mountpoint": "/tank",
+            "kind": "unmounted_parent",
+            "children": [{"name": "tank/box/s", "mountpoint": "/tank/box/s"}],
+        }
+        da = self._import_under_mock()
+        app = self._make_app()
+        app.ctx.zfs_repository.get_property.side_effect = self._gap_state(
+            unmounted=("tank", "tank/box"), off=("tank/box",)
+        )
+        plan = self._gap_plan(da, app, [row])
+        self.assertEqual(plan["unmount"], ["tank/box/s"])
+        self.assertEqual(plan["remount"], ["tank", "tank/box/s"])  # tank/box is canmount=off
+
+    def test_plan_scope_keeps_a_child_mounted_outside_the_scope(self):
+        # Scoped to the parent, its children come along whatever their names.
+        row = self._parent_row(children=("zother",))
+        row["children"][0]["mountpoint"] = "/tank/z"
+        da = self._import_under_mock()
+        app = self._make_app()
+        app.ctx.zfs_repository.get_property.side_effect = self._gap_state(
+            mountpoints={"zother": "/tank/z"}
+        )
+        with (
+            patch.object(da, "find_mount_order_problems", return_value=[row]),
+            patch.object(da, "mount_order_property_fixes", return_value=[]),
+        ):
+            plan = da.plan_mount_repair(app, scope="tank")
+        self.assertEqual(plan["remount"], ["tank", "zother"])
+
+    def test_execute_unmounts_children_then_mounts_parent_and_children(self):
+        da = self._import_under_mock()
+        app = self._make_app()
+        plan = {
+            "rows": [self._parent_row()],
+            "unmount": ["tank/a", "tank/b"],
+            "remount": ["tank", "tank/a", "tank/b"],
+            "property_fixes": [
+                {"dataset": "tank", "property": "canmount", "value": "on", "was": "noauto"}
+            ],
+        }
+        with (
+            patch.object(da, "get_busy_processes", return_value=[]),
+            patch.object(da, "log_msg") as mock_log,
+            patch.object(da, "subprocess") as mock_subprocess,
+            patch.object(da, "zlm"),
+            patch.object(da, "mountpoint_unreachable", return_value=False),
+            patch.object(da, "_mount_hidden", return_value=False),
+        ):
+            mock_subprocess.run.return_value = MagicMock(returncode=0, stderr="")
+            ok = da.execute_mount_repair(app, plan)
+            run_calls = [c.args[0] for c in mock_subprocess.run.call_args_list]
+            log_calls = [c.args[0] for c in mock_log.call_args_list]
+        self.assertTrue(ok)
+        self.assertEqual(
+            run_calls,
+            [
+                ["sudo", "zfs", "set", "canmount=on", "tank"],
+                ["sudo", "zfs", "unmount", "tank/a"],
+                ["sudo", "zfs", "unmount", "tank/b"],
+                ["sudo", "zfs", "mount", "tank"],
+                ["sudo", "zfs", "mount", "tank/a"],
+                ["sudo", "zfs", "mount", "tank/b"],
+            ],
+        )
+        self.assertTrue(any("Set canmount=on on tank" in text for text in log_calls))
+        self.assertTrue(any("Repaired mount order" in text for text in log_calls))
+
+    def test_unmount_order_brings_a_reachable_member_down_before_exposing_a_hidden_one(self):
+        # tank is unmounted: tank/orphan is mounted but hidden, tank/live is
+        # mounted and reachable. Exposing the orphan mounts tank, which
+        # would cover tank/live — so tank/live comes down first.
+        da = self._import_under_mock()
+        app = self._make_app()
+        with patch.object(
+            da, "_mount_hidden", side_effect=lambda name, repo: name.endswith("orphan")
+        ):
+            order = da._unmount_order(["tank/orphan", "tank/live"], app.ctx.zfs_repository)
+        self.assertEqual(order, ["tank/live", "tank/orphan"])
+
+    def test_unmount_order_keeps_a_cover_behind_its_hidden_members(self):
+        # tank covers the hidden members and is reachable, yet it must wait:
+        # it is detached only once they are down. An unrelated reachable
+        # member moves ahead.
+        names = ["tank/three/proxmox/Rocky", "tank/zfsutilities", "other/x", "tank"]
+        hidden = ("tank/three/proxmox/Rocky", "tank/zfsutilities")
+        da = self._import_under_mock()
+        app = self._make_app()
+        with patch.object(da, "_mount_hidden", side_effect=lambda name, repo: name in hidden):
+            order = da._unmount_order(names, app.ctx.zfs_repository)
+        self.assertEqual(
+            order, ["other/x", "tank/three/proxmox/Rocky", "tank/zfsutilities", "tank"]
+        )
+
+    def test_execute_mixed_state_converges_in_one_run(self):
+        # A hidden orphan under the unmounted tank, beside a reachable
+        # sibling whose name sorts after it. The plan lists the orphan
+        # first. Exposing it mounts tank, which covers the sibling if the
+        # sibling is still mounted; the repair brings the sibling down
+        # first, so one run repairs both.
+        da = self._import_under_mock()
+        app = self._make_app()
+        plan = {
+            "rows": [
+                {"name": "tank/hidden", "mountpoint": "/tank/hidden", "kind": "unreachable"},
+                self._parent_row(children=("tank/live",)),
+            ],
+            "unmount": ["tank/hidden", "tank/live"],
+            "remount": ["tank", "tank/hidden", "tank/live"],
+            "property_fixes": [],
+        }
+        state = {"mounted": {"tank/hidden", "tank/live"}, "live_covered": False}
+        hidden_error = "cannot unmount: no such pool or dataset"
+
+        def _unreachable(path):
+            # The orphan's path resolves only once tank is mounted. The
+            # sibling's path is covered from the moment tank is mounted
+            # over it, until the sibling is mounted again on top.
+            if path == "/tank/hidden":
+                return "tank" not in state["mounted"]
+            return path == "/tank/live" and state["live_covered"]
+
+        def _prop(ds, prop):
+            if prop == "mountpoint":
+                return "/" + ds
+            if prop == "mounted":
+                return "yes" if ds in state["mounted"] else "no"
+            return "on"
+
+        def _zfs(cmd, **kwargs):
+            name = cmd[3]
+            if cmd[2] == "unmount":
+                if _unreachable("/" + name):
+                    return self._result(1, hidden_error)
+                state["mounted"].discard(name)
+                return self._result(0)
+            if name in state["mounted"]:
+                return self._result(0)  # already mounted: libzfs changes nothing
+            if name == "tank" and "tank/live" in state["mounted"]:
+                state["live_covered"] = True  # tank went up over an earlier mount
+            state["mounted"].add(name)
+            return self._result(0)
+
+        app.ctx.zfs_repository.get_property.side_effect = _prop
+        with (
+            patch.object(da, "get_busy_processes", return_value=[]),
+            patch.object(da, "log_msg"),
+            patch.object(da, "subprocess") as mock_subprocess,
+            patch.object(da, "zlm"),
+            patch.object(da, "mountpoint_unreachable", side_effect=_unreachable),
+        ):
+            mock_subprocess.run.side_effect = _zfs
+            ok = da.execute_mount_repair(app, plan)
+            run_calls = [c.args[0] for c in mock_subprocess.run.call_args_list]
+        self.assertTrue(ok)
+        self.assertFalse(state["live_covered"])
+        self.assertEqual(
+            run_calls,
+            [
+                ["sudo", "zfs", "unmount", "tank/live"],
+                ["sudo", "zfs", "unmount", "tank/hidden"],
+                ["sudo", "zfs", "mount", "tank"],
+                ["sudo", "zfs", "unmount", "tank/hidden"],
+                ["sudo", "zfs", "mount", "tank"],
+                ["sudo", "zfs", "mount", "tank/hidden"],
+                ["sudo", "zfs", "mount", "tank/live"],
+            ],
+        )
+
+    def test_repair_plan_text_lists_an_unmounted_parent_with_its_children(self):
+        da = self._import_under_mock()
+        plan = {
+            "rows": [self._parent_row()],
+            "unmount": ["tank/a", "tank/b"],
+            "remount": ["tank", "tank/a", "tank/b"],
+            "property_fixes": [],
+        }
+        text = da._format_repair_plan(plan)
+        self.assertIn(
+            "The following datasets are not mounted while their children are. "
+            "Each is mounted first, then its children on top:",
+            text,
+        )
+        self.assertIn("• tank (mountpoint /tank) — children: tank/a, tank/b", text)
+        self.assertNotIn("The following mounts are unreachable", text)
+        self.assertIn("Unmount (shadowed covers lifted as needed):", text)
+
+    def test_repair_plan_text_lists_unreachable_mounts_before_unmounted_parents(self):
+        da = self._import_under_mock()
+        plan = {
+            "rows": [
+                {"name": "tank/x", "mountpoint": "/tank/x", "kind": "unreachable"},
+                self._parent_row(),
+            ],
+            "unmount": ["tank/x", "tank/a", "tank/b"],
+            "remount": ["tank", "tank/x", "tank/a", "tank/b"],
+            "property_fixes": [],
+        }
+        text = da._format_repair_plan(plan)
+        self.assertLess(
+            text.index("The following mounts are unreachable"),
+            text.index("The following datasets are not mounted"),
+        )
+        self.assertIn("• tank/x (mountpoint /tank/x)", text)
 
     def test_execute_happy_path(self):
         da = self._import_under_mock()

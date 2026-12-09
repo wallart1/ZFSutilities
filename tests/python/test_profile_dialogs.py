@@ -1156,6 +1156,17 @@ class TestBuildRewriteCommand(unittest.TestCase):
         self.assertIn('log_msg "WARN: could not unmount pool1/data after rewrite"', script)
         self.assertNotIn("echo", script)
 
+    def test_mount_guard_sits_in_the_not_mounted_branch_before_the_mount(self):
+        pd = _import_profile_dialogs()
+        script = self._script(pd, "tank/a b", "/mnt/a b")
+        branch = script.index('if [[ "$mounted_before" != "yes" ]]')
+        listing = script.index("zfs list -H -t filesystem -o name,mountpoint,mounted")
+        mount = script.index("zfs mount 'tank/a b'")
+        self.assertLess(branch, listing)
+        self.assertLess(listing, mount)
+        # The mountpoint reaches awk shell-quoted, space intact.
+        self.assertIn("-v mp='/mnt/a b'", script)
+
 
 @unittest.skipIf(shutil.which("bash") is None, "bash unavailable")
 class TestRewriteScriptExecution(unittest.TestCase):
@@ -1256,6 +1267,94 @@ class TestRewriteScriptExecution(unittest.TestCase):
         proc, recorded, _capture_left = self._run_script("exit 0", mounted="no")
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(recorded, "0\tpool1/data\n")
+
+    def _run_guard(self, rows="", list_rc=0, mounted="no"):
+        """Run the script with a stand-in zfs that answers the mount guard.
+
+        The stand-in lists *rows* for ``zfs list`` (or fails with *list_rc*)
+        and records every mount, unmount, and rewrite in a calls file.
+        Returns ``(process, calls)``.
+        """
+        pd = _import_profile_dialogs()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bin_dir = os.path.join(tmpdir, "bin")
+            home = os.path.join(tmpdir, "home")
+            calls = os.path.join(tmpdir, "calls")
+            os.makedirs(bin_dir)
+            os.makedirs(home)
+            stub = os.path.join(bin_dir, "zfs")
+            with open(stub, "w") as handle:
+                handle.write(
+                    "#!/bin/bash\n"
+                    'case "$1" in\n'
+                    f"  get) echo {shlex.quote(mounted)};;\n"
+                    "  list) if [[ \"$LIST_RC\" -ne 0 ]]; then echo 'cannot list' >&2; "
+                    'exit "$LIST_RC"; fi\n'
+                    "        printf '%s\\n' \"$MOUNT_ROWS\";;\n"
+                    '  mount|unmount|rewrite) echo "zfs $*" >> "$CALLS";;\n'
+                    "  *) exit 0;;\n"
+                    "esac\n"
+                )
+            os.chmod(stub, 0o755)
+            with open(os.path.join(home, "bashinit"), "w") as handle:
+                handle.write('bashinit() { :; }\nlog_msg() { echo "log_msg: $*"; }\n')
+            script = pd._build_rewrite_command(
+                "tank/a b",
+                "/mnt/a b",
+                os.path.join(tmpdir, "cap.out"),
+                os.path.join(tmpdir, "results.tsv"),
+                os.path.join(tmpdir, "rewrite.log"),
+            )
+            env = dict(
+                os.environ,
+                HOME=home,
+                PATH=bin_dir + os.pathsep + os.environ["PATH"],
+                MOUNT_ROWS=rows,
+                LIST_RC=str(list_rc),
+                CALLS=calls,
+            )
+            proc = subprocess.run(
+                ["bash", "-c", script], capture_output=True, text=True, env=env, check=False
+            )
+            # No calls file means the stand-in zfs was never asked to act.
+            made = []
+            if os.path.exists(calls):
+                with open(calls) as handle:
+                    made = handle.read().splitlines()
+        return proc, made
+
+    def test_mount_guard_refuses_a_child_mounted_beneath(self):
+        # tank/x is mounted beneath the dataset's mountpoint; tank/y only
+        # shares its first characters and does not count.
+        rows = "tank/x\t/mnt/a b/kid\tyes\ntank/y\t/mnt/a bc\tyes"
+        proc, made = self._run_guard(rows=rows)
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(made, [])  # neither mounted nor rewritten
+        self.assertIn(
+            "log_msg: FATAL: could not mount tank/a b to rewrite data: mounted beneath it: "
+            "tank/x — mounting it would cover them; use Repair Mount Order on the Dashboard",
+            proc.stdout,
+        )
+
+    def test_mount_guard_passes_when_nothing_is_mounted_beneath(self):
+        proc, made = self._run_guard(rows="tank/x\t/mnt/a b/kid\tno")
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(made[:2], ["zfs mount tank/a b", "zfs rewrite -P -r -x -v /mnt/a b"])
+
+    def test_mount_guard_refuses_an_unlistable_state(self):
+        proc, made = self._run_guard(list_rc=1)
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(made, [])
+        self.assertIn(
+            "log_msg: FATAL: could not mount tank/a b to rewrite data: "
+            "could not list mounted filesystems",
+            proc.stdout,
+        )
+
+    def test_mount_guard_is_skipped_when_already_mounted(self):
+        proc, made = self._run_guard(rows="tank/x\t/mnt/a b/kid\tyes", mounted="yes")
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(made, ["zfs rewrite -P -r -x -v /mnt/a b"])
 
 
 class TestRewriteResultsHelpers(unittest.TestCase):
@@ -1377,6 +1476,74 @@ class TestRewriteData(unittest.TestCase):
             app.dataset_runner.finish(cancelled=False)
             mock_zlm.release.assert_called_once_with("/lock/rewrite")
             refresh.assert_called()
+
+    def test_rewrite_data_refuses_an_unmounted_parent(self):
+        # pool1/data is unmounted and a child is mounted beneath it: the
+        # script would mount it over that child. Refused before the dialog.
+        pd = _import_profile_dialogs()
+        app = self._supported_app()
+        app.ctx.zfs_repository.get_property.return_value = "no"
+        datasets = [{"name": "pool1/data", "type": "filesystem"}]
+        with (
+            patch.object(
+                pd, "mounted_beneath", return_value=[("pool1/data/kid", "/pool1/data/kid")]
+            ),
+            patch.object(pd.Gtk, "MessageDialog") as mock_dialog,
+            capture_logs() as logs,
+        ):
+            pd.on_rewrite_data(app, datasets)
+        mock_dialog.assert_not_called()
+        self.assertEqual(app.dataset_runner.steps, [])
+        self.assertTrue(
+            any(
+                "Cannot rewrite data for pool1/data: pool1/data/kid is mounted beneath "
+                "/pool1/data; mounting it for the rewrite would cover it — use Repair "
+                "Mount Order on the Dashboard" in line
+                for line in logs
+            ),
+            logs,
+        )
+
+    def test_rewrite_data_refuses_when_children_cannot_be_listed(self):
+        pd = _import_profile_dialogs()
+        app = self._supported_app()
+        app.ctx.zfs_repository.get_property.return_value = "no"
+        datasets = [{"name": "pool1/data", "type": "filesystem"}]
+        with (
+            patch.object(pd, "mounted_beneath", return_value=None),
+            patch.object(pd.Gtk, "MessageDialog") as mock_dialog,
+            capture_logs() as logs,
+        ):
+            pd.on_rewrite_data(app, datasets)
+        mock_dialog.assert_not_called()
+        self.assertTrue(
+            any(
+                "could not list the mounted filesystems beneath /pool1/data" in line
+                for line in logs
+            ),
+            logs,
+        )
+
+    def test_rewrite_data_runs_for_an_unmounted_dataset_without_mounted_children(self):
+        pd = _import_profile_dialogs()
+        app = self._supported_app()
+        app.ctx.zfs_repository.get_property.return_value = "no"
+        datasets = [{"name": "pool1/data", "type": "filesystem"}]
+        with (
+            patch.object(pd, "mounted_beneath", return_value=[]),
+            patch.object(
+                pd.Gtk,
+                "MessageDialog",
+                return_value=MagicMock(run=MagicMock(return_value=pd.Gtk.ResponseType.YES)),
+            ),
+            patch.object(pd, "zlm") as mock_zlm,
+            patch("feature_config.save_config"),
+            patch.object(pd, "_new_rewrite_results_path", return_value="/run/rewrite/results.tsv"),
+        ):
+            mock_zlm.acquire_multiple.return_value = ["/lock/rewrite"]
+            with capture_logs():
+                pd.on_rewrite_data(app, datasets)
+        self.assertNotEqual(app.dataset_runner.steps, [])
 
     def test_rewrite_data_releases_lock_on_cancel(self):
         pd = _import_profile_dialogs()

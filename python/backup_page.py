@@ -104,7 +104,10 @@ _BACKUP_VAR_TOOLTIPS = {
     "releaseholds": "Y = release holds on snapshots before destroying rather than refusing.",
     "releaseholds_tags": "Hold tag patterns eligible for release (default offsite-*).",
     "doincrementals": "Y = incremental send from the most recent common snapshot; N = full send.",
-    "dointermediates": "Y = include all intermediate snapshots (-I); N = skip them (-i).",
+    "dointermediates": (
+        "Y = include all intermediate snapshots (-I); N = skip them (-i); "
+        "a full copy then sends only the newest snapshot whose label matches nextsnap."
+    ),
     "allow_destructive": (
         "Y = a full copy may destroy an existing populated destination dataset and its children."
     ),

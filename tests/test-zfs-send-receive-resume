@@ -31,6 +31,13 @@ source() {
     [[ "$expanded" == *"bashsetx" ]] && return 0
     [[ "$expanded" == *"iscsi-lib.sh" ]] && return 0
     builtin source "$@"
+    local _src_rc=$?
+    # send-receive sources transfer-lib.sh on every call, which would replace
+    # the refused-resume stubs with the real functions.
+    if [[ "$expanded" == *"transfer-lib.sh" ]]; then
+        _install_transfer_stubs
+    fi
+    return "$_src_rc"
 }
 
 # iscsi-lib.sh is skipped above; provide the functions send-receive/delfs call.
@@ -92,7 +99,31 @@ reset_mocks() {
     # reset, an earlier test's receive of the same dataset would consume the
     # token the next test is trying to stage.
     : > "$_mock_zfs_state_dir/received-datasets" 2>/dev/null || true
+    : > "$_mock_zfs_state_dir/refused-resumes" 2>/dev/null || true
+    : > "$_mock_zfs_state_dir/failed-aborts" 2>/dev/null || true
+    : > "$_fake_live_counter" 2>/dev/null || true
+    _fake_live_polls=0
     clear_log
+}
+
+# A second dataset on the same leg, with a verified lineage: it shows
+# whether the run went on after the first dataset was set aside.
+_add_second_dataset() {
+    _mock_zfs_fs_list="pool/src/data"$'\n'"pool/src/data2"
+    _mock_zfs_props["pool/src/data2:origin"]="-"
+    _mock_zfs_props["pool/src/data2@snap1:type"]="snapshot"
+    _mock_zfs_props["pool/src/data2@snap1:creation"]="1700000000"
+    _mock_zfs_snaps["pool/src/data2@snap1"]=1
+    _mock_zfs_snap_lists["pool/src/data2"]="pool/src/data2@snap1"
+    _mock_zfs_guid_lists["pool/src/data2"]="guid2"
+    _mock_zfs_datasets["pool/dest/data2"]=1
+    _mock_zfs_props["pool/dest/data2:origin"]="-"
+    _mock_zfs_props["pool/dest/data2:receive_resume_token"]="-"
+    _mock_zfs_props["pool/dest/data2@snap1:type"]="snapshot"
+    _mock_zfs_props["pool/dest/data2@snap1:creation"]="1700000000"
+    _mock_zfs_snaps["pool/dest/data2@snap1"]=1
+    _mock_zfs_snap_lists["pool/dest/data2"]="pool/dest/data2@snap1"
+    _mock_zfs_guid_lists["pool/dest/data2"]="guid2"
 }
 
 # Shared mock world: one source dataset with one snapshot. Variants add a
@@ -153,6 +184,71 @@ set +euo pipefail
 
 # Keep a dup of the original stderr so capture/restore work across tests.
 exec 7>&2
+
+# ---------------------------------------------------------------------------
+# Refused-resume fixtures
+# ---------------------------------------------------------------------------
+
+# The engine's capture files land in the mock state dir (removed with it),
+# where a leftover is assertable.
+TMPDIR="$_mock_zfs_state_dir"
+
+# Log lines go to the harness log; the receive's own stderr (replayed by
+# transfer-lib) goes to the suite's stderr capture.
+get_raw_output() {
+    cat "$_TEST_LOG" 2>/dev/null
+}
+
+# Live-receive probe: a scripted answer to "is a receive writing <dest>".
+# The stub runs inside a process substitution, so its counter is a file.
+# The first $_fake_live_polls calls answer with one receive (pid 4242,
+# running 8268 s); every later call answers with none. No real sleeps
+# inside the bounded wait either.
+_fake_live_counter="$_mock_zfs_state_dir/live-polls"
+_fake_live_polls=0
+# The label the engine logs for that receive, and the WARN prefix it sits in.
+_live_label="pid 4242 (2h17m): zfs receive -s -u pool/dest/data"
+_refused_warn="WARN: Resume of pool/dest/data refused; a receive is still running "
+_skip_warn="WARN: Skipping pool/dest/data; a receive is still running "
+_install_transfer_stubs() {
+    transfer_live_receive_processes() {
+        local _fp_n
+        _fp_n=$(wc -l 2>/dev/null < "$_fake_live_counter") || _fp_n=0
+        echo x >> "$_fake_live_counter"
+        if (( _fp_n < _fake_live_polls )); then
+            printf '%s\n' "4242 8268 zfs receive -s -u pool/dest/data"
+        fi
+    }
+    transfer_wait_sleep() { :; }
+}
+_install_transfer_stubs
+
+# How often a log line was written.
+log_count() {
+    grep -c -- "$1" "$(get_test_log_file)" 2>/dev/null || true
+}
+
+# Capture files the engine left behind (none expected).
+capture_litter() {
+    ls "$_mock_zfs_state_dir"/zfs-send-receive-resume-stderr.* 2>/dev/null || true
+}
+
+# The restore pass, reporting through stdout whether the destination still
+# carries its token when the run has ended (the mock state lives and dies
+# inside this subshell).
+_run_and_report_token() {
+    (
+        restore_resume='Y'
+        doincrementals='N'; force='Y'; allow_destructive='N'
+        autoproceed='Y'; sourcefsremovequalifiers=2
+        nextsnap='@snap1'
+        send-receive "pool/src" "pool/dest"
+        _rrt_rc=$?
+        [[ -n "${_mock_zfs_props[pool/dest/data:receive_resume_token]+x}" ]] \
+            && echo TOKEN-KEPT
+        exit "$_rrt_rc"
+    )
+}
 
 # ---------------------------------------------------------------------------
 # Tests
@@ -313,6 +409,77 @@ test_stale_token_is_aborted_and_dataset_reprocessed() {
     fi
 }
 
+test_stale_token_abort_failure_ends_the_run() {
+    test_start "A stale token whose partial receive cannot be discarded ends the run with 8"
+    _setup_world
+    _add_dest_with_lineage
+    _mock_zfs_props["pool/dest/data:receive_resume_token"]="token-stale"
+    _mock_zfs_stale_tokens["token-stale"]=1
+    mock_zfs_fail_abort pool/dest/data
+
+    capture_stderr
+    local rc
+    _run_restore_full_copy_pass
+    rc=$?
+    restore_stderr
+
+    assert_rc 8 "$rc"
+    # The mock records a completed receive or a successful discard in a state
+    # file that outlives the run's subshell: the dataset is absent from it,
+    # so its partial receive and token are still there.
+    if grep -qxF "pool/dest/data" "$_mock_zfs_state_dir/received-datasets" 2>/dev/null; then
+        test_fail "The token must be kept when its partial receive could not be discarded"
+        return
+    fi
+    local log
+    log=$(get_stderr_log)
+    assert_contains "$log" "WARN: Resume token is invalid or stale"
+    local expected="FATAL: The partial receive on pool/dest/data could not be discarded;"
+    expected+=" see the ZFS error above."
+    assert_contains "$log" "$expected"
+    # One look at the dataset: with the token still there, a second look
+    # would be refused the same way, without end.
+    assert_equals 1 "$(log_count "Found resume token for pool/dest/data")"
+    assert_equals 1 "$(log_count "Resume token is invalid or stale")"
+    if [[ "$log" == *"already holds a verified snapshot lineage"* ]]; then
+        test_fail "The dataset must not be reprocessed while its token remains"
+        return
+    fi
+    assert_equals "" "$(capture_litter)"
+    test_pass
+}
+
+test_dry_run_with_a_stale_token_moves_on() {
+    test_start "Dry-run over a stale token logs the would-abort once and moves on"
+    _setup_world
+    _add_dest_with_lineage
+    _add_second_dataset
+    _mock_zfs_props["pool/dest/data:receive_resume_token"]="token-stale"
+    _mock_zfs_stale_tokens["token-stale"]=1
+
+    # A dry-run discards nothing, so a second look at the dataset would find
+    # the token again; the same guard as test_dry_run_with_a_token_moves_on
+    # turns that loop into a failure instead of a hang.
+    local rc
+    (
+        set -o functrace
+        trap '[[ $SECONDS -lt 300 ]] || exit 99' DEBUG
+        restore_resume='Y'
+        dryrun='Y'; doincrementals='N'; force='Y'
+        autoproceed='Y'; sourcefsremovequalifiers=2
+        nextsnap='@snap1'
+        send-receive "pool/src" "pool/dest"
+    ) 2>/dev/null
+    rc=$?
+
+    assert_rc 0 "$rc"
+    assert_equals 1 "$(log_count "Found resume token for pool/dest/data")"
+    assert_equals 1 "$(log_count "Resume token is invalid or stale")"
+    assert_equals 1 "$(log_count "Dry-run: Would abort resume token on pool/dest/data")"
+    assert_equals 1 "$(log_count "INFO: Processing pool/src/data2.")"
+    test_pass
+}
+
 test_dry_run_reports_the_lineage_skip() {
     test_start "Dry-run reports the lineage skip without transferring"
     _setup_world
@@ -338,6 +505,268 @@ test_dry_run_reports_the_lineage_skip() {
     test_pass
 }
 
+# ---------------------------------------------------------------------------
+# A resume that ZFS refuses to start
+# ---------------------------------------------------------------------------
+
+test_refused_resume_waits_then_resumes() {
+    test_start "A receive still writing the destination is waited for, then the resume runs"
+    _setup_world
+    _add_dest_with_lineage
+    _mock_zfs_props["pool/dest/data:receive_resume_token"]="token-1"
+    mock_zfs_refuse_resume pool/dest/data
+    _fake_live_polls=1
+
+    capture_stderr
+    local rc
+    _run_restore_full_copy_pass
+    rc=$?
+    restore_stderr
+
+    assert_rc 0 "$rc"
+    local log
+    log=$(get_stderr_log)
+    assert_contains "$log" "${_refused_warn}(${_live_label})."
+    assert_contains "$log" "INFO: Waiting up to 120s for it to finish."
+    local _ended="INFO: The receive on pool/dest/data has ended; checking the dataset again."
+    assert_contains "$log" "$_ended"
+    # The refused attempt, then the resumed one.
+    assert_equals 2 "$(log_count "zfs send -t token-1")"
+    assert_contains "$log" "already holds a verified snapshot lineage"
+    if [[ "$log" == *"FATAL:"* || "$log" == *"Skipping pool/dest/data"* ]]; then
+        test_fail "A waited-for receive must neither abort the run nor set the dataset aside"
+        return
+    fi
+    assert_equals "" "$(capture_litter)"
+    test_pass
+}
+
+test_refused_resume_set_aside_continues_run() {
+    test_start "A receive that keeps running sets the dataset aside; the run goes on"
+    _setup_world
+    _add_dest_with_lineage
+    _add_second_dataset
+    _mock_zfs_props["pool/dest/data:receive_resume_token"]="token-1"
+    mock_zfs_refuse_resume pool/dest/data
+    _fake_live_polls=1000000
+
+    capture_stderr
+    local rc out
+    out=$(resume_live_receive_wait_seconds=10 _run_and_report_token)
+    rc=$?
+    restore_stderr
+
+    assert_rc 0 "$rc"
+    assert_contains "$out" "TOKEN-KEPT"
+    local log
+    log=$(get_stderr_log)
+    assert_contains "$log" "${_refused_warn}(${_live_label})."
+    assert_contains "$log" "INFO: Waiting up to 10s for it to finish."
+    assert_contains "$log" "${_skip_warn}(${_live_label})."
+    assert_contains "$log" "INFO: A later run resumes it from its token;"
+    assert_contains "$log" "stop the running receive first if it should not be running."
+    assert_contains "$log" "INFO: Processing pool/src/data2."
+    assert_contains "$log" "pool/dest/data2 already holds a verified snapshot lineage"
+    if [[ "$log" == *"FATAL:"* ]]; then
+        test_fail "A dataset set aside must not fail the run"
+        return
+    fi
+    # Order matters: the next dataset is processed after the skip.
+    local skip_at next_at
+    skip_at=$(grep -n "Skipping pool/dest/data;" "$(get_test_log_file)" | cut -d: -f1)
+    next_at=$(grep -n "Processing pool/src/data2" "$(get_test_log_file)" | cut -d: -f1)
+    if [[ -z "$skip_at" || -z "$next_at" || "$skip_at" -ge "$next_at" ]]; then
+        test_fail "The next dataset must be processed after the skip (skip=$skip_at next=$next_at)"
+        return
+    fi
+    assert_equals "" "$(capture_litter)"
+    test_pass
+}
+
+test_refused_resume_waits_at_most_twice() {
+    test_start "A dataset is waited for at most twice, then set aside"
+    _setup_world
+    _add_dest_with_lineage
+    _mock_zfs_props["pool/dest/data:receive_resume_token"]="token-1"
+    mock_zfs_refuse_resume pool/dest/data
+    mock_zfs_refuse_resume pool/dest/data
+    mock_zfs_refuse_resume pool/dest/data
+    _fake_live_polls=1
+
+    capture_stderr
+    local rc
+    _run_restore_full_copy_pass
+    rc=$?
+    restore_stderr
+
+    assert_rc 0 "$rc"
+    assert_equals 3 "$(log_count "WARN: Resume of pool/dest/data refused")"
+    assert_equals 2 "$(log_count "INFO: Waiting up to")"
+    assert_equals 2 "$(log_count "INFO: The receive on pool/dest/data has ended")"
+    assert_equals 1 "$(log_count "WARN: Skipping pool/dest/data")"
+    test_pass
+}
+
+test_unusable_token_refusal_restarts_dataset() {
+    test_start "An unusable token is discarded and the dataset restarted"
+    _setup_world
+    _add_dest_with_lineage
+    _mock_zfs_props["pool/dest/data:receive_resume_token"]="token-1"
+    mock_zfs_refuse_resume pool/dest/data \
+        "cannot receive resume stream: dataset's resume token is corrupt"
+
+    capture_stderr
+    local rc
+    (
+        doincrementals='Y'; dointermediates='Y'; force='N'
+        autoproceed='Y'; sourcefsremovequalifiers=2
+        nextsnap='@snap1'
+        send-receive "pool/src" "pool/dest"
+    )
+    rc=$?
+    restore_stderr
+
+    assert_rc 0 "$rc"
+    local log raw
+    log=$(get_stderr_log)
+    raw=$(get_raw_output)
+    assert_contains "$raw" "cannot receive resume stream: dataset's resume token is corrupt"
+    assert_contains "$log" "WARN: Resume token cannot be received; see the ZFS error above."
+    assert_contains "$log" "WARN: Aborting resume token and retrying..."
+    assert_equals 1 "$(log_count "WARN: Resume token cannot be received")"
+    # The discard sends the dataset down the normal path: it is processed
+    # again and sent with an ordinary send (not a resumed one).
+    assert_equals 2 "$(log_count "INFO: Processing pool/src/data.")"
+    assert_contains "$log" "VERB: zfs send -cw -I @snap1 pool/src/data@snap1"
+    if [[ "$log" == *"FATAL:"* || "$log" == *"a receive is still running"* ]]; then
+        test_fail "An unusable token is a restart, not an abort or a wait"
+        return
+    fi
+    assert_equals "" "$(capture_litter)"
+    test_pass
+}
+
+test_unusable_token_refusal_with_failed_discard_exits_8() {
+    test_start "An unusable token whose partial receive cannot be discarded exits 8"
+    _setup_world
+    _add_dest_with_lineage
+    _mock_zfs_props["pool/dest/data:receive_resume_token"]="token-1"
+    mock_zfs_refuse_resume pool/dest/data \
+        "cannot receive resume stream: dataset's resume token is corrupt"
+    mock_zfs_fail_abort pool/dest/data
+
+    capture_stderr
+    local rc
+    (
+        doincrementals='Y'; dointermediates='Y'; force='N'
+        autoproceed='Y'; sourcefsremovequalifiers=2
+        nextsnap='@snap1'
+        send-receive "pool/src" "pool/dest"
+    )
+    rc=$?
+    restore_stderr
+
+    assert_rc 8 "$rc"
+    local log
+    log=$(get_stderr_log)
+    assert_contains "$log" "WARN: Resume token cannot be received; see the ZFS error above."
+    local expected="FATAL: The partial receive on pool/dest/data could not be discarded;"
+    expected+=" see the ZFS error above."
+    assert_contains "$log" "$expected"
+    # One look at the dataset: a second one would be refused the same way.
+    assert_equals 1 "$(log_count "INFO: Processing pool/src/data.")"
+    if [[ "$log" == *"VERB: zfs send -cw -I @snap1 pool/src/data@snap1"* ]]; then
+        test_fail "The dataset must not be sent while its partial receive remains"
+        return
+    fi
+    assert_equals "" "$(capture_litter)"
+    test_pass
+}
+
+test_mid_resume_failure_still_exits_8() {
+    test_start "A resumed transfer that fails mid-stream still exits 8 with the token kept"
+    _setup_world
+    _add_dest_with_lineage
+    _mock_zfs_props["pool/dest/data:receive_resume_token"]="token-1"
+    mock_zfs_refuse_resume pool/dest/data "cannot receive: out of space"
+
+    capture_stderr
+    local rc out
+    out=$(_run_and_report_token)
+    rc=$?
+    restore_stderr
+
+    # The step dies inside the engine, so the subshell prints no marker;
+    # "token kept" is judged on the log below (no discard lines).
+    assert_rc 8 "$rc"
+    local log raw
+    log=$(get_stderr_log)
+    raw=$(get_raw_output)
+    assert_contains "$raw" "cannot receive: out of space"
+    assert_contains "$log" "FATAL: resume transfer for pool/dest/data failed. RC=1"
+    if [[ "$log" == *"Aborting resume token"* || "$log" == *"Skipping pool/dest/data"* \
+            || "$log" == *"Waiting up to"* ]]; then
+        test_fail "A mid-stream failure must keep the token and fail the step"
+        return
+    fi
+    assert_equals "" "$(capture_litter)"
+    test_pass
+}
+
+test_live_receive_without_visible_pid() {
+    test_start "A refusal names the running receive even when no process is visible"
+    _setup_world
+    _add_dest_with_lineage
+    _mock_zfs_props["pool/dest/data:receive_resume_token"]="token-1"
+    mock_zfs_refuse_resume pool/dest/data
+    _fake_live_polls=0
+
+    capture_stderr
+    local rc
+    _run_restore_full_copy_pass
+    rc=$?
+    restore_stderr
+
+    assert_rc 0 "$rc"
+    local log
+    log=$(get_stderr_log)
+    assert_contains "$log" "WARN: Resume of pool/dest/data refused; a receive is still running."
+    if [[ "$log" == *"pid 4242"* ]]; then
+        test_fail "No pid may be named when the process table shows none"
+        return
+    fi
+    test_pass
+}
+
+test_dry_run_with_a_token_moves_on() {
+    test_start "Dry-run logs the would-resume once and moves on"
+    _setup_world
+    _add_dest_with_lineage
+    _mock_zfs_props["pool/dest/data:receive_resume_token"]="token-1"
+
+    # A dry-run changes nothing, so a loop back onto the same dataset would
+    # never end: the guard turns that into a failure instead of a hang.
+    # functrace is required, or the DEBUG trap never fires inside functions.
+    # The bound is generous on purpose: under a full parallel run on a loaded
+    # NFS mount a legitimate dry-run can outlast 20 seconds, and the guard's
+    # one job is to end a loop that never ends, not to time the dry-run.
+    local rc
+    (
+        set -o functrace
+        trap '[[ $SECONDS -lt 300 ]] || exit 99' DEBUG
+        dryrun='Y'; doincrementals='N'; force='Y'
+        autoproceed='Y'; sourcefsremovequalifiers=2
+        nextsnap='@snap1'
+        send-receive "pool/src" "pool/dest"
+    ) 2>/dev/null
+    rc=$?
+
+    assert_rc 0 "$rc"
+    assert_equals 1 "$(log_count "Dry-run: Would resume transfer for pool/dest/data")"
+    assert_equals 1 "$(log_count "Found resume token for pool/dest/data")"
+    test_pass
+}
+
 # =============================================================================
 # Run
 # =============================================================================
@@ -348,6 +777,16 @@ test_gate_requires_restore_resume
 test_gate_inactive_on_incremental_pass
 test_valid_token_is_resumed_and_then_caught_up
 test_stale_token_is_aborted_and_dataset_reprocessed
+test_stale_token_abort_failure_ends_the_run
+test_dry_run_with_a_stale_token_moves_on
 test_dry_run_reports_the_lineage_skip
+test_refused_resume_waits_then_resumes
+test_refused_resume_set_aside_continues_run
+test_refused_resume_waits_at_most_twice
+test_unusable_token_refusal_restarts_dataset
+test_unusable_token_refusal_with_failed_discard_exits_8
+test_mid_resume_failure_still_exits_8
+test_live_receive_without_visible_pid
+test_dry_run_with_a_token_moves_on
 
 test_summary

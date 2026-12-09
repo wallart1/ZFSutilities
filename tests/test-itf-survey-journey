@@ -1240,6 +1240,97 @@ test_recipe_vmdisk_flows() {
     test_pass
 }
 
+test_recipe_sendcopy() {
+    test_start "zfssend/zfsrestore recipes: judge the snapshots that land"
+    local root run out
+    root="$(make_itf_root "$tmp_root/root28")"
+    run="$tmp_root/run28"; mkdir -p "$run"
+    : > "$run/fs.log"; : > "$run/rs.log"
+    # The fake guest answers a snapshot listing (the script carrying the
+    # SNAP marker) with DEST_NAMES or SRC_NAMES, post-sed; the banner
+    # line proves the marker filter.  The sets travel as exports.
+    out="$(DEST_NAMES=dailybackup-x SRC_NAMES=survey-fc1 \
+        _source_survey "$root" "$run" '
+        SURVEY_RID=fc1 SURVEY_DS=zfstest1/survey-fc1 SURVEY_DS2=zfstest2/survey-fc1
+        RUNS=""
+        itf_guest_exec() {
+            case "$2" in
+                *"SNAP "*)
+                    printf "Warning: Permanently added\\n"
+                    case "$2" in
+                        *zfstest2/survey-fc1/zfstest1/survey-fc1*) set -- $DEST_NAMES ;;
+                        *) set -- $SRC_NAMES ;;
+                    esac
+                    printf "SNAP %s\\n" "$@" ;;
+            esac
+            return 0
+        }
+        itf_guest_exec_feed() {
+            printf "%s\\n" "$3" >> "'"$run"'/cmds.txt"
+            printf "INFO: ***  Copy completed.  ***\\n"
+        }
+        survey_recipe_zfssend 10.0.0.1 cli-zfssend accept "'"$run"'/fs.log"
+        # No apostrophes here: this comment sits inside the single-quoted
+        # script chunk, and one would end the quote.
+        # The restore destination carries the whole source history.
+        DEST_NAMES=$SRC_NAMES
+        survey_recipe_zfsrestore 10.0.0.1 cli-zfsrestore decline "'"$run"'/rs.log"
+        echo "steps=$_steps"
+    ')"
+    assert_contains "$out" "pass:item cli-zfssend"
+    assert_contains "$out" "no intermediates"
+    assert_contains "$out" "pass:item cli-zfsrestore"
+    assert_contains "$out" "whole history"
+    local cmds
+    # The feed line is %q-escaped: unescape the argument separators.
+    cmds="$(cat "$run/cmds.txt")"
+    cmds="${cmds//\\ / }"
+    # Each recipe feeds the overrides its command really reads.
+    assert_contains "$cmds" \
+        "zfssend sourcefs=zfstest1/survey-fc1 destfs=zfstest2/survey-fc1 autoproceed=Y"
+    assert_contains "$cmds" "restoresourcefs=zfstest1/survey-fc1 sourcefsremovequalifiers=0"
+    assert_contains "$cmds" "destfs=zfstest2/survey-fc1 autoproceed=Y"
+
+    # Red, zfssend: an intermediate snapshot on the destination.
+    : > "$run/fs.log"; : > "$run/rs.log"
+    out="$(DEST_NAMES=survey-fc1 _source_survey "$root" "$run" '
+        SURVEY_RID=fc1 SURVEY_DS=zfstest1/survey-fc1 SURVEY_DS2=zfstest2/survey-fc1
+        itf_guest_exec() {
+            case "$2" in *"SNAP "*) printf "SNAP %s\\n" "$DEST_NAMES" ;; esac
+            return 0
+        }
+        itf_guest_exec_feed() { printf "INFO: ***  Copy completed.  ***\\n"; }
+        survey_recipe_zfssend 10.0.0.1 cli-zfssend accept "'"$run"'/fs.log"
+        echo "steps=$_steps"
+    ')"
+    assert_contains "$out" "fail:item cli-zfssend"
+    assert_contains "$(cat "$run/fs.log")" "intermediate snapshot landed"
+
+    # Red, zfsrestore: the destination is missing the older snapshot.
+    : > "$run/rs.log"
+    out="$(DEST_NAMES=fc-fc1 SRC_NAMES=survey-fc1 \
+        _source_survey "$root" "$run" '
+        SURVEY_RID=fc1 SURVEY_DS=zfstest1/survey-fc1 SURVEY_DS2=zfstest2/survey-fc1
+        itf_guest_exec() {
+            case "$2" in
+                *"SNAP "*)
+                    case "$2" in
+                        *zfstest2/survey-fc1/zfstest1/survey-fc1*) set -- $DEST_NAMES ;;
+                        *) set -- $SRC_NAMES ;;
+                    esac
+                    printf "SNAP %s\\n" "$@" ;;
+            esac
+            return 0
+        }
+        itf_guest_exec_feed() { printf "INFO: ***  Copy completed.  ***\\n"; }
+        survey_recipe_zfsrestore 10.0.0.1 cli-zfsrestore decline "'"$run"'/rs.log"
+        echo "steps=$_steps"
+    ')"
+    assert_contains "$out" "fail:item cli-zfsrestore"
+    assert_contains "$(cat "$run/rs.log")" "destination history differs"
+    test_pass
+}
+
 test_recipe_backup_settings() {
     test_start "backup-settings recipe: pool write, temporary mount, --list/--restore, convergence"
     local root run out script
@@ -2065,6 +2156,7 @@ test_config_rows_seeded
 test_recipe_zfsresume
 test_recipe_zfsdelallsnaps
 test_recipe_vmdisk_flows
+test_recipe_sendcopy
 test_recipe_backup_settings
 test_table_overrides_invokes
 test_wrap_depth_distribution

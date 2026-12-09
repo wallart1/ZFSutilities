@@ -67,11 +67,21 @@ DEBUG:  VERB:  INFO:  WARN:  FATAL:  [none]
 | `FATAL: Failed to determine common snapshot for .....` | Common-snapshot handling returned an unexpected result (rollback failure or an unhandled `zfscommsnap` return code — see also the `WARN: Unhandled return code=... from zfscommsnap` line just above) | Script aborts (exit 8) |
 | `INFO: Found resume token for .... Preparing to resume transfer.` | The destination has a live receive resume token; an interrupted transfer resumes instead of restarting | Informational; the token is validated next |
 | `WARN: Resume token is invalid or stale. Aborting resume token.` | The token probe matched a known stale pattern | The token is discarded (`zfs receive -A`) and the dataset is retried fresh |
+| `INFO: Dry-run: Would abort resume token on ...` | A dry run reached a stale token; nothing is discarded | Informational; the run moves on to the next dataset |
+| `FATAL: The partial receive on ... could not be discarded; see the ZFS error above.` | The discard (`zfs receive -A`) that precedes a fresh send failed; the ZFS error text sits on the line above | Script aborts (exit 8); the token is kept — resolve what refused the discard, then run again |
 | `WARN: Resume token validation failed with unexpected error: ...` | The token probe failed with an unrecognized error | autoproceed aborts the token and retries; non-interactive runs skip the dataset; interactive runs get the [A]/[S]/[Q] menu |
 | `INFO: Options: [A] Abort resume token and retry (may trigger full copy) [S] Skip this dataset [Q] Quit` | Interactive menu for the resume-token error | A aborts the token and retries, S skips the dataset, Q exits 8 |
 | `INFO: Aborting resume token...` | The operator chose [A] | Token discarded, dataset retried fresh |
 | `WARN: Non-interactive mode — skipping ... (resume token error for ...)` / `WARN: No interactive input — skipping ... (resume token error)` | Token error and no interactive input | Dataset skipped, run continues |
 | `INFO: Remaining data to transfer: ....` | Human-readable size of the resumed receive | Informational; the resume transfer follows |
+| `WARN: Resume of ... refused; a receive is still running (pid ... (....): <command>).` | ZFS refused to start the resumed receive because another `zfs receive` still owns the destination, usually one an earlier run left behind; its pid, running time, and command line are named when the process is visible | The run waits for that receive; the dataset keeps its token |
+| `INFO: Waiting up to ...s for it to finish.` | The bounded wait for the running receive (`$resume_live_receive_wait_seconds`, default 120 seconds) | Informational; the dataset is looked at again when the receive ends |
+| `INFO: The receive on ... has ended; checking the dataset again.` | The receive ended inside the wait | The dataset is processed again: the transfer resumes, or follows the path its new state calls for |
+| `WARN: Skipping ...; a receive is still running (pid ... (....): <command>).` | The receive still owned the destination when the wait expired, or the dataset had already spent its two waits | Dataset set aside, run continues; the token stays for a later run |
+| `INFO: A later run resumes it from its token; stop the running receive first if it should not be running.` | Closing note for a dataset set aside: what the product does next, and what the operator can do about the receive | Informational; run the same profile again later to finish that dataset |
+| `WARN: Resume token cannot be received; see the ZFS error above.` | The resumed receive refused to start, and the ZFS error names a stale or corrupt token | The token is discarded (`zfs receive -A`) and the dataset restarted through the normal path |
+| `WARN: Aborting resume token and retrying...` | The discard that precedes that restart | Dataset retried fresh |
+| `FATAL: resume transfer for ... failed. RC=...` | The resumed transfer failed for another reason: it broke mid-stream, or ZFS gave a refusal the engine does not recognize | Script aborts (exit 8); the token is kept, so a re-run resumes |
 | `INFO: Approximately ... bytes to transfer.` | Per-step size plan, printed when the estimate exceeds the `pvthreshold` (default 300 MB), which also enables `pv` progress display | Informational; confirm the destination has room |
 | `INFO: Small transfer.` | The estimate is at or below `pvthreshold`, so `pv` is disabled for this step | Informational |
 | `VERB: Data to send is more than ... bytes. Making transfer of ... resumeable.` | The estimate exceeds the resumable threshold (default 50 GB), so the receive is upgraded to resumable (`zfs receive -s`) | Informational |
@@ -131,7 +141,8 @@ DEBUG:  VERB:  INFO:  WARN:  FATAL:  [none]
 | `WARN: Exact-generation manifest @... not found for ... — using the newest available (...)` | The manifest for the restored generation is missing (e.g. retention pruned it); an older generation's manifest applies instead | Informational; settings may lag the newest generation |
 | `INFO: zfsreplayprops completed.` | Standalone `zfsreplayprops` finished (individual failures are WARNs above) | Informational |
 | `INFO: Destination snapshot ... already exists.` / `INFO: Destination snapshot ... already exists. Skipping full copy of .....` | The target snapshot is already present and force mode is off — the dataset is up to date | Dataset skipped, run continues |
-| `INFO: Doing a full copy of ... to .....` | Full-copy mode entered (receive `-F` follows); press-enter prompt when autoproceed != 'Y' | Press Enter to proceed to destination preparation and the two-step transfer |
+| `INFO: Doing a full copy of ... to .....` | Full-copy mode entered (receive `-F` follows); press-enter prompt when autoproceed != 'Y' | Press Enter to proceed to destination preparation and the full transfer (two-step or single-stream, per `dointermediates`) |
+| `INFO: Full copy sends only ... (dointermediates=N).` | The full copy takes its single-stream form: one full stream of the target snapshot, with no base snapshot and no intermediate snapshots | Informational; it follows `INFO: Doing a full copy of ...` |
 | `INFO: Destination ... is a pool root; deleting snapshots only (pool cannot be destroyed).` | Destructive full-copy preparation targets a pool root, so it is scaled down to snapshot deletion | Informational; snapshots are deleted, the pool itself is kept |
 | `INFO: Dry-run: Would destroy destination dataset ... and all children` | Dry-run preview of destructive destination preparation | Informational; nothing destroyed |
 | `WARN: About to destroy destination dataset ... AND all of its child datasets and snapshots, ignoring holds, in preparation for a full transfer from ....` | Destructive preparation (dataset subtree wipe) is imminent; press-enter prompt when autoproceed != 'Y' | Press Enter to proceed, or interrupt to stop the run |
@@ -244,8 +255,17 @@ Executed by the GUI Migrate dialog's Whole pool scope, not for direct CLI use. O
 | `FATAL: zfs-migrate-send requires sourcefs, destfs, and snapname to be set.` | The wizard variables were not assigned | Script aborts (exit 8) |
 | `INFO: Found resume token for .... Preparing to resume transfer.` | The destination has a live token from a previous attempt | Informational; the token is validated next |
 | `WARN: Resume token is invalid or stale. Aborting resume token.` | The token probe matched a stale pattern | Token discarded; a fresh send follows |
+| `WARN: The partial receive on ... could not be discarded; see the ZFS error above.` | A discard (`zfs receive -A`) failed; the ZFS error text sits on the line above | The fresh send that follows decides the outcome: it completes, or the script exits 8 |
 | `WARN: Resume token validation failed with unexpected error: ...` | The probe failed with an unrecognized error | Token discarded and retried as a fresh send |
 | `VERB: datatosend=...` / `INFO: Remaining data to transfer: ....` | Size of the resumed transfer | Informational |
+| `WARN: Resume of ... refused; a receive is still running (pid ... (....): <command>).` | ZFS refused to start the resumed receive because another `zfs receive` still owns the destination; its pid, running time, and command line are named when the process is visible | The engine waits for that receive, at most twice |
+| `INFO: Waiting up to ...s for it to finish.` | The bounded wait for the running receive (`$resume_live_receive_wait_seconds`, default 120 seconds) | Informational; the resume is attempted again when the receive ends |
+| `INFO: The receive on ... has ended; checking again.` | The receive ended inside the wait | The resume is attempted again |
+| `FATAL: <operation> transfer not started; a receive is still running (pid ... (....): <command>) on ....` | The receive still owned the destination when the wait expired, or the engine had already waited twice; `<operation>` is the caller's re-run hint (`$restart_hint`, as in the `transfer interrupted` row below) | Script aborts (exit 8); the token is kept |
+| `FATAL: Re-run <operation> to resume from the receive resume token.` | The re-run hint that follows the line above | Re-run the named operation once the receive has ended |
+| `WARN: Resume token cannot be received; see the ZFS error above.` | The resumed receive refused to start, and the ZFS error names a stale or corrupt token | The token is discarded (`zfs receive -A`); the fresh send takes over |
+| `WARN: Aborting resume token and retrying...` | The discard that precedes the fresh send | The dataset is sent in full |
+| `FATAL: resume transfer for ... failed. RC=...` | The resumed transfer failed for another reason: it broke mid-stream, or ZFS gave a refusal the engine does not recognize | Script aborts (exit 8) after the `transfer interrupted` line; the token is kept |
 | `WARN: Size estimate dry-run of ... failed.` / `WARN: Unable to get stream size estimate of .....` | The `zfs send -n` size estimate failed; the transfer proceeds without a space check | Informational; verify destination space manually |
 | `INFO: Approximately ... bytes to transfer.` | Size plan for the fresh (full or catch-up) send | Informational |
 | `INFO: ... is a clone of ... — copying origin-free (plain full of the oldest snapshot, then -w -I incrementals).` | The source is a ZFS clone: a replication stream would let a receive onto a pool holding the origin link the destination straight back to it, so the engine copies with plain sends | Informational |
@@ -697,6 +717,7 @@ Releases holds matching tag patterns (used by the offsite release pipeline), or 
 | `WARN: zfshold requires a snapshot pattern ($3). Skipping.` | The snapshot-name pattern is missing | Skips (return 1); supply a pattern |
 | `WARN: Could not acquire write lock on ...; aborting.` | The subtree's write lock is unavailable | Aborts (return 1); resolve the lock |
 | `VERB: Hold <tag> already present on <snap>` | The tag is already held on that snapshot — normal when nested datasets are matched by both their own call and their parent subtree call | Treated as success; visible in the GUI log viewers when the level filter is `VERB` or `DEBUG` |
+| `VERB: No hold <tag> on <snap>: <counterpart snapshot> does not exist.` | A counterpart subtree was given and the other pool lacks this snapshot, so no receipt is claimed for it — the dataset was skipped or set aside by the run (its own lines say why) | Snapshot left unheld; visible in the GUI log viewers when the level filter is `VERB` or `DEBUG` |
 | `WARN: Could not apply hold <tag> to <snap>` | A hold failed for a reason other than the tag already being present | Return 1; check the pool and dataset state |
 
 ### [zfsholds](../commands-and-modules/commands.md#zfsholds)
@@ -2328,6 +2349,8 @@ GUI Datasets tab actions: snapshot, delete (with hold gate), holds, rollback, br
 | `INFO: Skipping ... (canmount=off)` | Gated skip — the dataset can never be mounted: excluded from the parent-mount plan as an ancestor, or skipped as a directly selected filesystem | That dataset skipped; other selected targets still handled; a directly selected filesystem is named in the refusal dialog |
 | `WARN: Error mounting ...: ...` | `zfs mount` / read-only `mount` returned non-zero | That mount batch aborted |
 | `WARN: cannot mount ...: ...` (ending with the lock error) | A dataset lock could not be acquired for the mount — commonly a backup, offsite transfer, or send/receive holding the pool or an ancestor | Mount aborted; a warning dialog names the blocking lock holder(s) |
+| `WARN: Cannot mount ...: ... is mounted beneath ...` / `... are mounted beneath ...; mounting it would cover it/them — use Repair Mount Order on the Dashboard` | The dataset, or an ancestor Mount would mount first, is not mounted while children are mounted beneath its mountpoint — mounting it would cover them | Mount aborted — before any lock or mount, or again once the locks are held; a warning dialog names the children and the Dashboard repair |
+| `WARN: Cannot mount ...: could not list the mounted filesystems beneath ... to show the mount would cover none` | The mount state could not be listed, so the mount cannot be shown to cover nothing | Mount aborted; a warning dialog says the check could not be made |
 | `VERB: Mounted ...` | Dataset mounted via `zfs mount` under a dataset lock | Continue |
 | `WARN: Error checking mount state for ...: ...` | The mounted/canmount property lookup raised while planning mounts | That snapshot's parent-mount offer/recovery skipped |
 | `WARN: Cannot mount ...: snapshots of ZFS volumes cannot be mounted` | The selected snapshot's parent is a zvol | That snapshot's mount aborted |
@@ -2359,7 +2382,7 @@ GUI Datasets tab actions: snapshot, delete (with hold gate), holds, rollback, br
 | `FATAL: ... looks mounted but its mountpoint stayed unreachable after lifting every mounted ancestor. Check its mountpoint and its parents' mount state, then retry.` | Every cover was lifted and the path still does not resolve | Check mountpoint properties and retry |
 | `FATAL: cannot unmount ...: none of its covering ancestors (...) has a mountpoint path that can be detached. Give the cover a path mountpoint or unmount it by hand, then retry.` | Every mounted ancestor that could cover the dataset has a non-path mountpoint (for example `legacy`), so none can be detached by path | Resolve the cover's mountpoint, then retry |
 | `WARN: Error checking mount state for ...: ...` | A property probe for an ancestor failed during unmount or repair planning | That ancestor is skipped / the plan is refused |
-| `INFO: Mount order is clean; nothing to repair` | The repair action found no unreachable mounts | No-op |
+| `INFO: Mount order is clean; nothing to repair` | The repair action found no mount-order findings — no unreachable mount, no dataset left unmounted over mounted children | No-op |
 | `INFO: Mount-order repair cancelled` | The approval dialog was declined | Nothing changed |
 | `INFO: Set canmount=on on ... (was noauto) so boot mounts it before its children` | The repair applied a canmount correction that keeps the correct order across reboots | Informational; boot behavior change was approved in the dialog |
 | `FATAL: Mount-order repair aborted: ... is busy. Close what is using it and retry.` | The pre-repair busy gate found holders on a dataset to be unmounted (a dialog lists them) | Nothing was changed; close the users and retry |
@@ -2393,7 +2416,9 @@ GUI Disks tab (disk inventory).
 | `WARN: Error refreshing disk inventory: ...` | The background inventory cache load raised | Refresh aborted; the page keeps prior data |
 | `WARN: enclosure discovery failed: ...` | The enclosure scan attached to the inventory cache raised | Fail open — disks keep no enclosure tags and the Enclosures section empties until the next refresh |
 | `VERB: Disks refreshed` | Manual Refresh invalidated the cache and reloaded the page | Informational |
-| `VERB: enclosure ... max I/O rate set to ...` | The Set Max I/O Rate dialog saved a name/cap for an enclosure (`unlimited` when blank) | Config persisted; the Disks tab repopulates |
+| `VERB: enclosure ... max I/O rate set to ...` | The Set Max I/O Rate dialog or an in-place Max I/O Rate edit saved an enclosure's rate (`unlimited` when blank); the enclosure is named by its display name | Config persisted; the Disks tab repopulates |
+| `VERB: enclosure ... named '...'` | A Name cell edited in place saved an enclosure name; the enclosure is named by its `kind location` | Config persisted; the cell updates and the Disks tab repopulates |
+| `VERB: enclosure ... name cleared` | A Name cell edited in place was saved blank; the enclosure (named by its `kind location`) shows its generated name again | Config persisted; the cell updates and the Disks tab repopulates |
 
 ### [disk_repository](../commands-and-modules/python-modules.md#disk_repositorypy)
 
@@ -2998,6 +3023,8 @@ Headless runner for scheduled profiles (cron): loads a profile JSON, builds its 
 | `INFO: Pull steps disabled by user; skipping` | The pull-steps config is off | All rsync pull steps skipped |
 | `WARN: Skipping ... -> ...: ... is not mounted` / `... is not accessible` | Safety gate — a mount source for a pull or keys step is unusable | That step skipped |
 | `WARN: Skipping ... -> ...: dataset ... covers ... but is not mounted; ...` | Safety gate — the rsync destination sits under a ZFS dataset that exists but is not mounted | That step skipped; fix the mount, otherwise the run finishes rc=11 |
+| `WARN: Skipping ... -> ...: dataset ... is not mounted while ... is mounted beneath ... — mounting it would cover it; use Repair Mount Order on the Dashboard before writing to ...` | Safety gate — a dataset on the rsync destination path is not mounted while its children are mounted beneath it; mounting it by hand would cover them | That step skipped; run Repair Mount Order on the Dashboard, otherwise the run finishes rc=11 |
+| `WARN: Skipping ... -> ...: dataset ... is not mounted while ... is mounted beneath ... — mounting it would cover it; its canmount could not be read; check it with zfs get canmount ... before writing to ...` | The same safety gate for a dataset whose `canmount` property could not be read, so the run cannot tell whether the Dashboard repair applies | That step skipped; check the named property by hand and repair the mount order, otherwise the run finishes rc=11 |
 | `WARN: Skipping ... -> ...: dataset ... reports itself mounted at ... but the path is unreachable — it is shadowed ...` | Safety gate — the destination's mount chain is shadowed (a later mount over an ancestor, e.g. a pool root mounted after its children) | That step skipped; restore the mount order, otherwise the run finishes rc=11 |
 | `WARN: Skipping ... -> ...: could not verify the destination mount chain: ...` | Safety gate — the `zfs list` probe for the destination failed | That step skipped; the destination is not written unverified |
 | `INFO: Created destination directory ...` | The validated destination parent for an rsync step was missing and was created below the deepest dataset mountpoint | Informational |
@@ -3067,6 +3094,7 @@ Workload-profile dialogs: Rewrite Data (zfs rewrite restripe) and Apply Profile,
 | Message prefix | Meaning | Response |
 | -------------- | ------- | -------- |
 | `FATAL: could not mount ... to rewrite data` | The temporary mount for `zfs rewrite` failed (bash-embedded) | Script exits 1; the Rewrite Data step fails |
+| `FATAL: could not mount ... to rewrite data: mounted beneath it: ... — mounting it would cover them; use Repair Mount Order on the Dashboard` / `FATAL: could not mount ... to rewrite data: could not list mounted filesystems` | The script's own check at mount time found datasets mounted beneath the mountpoint, or could not list the mount state (bash-embedded) | Script exits 1; the Rewrite Data step fails |
 | `WARN: could not unmount ... after rewrite` | The temporary mount could not be restored to unmounted (bash-embedded) | Rewrite rc still reported; dataset stays mounted |
 | `INFO: Rewrite Data: file list for ... → ...` (bash-embedded) | Names the log that receives this dataset's rewritten-file list, just before the rewrite starts | Open the named log (Logs tab → Miscellaneous → `rewrite`) to see the files |
 | `WARN: Rewrite Data: cannot write the file-list log ...` (bash-embedded) | The header block could not be appended to the Rewrite Data log (unwritable path or directory) | The rewrite still runs and its count and summary are unaffected; the file list may be missing from the log |
@@ -3080,6 +3108,8 @@ Workload-profile dialogs: Rewrite Data (zfs rewrite restripe) and Apply Profile,
 | `WARN: Dataset runner not available` / `WARN: cannot rewrite data on ...: ...` / `WARN: cannot apply profile to ...: ...` | Runner tracker missing (defensive) / a write lock on a selected dataset is held by another operation (the message names the holder) | Action aborted |
 | `WARN: Could not read properties for ...: ...` | The mountpoint/apply property query failed (plain-language explanation appended) | Rewrite preflight aborted / that dataset skipped in Apply |
 | `WARN: Cannot rewrite data for ...: mountpoint is '...'` | Mountpoint none/legacy/- cannot be rewritten via path | Aborted |
+| `WARN: Cannot rewrite data for ...: ... is mounted beneath ...` / `... are mounted beneath ...; mounting it for the rewrite would cover it/them — use Repair Mount Order on the Dashboard` | The dataset is not mounted while children are mounted beneath its mountpoint; the script would have to mount it over them | Aborted before the confirmation dialog |
+| `WARN: Cannot rewrite data for ...: could not list the mounted filesystems beneath ... to show a temporary mount would cover none` | The mount state could not be listed | Aborted before the confirmation dialog |
 | `WARN: Rewrite Data requires the physical_rewrite pool feature on ... (zpool set feature@physical_rewrite=enabled ...)` | Per-pool feature-flag gate | Aborted; enable the feature to proceed |
 | `INFO: Rewrite Data cancelled for ...` | The step was cancelled after the Yes/No confirm | Skipped; locks released; refresh |
 | `WARN: Rewrite Data failed for ... (rc=...)` | A rewrite step exited non-zero | Operation aborted; locks released |

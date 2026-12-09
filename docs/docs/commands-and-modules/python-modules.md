@@ -330,12 +330,17 @@ and tests easy to mock.
 | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `get_default_repository()`               | Returns a module-level default `ZfsRepository` instance                                                                                                |
 | `is_dataset_encrypted(path)`             | Return `True` if *path* resides on an encrypted ZFS dataset                                                                                            |
-| `validate_dest_mount_chain(dest)`        | Validate that *dest* is reachable through its ZFS mount chain: every covering dataset `mounted=yes` and its path a real mountpoint; refuses unmounted, shadowed, and unverifiable destinations |
+| `validate_dest_mount_chain(dest)`         | Validate that *dest* is reachable through its ZFS mount chain: every covering dataset `mounted=yes` and its path a real mountpoint; refuses unmounted, shadowed, and unverifiable destinations. A dataset ZFS can mount that is left unmounted while its children are mounted is named with a pointer at **Repair Mount Order** instead of "mount it". When its `canmount` cannot be read, the message says so and names the `zfs get canmount` check instead |
 | `pool_covering_path(path)`               | Pool of the deepest mounted ZFS filesystem on a local path — the pool an rsync endpoint's files land on, fed to the rate resolver; `None` off ZFS or when the mount state cannot be listed |
-| `find_unreachable_mounts()`              | Mounted filesystems whose mountpoint path is unreachable (shadowed or orphaned), cause-agnostic; `[]` when mount state cannot be queried                |
+| `find_unreachable_mounts(rows=None)`      | Mounted filesystems whose mountpoint path is unreachable (shadowed or orphaned), cause-agnostic; rows carry `kind="unreachable"`; `[]` when mount state cannot be queried |
+| `find_unmounted_parents(rows=None)`       | Datasets ZFS can mount that are not mounted while reachable mounted datasets sit beneath their mountpoint; rows carry `kind="unmounted_parent"` and `children`; `[]` when mount state cannot be queried |
+| `find_mount_order_problems(rows=None)`    | Every mount-order finding from one listing: `find_unreachable_mounts` rows, then `find_unmounted_parents` rows — what the Dashboard, the Datasets banner, and the repair plan read |
 | `mountpoint_unreachable(mountpoint)`     | `True` when the path is missing or not a real mountpoint — the shadowed/orphaned test shared by the detector, the mount-chain check, Unmount, and the repair |
 | `mounts_stacked_on(mountpoint)`          | `StackedMount` rows (mountpoint, fstype, source) attached on top of the topmost mount at *mountpoint*, read from `/proc/self/mountinfo` — what keeps a cover from detaching; `None` when the table cannot be read |
-| `mount_order_property_fixes(rows)`       | `canmount=on` corrections for `noauto` ancestors of erroneous mounts, so boot mounts parents before children                                            |
+| `mount_order_property_fixes(rows)`        | `canmount=on` corrections for `noauto` ancestors of findings and for an unmounted parent itself, so boot mounts parents before children              |
+| `mounted_beneath(mountpoint, rows=None, reachable_only=False)` | Mounted filesystems beneath *mountpoint* as `(name, mountpoint)` pairs, shallowest first; `reachable_only` drops unreachable mounts; `None` when mount state cannot be listed — the guard behind Mount, Rewrite Data, and the mount-chain check |
+| `lies_beneath(path, mountpoint)`          | `True` when *path* sits strictly beneath *mountpoint*; nothing lies beneath `/`                                                                      |
+| `describe_mounted_children(children)`     | `ChildrenText(subject, pronoun)` naming at most three children for a message ("tank/a and tank/b are", "it"/"them")                                  |
 | `zvol_device_path(dataset)`              | Return the `/dev/zvol/…` block-device path for a ZFS volume                                                                                            |
 | `get_property(dataset, prop)`            | Value of a single ZFS property                                                                                                                         |
 | `get_properties(dataset, props)`         | Values for a list of ZFS properties; missing properties return `"-"`                                                                                   |
@@ -1386,7 +1391,8 @@ parsers (`_parse_selftest_progress`, `_parse_test_minutes`,
 ### `disks_page.py`
 
 The **Disks** tab UI: the disk inventory TreeView, the Enclosures section
-(enclosure rows plus the Set Max I/O Rate dialog), pool selector, and vdev
+(enclosure rows whose Name and Max I/O Rate cells edit in place, plus the
+Set Max I/O Rate dialog), pool selector, and vdev
 topology TreeView. Slow block-device and ZFS calls are cached in a background
 loader following the `ImportablePoolCache` pattern; the same cache attaches
 enclosure membership (from `enclosure_inventory`) to each disk and carries the
@@ -1407,6 +1413,8 @@ discovered enclosure list.
 | `refresh_disks_page(app)`                       | Repopulate disk inventory, enclosures, and topology stores           |
 | `on_disks_refresh(app)`                         | Invalidate cache and refresh the page                                |
 | `on_disks_set_enclosure_rate(app)`              | Set Max I/O Rate… — name and rate cap dialog for the selected enclosure |
+| `_on_enclosure_editing_started` / `_on_enclosure_edited` / `_on_enclosure_editing_canceled` | In-place edit of a Name or Max I/O Rate cell: the editor opens with the saved value, a commit saves a changed value (a refused rate raises the error dialog and saves nothing; an unchanged value leaves the configuration as it was, so an enclosure without an entry gets none), and the edit's end releases the table rebuild that waited for it |
+| `_repopulate_enclosures(app)`                   | Refill the Enclosures table from the inventory cache and config; defers while an edit is open and restores selection and keyboard cursor |
 | `enclosure_display_name(enclosure, name)`       | User-assigned enclosure name or `kind location` fallback             |
 | `update_disks_button_sensitivity(app)`          | Enable/disable action buttons based on host role, runner state, and selection |
 
@@ -1418,7 +1426,7 @@ discovered enclosure list.
 | `enclosure_inventory` | `EnclosureInfo`, `EnclosureInventory` (membership attach, display) |
 | `feature_config`     | `get_enclosures_config`, `save_enclosures_config`              |
 | `zfs_repository`     | `ZfsRepository`, `TopologyNode`, `valid_rate_limit`            |
-| `gui_helpers`        | `bold_label`, `configure_treeview_column`, `create_dialog`, `setup_row_scroll` |
+| `gui_helpers`        | `bold_label`, `configure_treeview_column`, `create_dialog`, `setup_row_scroll`, `handle_editing_key_press` (Tab / Shift+Tab across the editable cells), `show_error` |
 | `logging_config`     | `log_msg`                                                      |
 
 ---
@@ -1440,8 +1448,8 @@ under the dataset runner.
 | `show_apply_profile_dialog(app, datasets, pool_has_special)`                 | Preview and confirm applying a workload profile; the picker lists only profiles applicable to the dataset's type            |
 | `on_apply_profile(app, datasets, profile, refresh)`                          | Run the `zfs set` steps for the chosen profile (requires the dialog to have been confirmed) |
 | `show_manage_profiles_dialog(app)` / `show_profile_editor_dialog(app, name)` | Workload profile manager and add/edit dialog                                                |
-| `on_rewrite_data(app, datasets, refresh)`                                    | Run `zfs rewrite -P -r -x -v` on filesystem datasets, one write lock each                   |
-| `_build_rewrite_command(ds_name, mountpoint, capture_path, results_path, rewrite_log)` | Bash script for one rewrite: mount-if-needed, rewrite with the `-v` file list appended to the Rewrite Data log and counted, restore prior mount state |
+| `on_rewrite_data(app, datasets, refresh)`                                    | Run `zfs rewrite -P -r -x -v` on filesystem datasets, one write lock each. Refuses a dataset that is not mounted while its children are mounted beneath it |
+| `_build_rewrite_command(ds_name, mountpoint, capture_path, results_path, rewrite_log)` | Bash script for one rewrite: mount-if-needed, rewrite with the `-v` file list appended to the Rewrite Data log and counted, restore prior mount state. Refuses to mount over children mounted beneath the mountpoint (FATAL, exit 1) |
 | `_topology_has_special_vdev(topology)`                                       | Whether a pool topology tree contains a special vdev                                        |
 
 **Called modules / imported helpers:**
@@ -1794,7 +1802,7 @@ Rewrite Data, and the workload profile manager — plus Sever Clone, which runs
 | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
 | `create_datasets_page()`         | Build the Datasets tab widget                                                                                            |
 | `refresh_datasets_page()`        | Refresh the tree, preserving expansion state; re-evaluates the mount-order warning banner                                |
-| `_update_ds_mount_order_warning()` | Show/hide the banner that reports unreachable mounts and points at the Dashboard repair (runs `find_unreachable_mounts`) |
+| `_update_ds_mount_order_warning()` | Show/hide the banner that reports mount-order findings — unreachable mounts and unmounted parents — and points at the Dashboard repair (runs `find_mount_order_problems`) |
 | `update_mounted_states()`        | Refresh only the mounted flag/color of visible rows after a mount or unmount                                             |
 | `expand_selected_datasets()`     | Expand selected rows recursively                                                                                         |
 | `update_ds_button_sensitivity()` | Enable/disable action buttons                                                                                            |
@@ -1812,7 +1820,7 @@ Rewrite Data, and the workload profile manager — plus Sever Clone, which runs
 | `workload_profiles` | Profile matching against live properties                             |
 | `feature_config`    | Workload profile store                                               |
 | `logging_config`    | `log_msg`                                                            |
-| `zfs_repository`    | `zvol_device_path` for volume rows; `find_unreachable_mounts` for the mount-order warning banner |
+| `zfs_repository`       | `zvol_device_path` for volume rows; `find_mount_order_problems` for the mount-order warning banner |
 | `command_builders` | `BashStep` for the sever-vm-clone runner step                        |
 | `path_utils`       | Resolve the sibling `sever-vm-clone` script                          |
 
@@ -1847,6 +1855,7 @@ refresh does not flood the peer's system journal with login noise.
 | `_probe_remote_host()`                     | One batched SSH round-trip per remote host; delimited sections feed the per-fact parsers                                    |
 | `_get_pool_health()`                       | Query `zpool list` via `ZfsRepository`                                                                                     |
 | `_get_warnings()`                          | Compile warning strings from all sources                                                                                   |
+| `_mount_order_warning(row)`                 | One Warnings line for a mount-order finding: an unreachable mount, or a dataset not mounted while its children are (the children are named) |
 | `_format_disk_wear_warnings()`             | Warning strings for SSD/NVMe disks at/above `DISK_WEAR_WARNING_THRESHOLD` (80%)                                            |
 | `_get_disk_wear_warnings()`                | Wear warnings from `disk_repository.disk_inventory()`, TTL-cached 300 s so the 30 s refresh never re-runs a smartctl sweep |
 | `_get_peer_host()` / `_get_host_version()` | Two-node peer version check                                                                                                |
@@ -2658,7 +2667,7 @@ devices.
 | `on_datasets_rollback()`                                     | Rollback a dataset to a selected snapshot |
 | `on_datasets_browse()`                                       | Open the selected filesystem or snapshot in the default file manager; refuses with a warning when the target is not mounted (or the snapshot's parent is not) or the mountpoint path is unreachable despite `mounted=yes` (orphaned/shadowed mount — the warning points at the Dashboard's Repair Mount Order) |
 | `on_datasets_show_big_stuff()`                               | Run `zfsshowbigstuff` on the selected pool and log the output |
-| `on_datasets_mount()`                                        | Mount selected filesystems/snapshots/volume loop devices (and volume partitions); unmounted ancestors are mounted first (root-first), skipping `canmount=off` ancestors; directly selected `canmount=off` filesystems are skipped the same way; for snapshots whose parent is unmounted, a dialog offers to mount the parent datasets root-first before the snapshots |
+| `on_datasets_mount()`                                        | Mount selected filesystems/snapshots/volume loop devices (and volume partitions); unmounted ancestors are mounted first (root-first), skipping `canmount=off` ancestors; directly selected `canmount=off` filesystems are skipped the same way; for snapshots whose parent is unmounted, a dialog offers to mount the parent datasets root-first before the snapshots. A target, or an ancestor it would mount, that has reachable mounted children beneath it is refused — the reason names them and points at the Dashboard repair; the check runs before any lock or mount and again once the locks are held, so a child mounted while the locks were waited for is still caught |
 | `on_datasets_unmount()`                                      | Unmount selected filesystems/snapshots/volume loop devices (and volume partitions); mounted children are unmounted first (deepest-first), with automatic recovery of unreachable mounts (remount unmounted parents for orphaned mounts; lift covering ancestors and remount them afterwards for shadowed mounts) |
 | `run_mount_repair(app, scope=None)`                          | Plan a mount-order repair, confirm it with the operator, and execute it with verification; tri-state return (`None` clean, `False` cancelled/failed, `True` success). Called by the Dashboard's **Repair Mount Order** action (whole-system scope) |
 
@@ -2670,7 +2679,7 @@ devices.
 | `datasets_page`    | Refresh tree and button sensitivity     |
 | `command_builders` | `BashStep` for destructive operations   |
 | `zfs_lock_manager` | Pre-flight lock checks and direct locks |
-| `zfs_repository`   | `find_unreachable_mounts`, `mount_order_property_fixes` for mount-order detection and repair planning |
+| `zfs_repository`      | `find_mount_order_problems`, `mount_order_property_fixes`, `mounted_beneath`, `describe_mounted_children`, `lies_beneath` for mount-order detection, the mount guard, and repair planning |
 | `backup_config`    | `log_msg`                               |
 
 **Data structures consumed / produced:**

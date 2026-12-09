@@ -15,7 +15,7 @@ import threading
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import path_utils
 from logging_config import log_msg
@@ -114,7 +114,13 @@ def validate_dest_mount_chain(dest):
     ``mounted=yes`` while a later mount over an ancestor (e.g. a pool root
     with ``canmount=noauto`` mounted after its children) makes its path
     unreachable, which would otherwise send backups into the covering
-    filesystem or fail with a bare rsync mkdir error.
+    filesystem or fail with a bare rsync mkdir error. A dataset on the path
+    that is not mounted while children are mounted beneath it gets a
+    message pointing at Repair Mount Order instead of "mount it": mounting
+    it would be what covers the children. That message names a repair the
+    Dashboard offers only for a dataset ZFS can mount; one with
+    ``canmount=off`` keeps the plain refusal, and one whose ``canmount``
+    cannot be read is refused without asking for the mount.
 
     Returns a tuple ``(ok, message, base_mountpoint)``. When *ok* is False,
     *message* names the offending dataset and the reason. *base_mountpoint*
@@ -134,6 +140,32 @@ def validate_dest_mount_chain(dest):
 
     for name, mountpoint, mounted in chain:
         if mounted != "yes":
+            # Children already mounted beneath it rule out mounting it here:
+            # the mount would cover them (see find_unmounted_parents). The
+            # Dashboard repairs that only for a dataset ZFS can mount, so
+            # the pointer is given only then. "" is a canmount that could not
+            # be read: whether ZFS can mount the dataset is then unknown, so
+            # the message says what was seen and what to check — never "mount
+            # it".
+            children = mounted_beneath(mountpoint, rows=rows, reachable_only=True)
+            canmount = _zfs_get_property(name, "canmount") if children else None
+            if canmount not in (None, "off"):
+                described = describe_mounted_children(children)
+                message = (
+                    f"dataset {name} is not mounted while {described.subject} "
+                    f"mounted beneath {mountpoint} — mounting it would cover "
+                    f"{described.pronoun}; "
+                )
+                if canmount == "":
+                    message += (
+                        f"its canmount could not be read; check it with "
+                        f"zfs get canmount {name} before writing to {abs_path}"
+                    )
+                else:
+                    message += (
+                        f"use Repair Mount Order on the Dashboard before writing to {abs_path}"
+                    )
+                return False, message, None
             return (
                 False,
                 (
@@ -193,18 +225,20 @@ def pool_covering_path(path):
     return None
 
 
-def find_unreachable_mounts():
+def find_unreachable_mounts(rows=None):
     """Return mounted filesystems whose mountpoint path is unreachable.
 
-    Each row is a dict with ``name`` and ``mountpoint``. A dataset that the
-    kernel lists as mounted while its mountpoint path is missing or not an
-    actual mountpoint is erroneous regardless of cause (a later mount over
-    an ancestor — a shadowed mount — or an unmounted parent — an orphan):
-    data written through the path lands in the wrong filesystem, and
-    ``zfs unmount`` cannot address it by path. Returns [] when the mount
-    state cannot be queried.
+    Each row is a dict with ``name``, ``mountpoint``, and ``kind``
+    ("unreachable"). A dataset that the kernel lists as mounted while its
+    mountpoint path is missing or not an actual mountpoint is erroneous
+    regardless of cause (a later mount over an ancestor — a shadowed mount
+    — or an unmounted parent — an orphan): data written through the path
+    lands in the wrong filesystem, and ``zfs unmount`` cannot address it by
+    path. Returns [] when the mount state cannot be queried. *rows* reuses
+    a listing from ``_list_fs_mount_state()``.
     """
-    rows = _list_fs_mount_state()
+    if rows is None:
+        rows = _list_fs_mount_state()
     if rows is None:
         return []
     unreachable = []
@@ -212,8 +246,134 @@ def find_unreachable_mounts():
         if mounted != "yes":
             continue
         if mountpoint_unreachable(mountpoint):
-            unreachable.append({"name": name, "mountpoint": mountpoint})
+            unreachable.append({"name": name, "mountpoint": mountpoint, "kind": "unreachable"})
     return unreachable
+
+
+def lies_beneath(path, mountpoint):
+    """Return True when *path* sits strictly beneath *mountpoint*.
+
+    Both are normalized mountpoints (no trailing slash). Nothing lies
+    beneath ``/``: every mount does by name only, and the repair must never
+    treat the root filesystem as a parent to reorder.
+    """
+    if mountpoint == "/":
+        return False
+    return path.startswith(mountpoint + "/")
+
+
+def mounted_beneath(mountpoint, rows=None, reachable_only=False):
+    """Return the mounted filesystems beneath *mountpoint*.
+
+    Each entry is a ``(name, mountpoint)`` pair, shallowest path first.
+    With *reachable_only*, a mounted filesystem whose path is not a real
+    mountpoint is left out: it is already an unreachable mount, and
+    remounting the dataset above it is that mount's recovery rather than a
+    hazard. Returns None when the mount state cannot be queried — a caller
+    about to mount *mountpoint* must refuse on None, since the mount would
+    cover everything mounted beneath it. *rows* reuses a listing from
+    ``_list_fs_mount_state()``.
+    """
+    if rows is None:
+        rows = _list_fs_mount_state()
+    if rows is None:
+        return None
+    target = mountpoint.rstrip("/") or "/"
+    beneath = [
+        (name, child_point)
+        for name, child_point, mounted in rows
+        if mounted == "yes" and lies_beneath(child_point, target)
+    ]
+    if reachable_only:
+        # A second pass: the reachability test touches the filesystem, so it
+        # runs on the candidates only, never on every mounted filesystem.
+        beneath = [
+            (name, child_point)
+            for name, child_point in beneath
+            if not mountpoint_unreachable(child_point)
+        ]
+    beneath.sort(key=lambda entry: (entry[1].count("/"), entry[0]))
+    return beneath
+
+
+class ChildrenText(NamedTuple):
+    """How a message names the children mounted beneath a dataset."""
+
+    subject: str  # "tank/a is" or "tank/a, tank/b and 2 more are"
+    pronoun: str  # "it" or "them"
+
+
+def describe_mounted_children(children):
+    """Return the ``ChildrenText`` naming *children* for a message.
+
+    *children* holds finding rows (dicts with ``name``) or the
+    ``(name, mountpoint)`` pairs ``mounted_beneath`` returns. At most three
+    are named; the rest fold into a count.
+    """
+    names = [child["name"] if isinstance(child, dict) else child[0] for child in children]
+    if len(names) == 1:
+        return ChildrenText(f"{names[0]} is", "it")
+    if len(names) > 3:
+        return ChildrenText(f"{', '.join(names[:3])} and {len(names) - 3} more are", "them")
+    return ChildrenText(f"{', '.join(names[:-1])} and {names[-1]} are", "them")
+
+
+def find_unmounted_parents(rows=None):
+    """Return datasets that are not mounted while children are mounted beneath them.
+
+    A dataset ZFS can mount (``canmount`` is not ``off``) that is not
+    mounted, yet has a reachable mounted dataset beneath its mountpoint,
+    sits below its children: they were mounted onto a directory of the
+    filesystem above it, as happens at boot under a pool root with
+    ``canmount=noauto``. Nothing is out of reach yet, but mounting the
+    dataset covers every child beneath it — the shadowed-mount fault — so
+    the Dashboard reports it and Repair Mount Order mounts it first.
+
+    Each row is a dict with ``name``, ``mountpoint``, ``kind``
+    ("unmounted_parent"), and ``children`` (the reachable mounted datasets
+    beneath it, as ``name``/``mountpoint`` dicts). A mounted child that is
+    itself unreachable is not a reason: ``find_unreachable_mounts`` already
+    reports it, and remounting the dataset above it is its recovery.
+    Returns [] when the mount state cannot be queried. *rows* reuses a
+    listing from ``_list_fs_mount_state()``.
+    """
+    if rows is None:
+        rows = _list_fs_mount_state()
+    if rows is None:
+        return []
+    found = []
+    for name, mountpoint, mounted in rows:
+        if mounted == "yes":
+            continue
+        children = mounted_beneath(mountpoint, rows=rows, reachable_only=True)
+        if not children:
+            continue
+        # "" is a failed read: mountability unverified, so not a finding.
+        if _zfs_get_property(name, "canmount") in ("off", ""):
+            continue
+        found.append(
+            {
+                "name": name,
+                "mountpoint": mountpoint,
+                "kind": "unmounted_parent",
+                "children": [{"name": child, "mountpoint": point} for child, point in children],
+            }
+        )
+    return found
+
+
+def find_mount_order_problems(rows=None):
+    """Return every mount-order finding: unreachable mounts, then unmounted parents.
+
+    One listing feeds both detectors. *rows* reuses a listing from
+    ``_list_fs_mount_state()``. A listing that fails is answered here once,
+    as no finding — the detectors would otherwise each ask for it again.
+    """
+    if rows is None:
+        rows = _list_fs_mount_state()
+    if rows is None:
+        return []
+    return find_unreachable_mounts(rows=rows) + find_unmounted_parents(rows=rows)
 
 
 def mountpoint_unreachable(mountpoint):
@@ -298,16 +458,18 @@ def mounts_stacked_on(mountpoint, mountinfo_path="/proc/self/mountinfo"):
 def mount_order_property_fixes(rows):
     """Return canmount fixes that make correct mount order survive reboots.
 
-    For every erroneous mount in *rows* (as returned by
-    ``find_unreachable_mounts``), any ancestor dataset with
+    For every finding in *rows* (as returned by
+    ``find_mount_order_problems``), any ancestor dataset with
     ``canmount=noauto`` is returned as a fix setting ``canmount=on``. The
     boot-time ``zfs mount -a`` mounts in parent-first order only when
     parents auto-mount, so a noauto ancestor with auto-mounting children is
-    what allows shadowing to recur at every boot. An ancestor of an
-    erroneous row by definition has a mounted (hence mountable) descendant,
-    so the noauto value is erroneous for it. Leaf datasets with noauto are
-    never returned — they cannot be ancestors and mounting them on demand
-    is a legitimate choice that does not endanger ordering.
+    what allows shadowing to recur at every boot. An ancestor of a finding
+    by definition has a mounted (hence mountable) descendant, so the noauto
+    value is erroneous for it. An unmounted parent is itself among the
+    datasets the repair mounts, so its own noauto is a fix too. Leaf
+    datasets with noauto are never returned — they cannot be ancestors and
+    mounting them on demand is a legitimate choice that does not endanger
+    ordering.
 
     Returns a list of dicts: ``dataset``, ``property`` ("canmount"),
     ``value`` ("on"), ``was`` (the previous value). Duplicates across rows
@@ -322,9 +484,10 @@ def mount_order_property_fixes(rows):
     seen = set()
     for row in rows:
         mountpoint = row["mountpoint"].rstrip("/") or "/"
-        for name, mp, _mounted in all_rows:
-            if mp == mountpoint or not mountpoint.startswith(mp + "/"):
-                continue  # not a strict-prefix ancestor of the erroneous mount
+        names = [name for name, mp, _mounted in all_rows if lies_beneath(mountpoint, mp)]
+        if row.get("kind") == "unmounted_parent":
+            names.append(row["name"])
+        for name in names:
             if name in seen:
                 continue
             value = _zfs_get_property(name, "canmount")

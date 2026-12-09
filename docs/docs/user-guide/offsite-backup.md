@@ -118,9 +118,44 @@ sudo ./zfssendoffsite "dryrun='Y'"
 ```
 
 In dry-run mode, the script logs what it would send but does not create
-snapshots or transfer data. The Python/profile layer skips hold application when
-dry-run is enabled; the bash `zfssendoffsite` script does **not** check dry-run
-before applying holds to existing snapshots.
+snapshots, transfer data, or apply holds. The Python/profile layer and the
+bash `zfssendoffsite` script both skip the holds in a dry run.
+
+## Interrupted Transfers
+
+A large offsite step can be interrupted: a cancelled run, a lost connection,
+or a destination pool that filled up. ZFS keeps what it received and records a
+resume token on the destination dataset. The next run reads that token and
+continues the transfer from where it stopped, instead of sending the whole
+dataset again.
+
+Sometimes the next run finds that an earlier receive is **still running** on
+that dataset, for example a receive that a cancelled run left behind. ZFS
+refuses to start a second receive on the same dataset, and the session log
+shows:
+
+```
+WARN: Resume of <dataset> refused; a receive is still running (pid 1234 (2h18m): zfs receive -s -u <dataset>).
+INFO: Waiting up to 120s for it to finish.
+```
+
+The warning names the receive's process, its running time, and its command
+line, so a receive that should not be running can be recognized and stopped.
+
+What happens next:
+
+- The run waits up to two minutes for the earlier receive to end. When it ends
+  in time, the dataset is processed again and the transfer resumes.
+- When the receive is still running after the wait, the log shows
+  `WARN: Skipping <dataset>; a receive is still running`. The run goes on with
+  the remaining datasets and steps, and the next run resumes that dataset from
+  its token.
+- A dataset is never discarded while a receive is running on it, so no
+  received data is lost.
+
+A skipped dataset keeps its source snapshot, but the offsite pool has no
+matching snapshot yet. Run the offsite backup again once the earlier receive
+has ended, and the dataset finishes.
 
 ## Pause Scrubs During Send/Receive
 
@@ -157,6 +192,10 @@ the same source dataset that carries the hold tag `offsite-<counterpart_pool>`.
 If such a snapshot exists, the counterpart received it too, so the current
 snapshot is safe to delete. If no such hold exists, deletion is blocked until
 the offsite pool comes back online.
+
+A hold is applied only when both pools have the snapshot. A dataset that a
+run skipped or [set aside](#interrupted-transfers) keeps its source snapshot
+but gets no hold, so the receipt never claims a copy that is missing.
 
 For the full algorithm, see the
 [`zfscheckagainst` module reference](../commands-and-modules/modules.md#zfscheckagainst).

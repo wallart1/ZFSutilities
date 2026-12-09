@@ -136,6 +136,52 @@ test_summary_ends_when_a_suite_left_a_mocked_read_behind() {
     fi
 }
 
+test_summary_fails_a_started_test_that_never_finished() {
+    test_start "a started test that reaches no verdict fails the suite"
+    # A test function abandoned between test_start and its end — a stray
+    # return, an exit path in a helper, an expansion error — used to drop
+    # out of both tallies, and the suite passed with one test fewer.
+    local out rc pid
+    out=$(_child_suite '
+        test_abandoned() { test_start "never ends"; return 0; }
+        test_after() { test_start "after"; test_pass; }
+        test_abandoned
+        test_after
+        test_summary
+    ')
+    rc=$?
+    pid=$(sed -n 's/^PID=//p' <<<"$out")
+    rm -f "/tmp/zfsutilities-test-${pid}.log"
+    if [[ $rc -ne 0 && "$out" == *"Started but never finished: test_abandoned"* \
+        && "$out" != *"Started but never finished: test_after"* \
+        && "$out" == *"Some tests failed."* ]]; then
+        test_pass
+    else
+        test_fail "Expected the abandoned test to fail the summary, got rc=$rc: $out"
+    fi
+}
+
+test_summary_fails_when_the_last_test_never_finished() {
+    test_start "the last test abandoned without a verdict fails the suite too"
+    local out rc pid
+    out=$(_child_suite '
+        test_ok() { test_start "ok"; test_pass; }
+        test_last() { test_start "last"; return 0; }
+        test_ok
+        test_last
+        test_summary
+    ')
+    rc=$?
+    pid=$(sed -n 's/^PID=//p' <<<"$out")
+    rm -f "/tmp/zfsutilities-test-${pid}.log"
+    if [[ $rc -ne 0 && "$out" == *"Started but never finished: test_last"* \
+        && "$out" != *"Started but never finished: test_ok"* ]]; then
+        test_pass
+    else
+        test_fail "Expected the abandoned last test to fail the summary, got rc=$rc: $out"
+    fi
+}
+
 test_suite_exit_status_preserved_through_cleanup() {
     test_start "suite exit status survives the EXIT cleanup trap"
     local out rc pid
@@ -316,6 +362,8 @@ test_green_suite_removes_its_tmp_artifacts
 test_failed_suite_retains_log_but_removes_state_dir
 test_summary_fails_a_defined_test_that_never_ran
 test_summary_ends_when_a_suite_left_a_mocked_read_behind
+test_summary_fails_a_started_test_that_never_finished
+test_summary_fails_when_the_last_test_never_finished
 test_suite_exit_status_preserved_through_cleanup
 test_source_reaps_orphaned_state_dirs
 test_source_keeps_live_suite_state_dirs

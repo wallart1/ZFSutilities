@@ -21,8 +21,12 @@
 #                             destination path. Default 0.
 # Transfer behavior:
 #     $doincrementals         'Y' (default) sends incrementally from the most recent common
-#                             snapshot; 'N' does a full (two-step) copy.
-#     $dointermediates        'Y' (default) includes intermediate snapshots (-I); 'N' uses -i.
+#                             snapshot; 'N' does a full copy (its form follows $dointermediates).
+#     $dointermediates        'Y' (default) includes intermediate snapshots: an incremental
+#                             send uses -I, and a full copy is the two-step transfer (the
+#                             oldest snapshot as a full stream, then -I up to the target).
+#                             'N' skips them: an incremental send uses -i, and a full copy is
+#                             one full stream of the target snapshot.
 #     $force                  'Y' destroys the destination before a full copy.
 #     $allow_destructive      'Y' permits destructive destination preparation.
 #     $restore_resume         'Y' makes destructive full-copy passes skip datasets whose
@@ -58,6 +62,12 @@
 #     $pvthreshold            Bytes above which pv progress display is used. Default 300 MB.
 #     $transfer_rate_limit    Rate limit enforced by lib/pace_stream.py
 #                             (e.g. '200M'); empty = unlimited.
+#     $resume_live_receive_wait_seconds
+#                             How long to wait for a receive that is already writing
+#                             the destination when it refuses a resume (fractional
+#                             seconds allowed; 0 = do not wait). Default 120.
+#     $resume_live_receive_poll_seconds
+#                             Pause between the checks of that wait. Default 5.
 #
 # Global variables set for callers/children:
 #     $fsarray                Selected source datasets (from buildfsarray).
@@ -111,11 +121,28 @@ function send-receive {
     # Exit code used when the user aborts the entire operation from the lock manager.
     local zfslock_rc_abort_operation=9
 
+    # Discard the partial receive on $1; the caller then takes its next look
+    # at the dataset. Three outcomes:
+    #   - live run, token discarded: both locks are released and the loop
+    #     counter is stepped back, so the dataset is processed again through
+    #     the normal path;
+    #   - dry run: nothing was discarded, so a second look would only find
+    #     the token again, without end — the counter stays and the run goes
+    #     on to the next dataset;
+    #   - live run, discard failed: the token is still there and a second
+    #     look would be refused the same way, so the run ends with exit 8.
     abort_resume_token() {
         local dest="$1"
-        transfer_abort_resume_token "$dest" || true
+        if ! transfer_abort_resume_token "$dest"; then
+            log_msg "FATAL: The partial receive on $dest could not be discarded;" \
+                "see the ZFS error above."
+            zfslock_release "$lock_source"
+            zfslock_release "$lock_dest"
+            source "$(find_zfsutility_script bashfatal)" 8
+        fi
         zfslock_release "$lock_source"
-        zfslock_release "$lock_dest"; ((i--)) || true
+        zfslock_release "$lock_dest"
+        [[ $dryrun = 'N' ]] && ((i--)) || true
     }
 
     do_transfer() {
@@ -139,6 +166,90 @@ function send-receive {
             fi
             zfslock_release "$lock_source"; zfslock_release "$lock_dest"; exit 8
         fi
+    }
+
+    # Resumed transfer of $destfs$restorefs, for the resume branch of the
+    # per-dataset loop. A resume that ZFS refuses to start never aborts the
+    # operation by itself; the receive's own error text decides:
+    #   - a receive is still writing the destination — wait for it (bounded;
+    #     at most twice per dataset per run), then look at the dataset again;
+    #     when it is still running, set the dataset aside and let the rest of
+    #     the run continue;
+    #   - the saved partial state cannot be resumed from — discard it and
+    #     restart the dataset through the normal path; a discard that fails
+    #     ends the run with exit 8, because a second look at the dataset
+    #     would only be refused the same way;
+    #   - anything else is a real failure: exit 8 with the token kept.
+    # In a dry-run nothing changes on the destination, so the token would be
+    # found again forever: the would-resume line is logged and the caller
+    # moves on to the next dataset.
+    # Releases both dataset locks on every return. Returns 0 when the caller
+    # should process the same dataset again, 1 when it was set aside.
+    resume_transfer() {
+        local _rt_rc=0 _rt_text="" _rt_label
+        if [[ $dryrun != 'N' ]]; then
+            do_transfer "$sendoptions" "$receiveoptions" "$pvcommand" "$datatosend" \
+                "resume transfer for $destfs$restorefs"
+            zfslock_release "$lock_source"; zfslock_release "$lock_dest"
+            return 1
+        fi
+        transfer_stderr_capture_file=$(mktemp \
+            "${TMPDIR:-/tmp}/zfs-send-receive-resume-stderr.XXXXXX")
+        append_exit_trap \
+            '[[ -z "${transfer_stderr_capture_file:-}" ]] || rm -f "$transfer_stderr_capture_file"'
+        transfer_do "resume transfer for $destfs$restorefs" "$sendoptions" \
+            "$receiveoptions" "$pvcommand" "$datatosend" "$fs$nextsnap" \
+            "$destfs$restorefs" || _rt_rc=$?
+        if [[ -s "$transfer_stderr_capture_file" ]]; then
+            _rt_text=$(cat "$transfer_stderr_capture_file" || true)
+        fi
+        rm -f "$transfer_stderr_capture_file"
+        transfer_stderr_capture_file=""
+        if [[ $_rt_rc -eq 0 ]]; then
+            zfslock_release "$lock_source"; zfslock_release "$lock_dest"
+            return 0
+        fi
+
+        if transfer_refused_by_live_receive "$_rt_text"; then
+            _rt_label=$(transfer_live_receive_label "$destfs$restorefs")
+            [[ -n "$_rt_label" ]] && _rt_label=" ($_rt_label)"
+            log_msg "WARN: Resume of $destfs$restorefs refused;" \
+                "a receive is still running$_rt_label."
+            if (( ${_resume_live_receive_waits[$fs]:-0} < 2 )); then
+                (( _resume_live_receive_waits[$fs] += 1 )) || true
+                log_msg "INFO: Waiting up to ${resume_live_receive_wait_seconds:-120}s" \
+                    "for it to finish."
+                if transfer_wait_live_receive "$destfs$restorefs"; then
+                    log_msg "INFO: The receive on $destfs$restorefs has ended;" \
+                        "checking the dataset again."
+                    zfslock_release "$lock_source"; zfslock_release "$lock_dest"
+                    return 0
+                fi
+                _rt_label=$(transfer_live_receive_label "$destfs$restorefs")
+                [[ -n "$_rt_label" ]] && _rt_label=" ($_rt_label)"
+            fi
+            log_msg "WARN: Skipping $destfs$restorefs;" \
+                "a receive is still running$_rt_label."
+            log_msg "INFO: A later run resumes it from its token;" \
+                "stop the running receive first if it should not be running."
+            zfslock_release "$lock_source"; zfslock_release "$lock_dest"
+            return 1
+        fi
+        if transfer_refused_unusable_token "$_rt_text"; then
+            log_msg "WARN: Resume token cannot be received; see the ZFS error above."
+            log_msg "WARN: Aborting resume token and retrying..."
+            if ! transfer_abort_resume_token "$destfs$restorefs"; then
+                log_msg "FATAL: The partial receive on $destfs$restorefs could not" \
+                    "be discarded; see the ZFS error above."
+                zfslock_release "$lock_source"; zfslock_release "$lock_dest"
+                source "$(find_zfsutility_script bashfatal)" 8
+            fi
+            zfslock_release "$lock_source"; zfslock_release "$lock_dest"
+            return 0
+        fi
+        log_msg "FATAL: resume transfer for $destfs$restorefs failed. RC=$_rt_rc"
+        zfslock_release "$lock_source"; zfslock_release "$lock_dest"
+        source "$(find_zfsutility_script bashfatal)" 8
     }
 
     verify_transfer() {
@@ -528,6 +639,9 @@ function send-receive {
     # this. Plain incremental runs (no force) destroy nothing, so the gate
     # keeps the daily hot path free of extra hold bookkeeping.
     local _sr_holds_file=""
+    # Waits already spent on a receive still writing each dataset (the
+    # resume branch); a dataset is waited for at most twice per run.
+    local -A _resume_live_receive_waits=()
     if [[ $preserve_target_holds = 'Y' && $dryrun = 'N' \
           && ( $doincrementals != 'Y' || $force = 'Y' ) ]]; then
         _sr_holds_file=$(mktemp "${TMPDIR:-/tmp}/zfs-send-receive-target-holds.XXXXXX")
@@ -719,11 +833,9 @@ function send-receive {
                     receiveoptions=""
                     log_msg "INFO: zfs send $sendoptions"
                     log_msg "INFO: zfs receive $receiveoptions $destfs$restorefs"
-                    do_transfer "$sendoptions" "$receiveoptions" "$pvcommand" "$datatosend" \
-                        "resume transfer for $destfs$restorefs"
-                    zfslock_release "$lock_source"
-                    zfslock_release "$lock_dest"
-                    ((i--)) || true
+                    # 0 = process this dataset again (the transfer ended, or
+                    # the token was discarded); 1 = it was set aside.
+                    resume_transfer && ((i--)) || true
                     continue
                 fi
             fi
@@ -831,8 +943,18 @@ function send-receive {
             do_prepare=1
         fi
 
+        # A full copy has two forms, chosen by $dointermediates. 'Y' is the
+        # two-step transfer: the oldest source snapshot goes as a full stream
+        # and an -I catch-up carries every snapshot up to the target. 'N' is
+        # one full stream of the target snapshot alone — no base snapshot and
+        # no intermediates, the full-copy counterpart of an -i send.
+        local _full_two_step=0
+        if [[ $doincrementals != "Y" && $dointermediates = "Y" ]]; then
+            _full_two_step=1
+        fi
+
         local base_snap=""
-        if [[ $doincrementals != "Y" ]]; then
+        if [[ $_full_two_step -eq 1 ]]; then
             if [[ ${commsnap_mostrecent:-} = 'OLDEST' && -n "$commsnap" ]]; then
                 base_snap="$commsnap"
             else
@@ -859,13 +981,19 @@ function send-receive {
                 | awk '/^size/ {print $2}' || true)
             [[ -z "$datatosend" ]] && _size_unavailable=1
         else
-            local full_size incr_size
-            full_size=$(zfs send -nPcw "$fs$base_snap" 2>/dev/null \
-                | awk '/^size/ {print $2}' || true)
-            incr_size=$(zfs send -nPcw -I "$fs$base_snap" "$fs$target_snap" 2>/dev/null \
-                | awk '/^size/ {print $2}' || true)
+            local full_size incr_size=0
+            if [[ $_full_two_step -eq 1 ]]; then
+                full_size=$(zfs send -nPcw "$fs$base_snap" 2>/dev/null \
+                    | awk '/^size/ {print $2}' || true)
+                incr_size=$(zfs send -nPcw -I "$fs$base_snap" "$fs$target_snap" 2>/dev/null \
+                    | awk '/^size/ {print $2}' || true)
+                [[ -z "$full_size" && -z "$incr_size" ]] && _size_unavailable=1
+            else
+                full_size=$(zfs send -nPcw "$fs$target_snap" 2>/dev/null \
+                    | awk '/^size/ {print $2}' || true)
+                [[ -z "$full_size" ]] && _size_unavailable=1
+            fi
             datatosend=$(( ${full_size:-0} + ${incr_size:-0} ))
-            [[ -z "$full_size" && -z "$incr_size" ]] && _size_unavailable=1
         fi
         if [[ $_size_unavailable -eq 1 ]]; then
             if [[ $dryrun != 'N' ]]; then
@@ -885,6 +1013,9 @@ function send-receive {
 
         if [[ $doincrementals != "Y" ]]; then
             log_msg "INFO: Doing a full copy of $fs to $destfs$restorefs."
+            if [[ $_full_two_step -eq 0 ]]; then
+                log_msg "INFO: Full copy sends only $fs$target_snap (dointermediates=N)."
+            fi
             receive_F_option='F'
             [[ $autoproceed != 'Y' ]] && ask_line "Press enter to continue." || true
         fi
@@ -912,6 +1043,14 @@ function send-receive {
 
         if [[ $doincrementals = "Y" ]]; then
             transfer_step "$datatosend"
+            if [[ $dryrun = 'N' && "${verify_after_transfer:-}" = 'Y' ]]; then
+                verify_transfer "$fs" "$destfs$restorefs" "$nextsnap"
+            fi
+        elif [[ $_full_two_step -eq 0 ]]; then
+            # One full stream: the target snapshot alone.
+            nextsnap="$target_snap"
+            incremental_args=()
+            transfer_step "${full_size:-0}"
             if [[ $dryrun = 'N' && "${verify_after_transfer:-}" = 'Y' ]]; then
                 verify_transfer "$fs" "$destfs$restorefs" "$nextsnap"
             fi

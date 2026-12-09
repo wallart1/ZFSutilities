@@ -36,7 +36,8 @@ source_helper zfsfindoffsitepool
 
 function applyholds {
     # Uses the $fsarray left behind by send-receive's buildfsarray call.
-    # This ensures holds are applied to exactly the datasets that were copied.
+    # zfshold's counterpart argument holds a snapshot only when the other
+    # pool has it, so the holds cover exactly what was copied.
     if [[ $applyholds = 'Y' ]]; then
         local sourcefspool=${sourcefs%%/*}
         local destfspool=${destfs%%/*}
@@ -52,8 +53,8 @@ function applyholds {
         for fs in "${fsarray[@]}"; do
             # Construct the corresponding destination path
             local destpath="$destfs/$fs"
-            zfshold "${label:1}-$destfspool" "$fs" "$nextsnap" || true
-            zfshold "${label:1}-$sourcefspool" "$destpath" "$nextsnap" || true
+            zfshold "${label:1}-$destfspool" "$fs" "$nextsnap" "$destpath" || true
+            zfshold "${label:1}-$sourcefspool" "$destpath" "$nextsnap" "$fs" || true
         done
     fi
 }

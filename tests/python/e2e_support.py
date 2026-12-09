@@ -179,6 +179,42 @@ def zpool(*args, check=True, timeout=120):
     return _run(["zpool", *args], check=check, timeout=timeout)
 
 
+def _stop_process_group(proc, timeout=30):
+    """End a process started with its own session, children included, and
+    reap it: TERM first, KILL if it has not exited after *timeout*."""
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=timeout)
+
+
+@contextlib.contextmanager
+def _payload_env(**variables):
+    """Extra environment variables for the payload steps run inside the block.
+
+    The engines read their tuning knobs as shell variables, so an exported
+    name reaches them exactly as an operator's setting would.  Everything is
+    restored on exit, an assertion failure included.
+    """
+    saved = {name: os.environ.get(name) for name in variables}
+    os.environ.update(variables)
+    try:
+        yield
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
 # ---------------------------------------------------------------------------
 # Capability detection
 # ---------------------------------------------------------------------------
@@ -479,6 +515,11 @@ class PtyExecutor:
     answered with the configured reply written to the pty master, exactly
     like the GUI's send_input.
 
+    A scenario that asserts on a ``log_verb`` line passes
+    ``msg_level="VERB"``: the product keeps VERB lines off the terminal
+    unless ``ZFSUTILITIES_MSG_LEVEL`` asks for them, so the harness opts
+    in the way an operator would.
+
     Two engine modes, each production-faithful for its scenario family:
 
     - ``input_hold=True`` (GUI payloads): the numbered-prompt protocol is
@@ -508,9 +549,11 @@ class PtyExecutor:
         if not os.path.exists(link):
             os.symlink(os.path.join(BIN_DIR, "bashinit"), link)
 
-    def _child_env(self):
+    def _child_env(self, msg_level=None):
         env = os.environ.copy()
         env["ZFSUTILITIES_LOG_INHERIT"] = "Y"
+        if msg_level:
+            env["ZFSUTILITIES_MSG_LEVEL"] = msg_level
         if self.input_hold:
             env["ZFSUTILITIES_INPUT_HOLD"] = "Y"
         else:
@@ -521,7 +564,7 @@ class PtyExecutor:
 
     # -- execution ---------------------------------------------------------
 
-    def run_step(self, step, timeout=None, prefeed=""):
+    def run_step(self, step, timeout=None, prefeed="", msg_level=None):
         self.ensure_bashinit()
         timeout = timeout or self.timeout
 
@@ -547,7 +590,7 @@ class PtyExecutor:
                 stdin=slave_fd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
-                env=self._child_env(),
+                env=self._child_env(msg_level),
                 start_new_session=True,
             )
         finally:
@@ -865,8 +908,13 @@ class Harness:
         self.registry = registry
         self.last_output = ""
 
-    def run(self, step, expect_rc=0, timeout=None, prefeed="", allow_prompts=False):
-        result = self.executor.run_step(step, timeout=timeout, prefeed=prefeed)
+    def run(self, step, expect_rc=0, timeout=None, prefeed="", allow_prompts=False, msg_level=None):
+        """Runs one step; *msg_level* sets ``ZFSUTILITIES_MSG_LEVEL`` for it.
+
+        Pass ``"VERB"`` only when the scenario asserts on a ``log_verb``
+        line; the default leaves the product's message level alone.
+        """
+        result = self.executor.run_step(step, timeout=timeout, prefeed=prefeed, msg_level=msg_level)
         self.last_output = result.output
         if result.timed_out:
             raise E2EError(f"step timed out (watchdog kill); output tail:\n{result.tail()}")
@@ -990,6 +1038,30 @@ def offsite_chain_step1(h):
         # dest snaps for the SOURCE pool.
         assert_hold(f"{src_ds}{snap}", "offsite-zfstest2")
         assert_hold(f"{dst_ds}{snap}", "offsite-zfstest1")
+
+
+@scenario("offsite-first-copy-single-snapshot")
+def offsite_first_copy_single_snapshot(h):
+    """Offsite first copy: dointermediates='N' arrives as one snapshot.
+
+    The source already carries an older dailybackup snapshot when the offsite
+    step first copies it. No common snapshot exists, so the payload falls
+    back to a full copy; that copy must bring the offsite snapshot alone —
+    no oldest-snapshot base and no intermediates.
+    """
+    src = h.registry.create("zfstest1", "firstcopy")
+    older = "dailybackup-2020-01-01T00:00Z-d"
+    h.registry.snapshot(src, older)
+    snap = fresh_snap()
+
+    step = build_offsite_step(src, "zfstest2", offsite_variables(dointermediates="N"), snap)
+    h.run(step)
+
+    dst = h.registry.register(dest_path_for("zfstest2", src))
+    assert_snapshot(f"{dst}{snap}")
+    assert_guid_match(src, dst, snap)
+    assert_hold(f"{dst}{snap}", "offsite-zfstest1")
+    assert_no_snapshot(f"{dst}@{older}")
 
 
 @scenario("offsite-chain-step2-held-source")
@@ -1329,6 +1401,182 @@ def offsite_resume_token(h):
     assert_guid_match(src, dst, target)
 
 
+# A resumed receive started OUTSIDE the payload and kept deliberately slow,
+# standing in for the one an earlier run left behind.  argv: resume token,
+# destination, rate in bytes per second, marker file.  The marker appears
+# once the receiver has been handed the stream's first record — by then ZFS
+# owns the destination, which is the state the scenario needs.
+_LIVE_RECEIVE_PUMP = r"""
+import os
+import subprocess
+import sys
+import time
+
+token, dst, rate, marker = sys.argv[1], sys.argv[2], float(sys.argv[3]), sys.argv[4]
+sender = subprocess.Popen(["zfs", "send", "-t", token], stdout=subprocess.PIPE)
+receiver = subprocess.Popen(["zfs", "receive", "-s", "-u", dst], stdin=subprocess.PIPE)
+first = True
+while True:
+    data = os.read(sender.stdout.fileno(), 16384)
+    if not data:
+        break
+    receiver.stdin.write(data)
+    receiver.stdin.flush()
+    if first:
+        time.sleep(2)
+        with open(marker, "w") as handle:
+            handle.write("started\n")
+        first = False
+    time.sleep(len(data) / rate)
+receiver.stdin.close()
+sender.wait()
+receiver.wait()
+"""
+
+
+@contextlib.contextmanager
+def _live_receive(token, dst):
+    """Yield the running slow resumed receive; end it on every exit.
+
+    Yielded: the pump process — ``poll()`` tells whether it is still live.
+    The rate leaves the 4 MiB fixture about four minutes from finishing, so
+    the receive cannot complete under a scenario that runs for seconds.
+    """
+    scratch = tempfile.mkdtemp(prefix="e2e-live-receive-")
+    marker = os.path.join(scratch, "started")
+    pump_log = os.path.join(scratch, "pump.log")
+    pump = None
+    try:
+        with open(pump_log, "w") as handle:
+            pump = subprocess.Popen(
+                [sys.executable, "-c", _LIVE_RECEIVE_PUMP, token, dst, "16384", marker],
+                stdout=handle,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and not os.path.exists(marker):
+            if pump.poll() is not None:
+                break
+            time.sleep(0.5)
+        if not os.path.exists(marker):
+            with open(pump_log) as handle:
+                detail = handle.read()[-500:]
+            raise E2EError(f"the live receive did not start; pump output:\n{detail}")
+        yield pump
+    finally:
+        _stop_process_group(pump)
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+@scenario("offsite-resume-refused-while-receive-live")
+def offsite_resume_refused_while_receive_live(h):
+    """A resume refused because a receive is still running is waited out.
+
+    The shape of the December 2026 incident: an earlier receive never
+    stopped, so ZFS refuses to start a second one on the same destination.
+    The run must say so, wait a bounded time, set that dataset aside and
+    finish the rest of the leg; once the receive is gone, the next run
+    resumes and lands the snapshot.  Also asserts the ZFS facts the engine
+    and the holds step lean on: the partial cannot be discarded while the
+    receive is live, the dataset keeps its resume token throughout, and a
+    hold (a receipt that the other pool has the snapshot) follows the data.
+    """
+    leg = h.registry.create("zfstest1", "leg")
+    busy = h.registry.create_volume("zfstest1", "leg", "busy")
+    later = h.registry.create_volume("zfstest1", "leg", "later")
+    voldev = f"/dev/zvol/{busy}"
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline and not os.path.exists(voldev):
+        time.sleep(0.5)
+    if not os.path.exists(voldev):
+        raise E2EError(f"zvol device {voldev} did not appear")
+    _run(["dd", "if=/dev/urandom", f"of={voldev}", "bs=1M", "count=4"])
+
+    base_snap = "@offsite-2020-01-01T00:00Z-s"
+    target = fresh_snap()
+    h.registry.snapshot(busy, base_snap.lstrip("@"))
+    h.registry.snapshot(busy, target.lstrip("@"))
+    h.registry.snapshot(later, target.lstrip("@"))
+    dst_busy = h.registry.register(dest_path_for("zfstest2", busy))
+    dst_later = h.registry.register(dest_path_for("zfstest2", later))
+    # The partial receive creates the leaf dataset; its parents must exist.
+    # The step's includes select the two volumes only, so this parent is
+    # never a destination the payload itself walks.
+    dst_parent = dst_busy.rsplit("/", 1)[0]
+    zfs("create", "-p", "-o", "canmount=off", dst_parent)
+    h.registry.register(dst_parent)
+
+    # The offsite-resume-token technique: a truncated stream prefix into a
+    # resumable receive leaves receive_resume_token on the destination.
+    _run(
+        [
+            "bash",
+            "-c",
+            "zfs send -cw {snap} | head -c 65536 | zfs receive -s -u {dst}".format(
+                snap=shlex.quote(f"{busy}{base_snap}"), dst=shlex.quote(dst_busy)
+            ),
+        ],
+        check=False,
+    )
+    token = zfs("get", "-Hpo", "value", "receive_resume_token", dst_busy).stdout.strip()
+    if not token or token == "-":
+        raise E2EError("no resume token after partial receive")
+
+    step = build_offsite_step(leg, "zfstest2", offsite_variables(), target, includes="busy later")
+    with (
+        _live_receive(token, dst_busy) as pump,
+        _payload_env(resume_live_receive_wait_seconds="6", resume_live_receive_poll_seconds="1"),
+    ):
+        result = h.run(step, timeout=120)
+        h.require_output(result, f"WARN: Resume of {dst_busy} refused; a receive is still running")
+        # Regex: a receive is still running \(pid \d+ \(
+        # Purpose: The refusal names the running receive — the word "pid", a
+        #          number, then the running time in parentheses (the label the
+        #          engine builds from the process table).
+        # Examples: "a receive is still running (pid 4242 (2h17m): zfs ..."
+        #           -> match; "a receive is still running." -> no match.
+        if not re.search(r"a receive is still running \(pid \d+ \(", result.output):
+            raise E2EError(
+                f"the refusal does not name the running receive; output tail:\n{result.tail()}"
+            )
+        h.require_output(result, "INFO: Waiting up to 6s for it to finish.")
+        h.require_output(result, f"WARN: Skipping {dst_busy}; a receive is still running")
+        h.require_output(result, "INFO: A later run resumes it from its token;")
+        if pump.poll() is not None:
+            raise E2EError("the live receive ended during the run; nothing was live to wait for")
+        # Set aside, not failed: the rest of the leg landed, this one did not.
+        assert_snapshot(f"{dst_later}{target}")
+        assert_no_snapshot(f"{dst_busy}{base_snap}")
+        assert_no_snapshot(f"{dst_busy}{target}")
+        # Receipts follow the data: the copied dataset wears both holds, the
+        # set-aside one none (retention reads a hold as "the other pool has
+        # this snapshot").
+        assert_hold(f"{later}{target}", "offsite-zfstest2")
+        assert_hold(f"{dst_later}{target}", "offsite-zfstest1")
+        assert_no_hold(f"{busy}{target}", "offsite-zfstest2")
+        if _zfs_value(dst_busy, "receive_resume_token") in ("", "-"):
+            raise E2EError("the set-aside dataset lost its resume token")
+        # Restarting could not even start: the partial is busy while live.
+        if zfs("receive", "-A", dst_busy, check=False).returncode == 0:
+            raise E2EError("discarding the partial succeeded while a receive was live")
+        if _zfs_value(dst_busy, "receive_resume_token") in ("", "-"):
+            raise E2EError("the refused discard still removed the resume token")
+
+        # The receive ends (killed, as an operator's cancel would end it):
+        # the next run resumes what it left and lands the snapshot.
+        _stop_process_group(pump)
+        result = h.run(step, timeout=120)
+    h.require_output(result, "resume token")
+    assert_snapshot(f"{dst_busy}{base_snap}")
+    assert_snapshot(f"{dst_busy}{target}")
+    assert_guid_match(busy, dst_busy, target)
+    assert_hold(f"{busy}{target}", "offsite-zfstest2")
+    assert_hold(f"{dst_busy}{target}", "offsite-zfstest1")
+    if _zfs_value(dst_busy, "receive_resume_token") != "-":
+        raise E2EError("the resumed dataset still carries its resume token")
+
+
 @scenario("offsite-negative-control", level="none")
 def offsite_negative_control(h):
     """Harness red-proof: a deliberately broken payload must be caught."""
@@ -1523,7 +1771,8 @@ def restore_receive_encrypted(h):
                 receive_keylocation=f"file://{key_path}",
             ),
         )
-        result = h.run(step, allow_prompts=True)
+        # The receive's -o options are a log_verb line: opt into VERB to see it.
+        result = h.run(step, allow_prompts=True, msg_level="VERB")
     finally:
         os.unlink(key_path)
     h.require_output(result, "receive -o encryption=on -o keyformat=raw")
@@ -1648,7 +1897,8 @@ def holds_roundtrip(h):
     step = _orchestrator_step("zfshold", "source_helper zfsholds; " + body, "holds roundtrip")
     # NOTE: zfshold must be sourced first (it is a library, not a runner):
     # _orchestrator_step sources "$mydir/zfshold" via the script literal.
-    result = h.run(step)
+    # "Hold ... already present" is a log_verb line: opt into VERB to see it.
+    result = h.run(step, msg_level="VERB")
     h.require_output(result, "already present")
     assert_hold(f"{ds}{snap}", tag)
     zfs("release", tag, f"{ds}{snap}")

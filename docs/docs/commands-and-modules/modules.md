@@ -689,21 +689,32 @@ source_helper transfer-lib.sh
 
 | Function                                                                                     | Purpose                                                                                                  |
 | -------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| `transfer_abort_resume_token <dest>`                                                         | `zfs receive -A <dest>` (dry-run aware)                                                                  |
-| `transfer_resume_token_stale <errtext>`                                                      | Classify known stale resume-token errors                                                                 |
+| `transfer_abort_resume_token <dest>`                                                         | `zfs receive -A <dest>` (dry-run aware; a failed discard returns the ZFS exit status with its error on stderr, and the token stays) |
+| `transfer_resume_token_stale <errtext>`                                                      | Classify known stale resume-token errors, from the token dry-run or from a resumed receive's refusal    |
+| `transfer_refused_by_live_receive <errtext>`                                                | Classify a resumed receive that refused to start because a receive still owns the destination (the kernel's busy answer from the resume begin check) |
+| `transfer_refused_unusable_token <errtext>`                                                 | Classify a resumed receive that refused to start because its saved partial state is stale or corrupt     |
 | `transfer_validate_resume_token <token>`                                                     | `zfs send -nP -t <token>`; prints remaining bytes, or the error text with rc 1                           |
 | `transfer_pv_args <datatosend> <use_pv>`                                                     | Build the pv progress-argument array into `transfer_pv_args` (tty / `ZFSUTILITIES_LOG_INHERIT`)          |
 | `transfer_resolver`                                                                           | Resolve `lib/enclosure_rate.py` once into `_transfer_resolver` (`$ZFSUTILITIES_ENCLOSURE_RATE` overrides)  |
 | `transfer_resolve_rate <rate> <pool-or-dataset>...`                                           | Effective rate = min(`<rate>`, every enclosure cap of the pools named); fail-open WARN, prints the activity rate unchanged on any resolver failure |
 | `transfer_pace_args <send_target> <recv_target>`                                              | Build the pacer stage into `transfer_pace_args` at the resolved effective rate (empty = no stage, byte-identical to the unpaced pipeline) |
-| `transfer_do <desc> <sendopts> <recvopts> <use_pv> <datatosend> <send_target> [<recv_target> [<send_target2>]]` | Run `zfs send … \| [pacer] \| [pv] \| zfs receive …` under pipefail (pacer before pv so the displayed rate is the paced rate; optional second send target for incremental sends); logs `FATAL: <desc> failed` on failure |
+| `transfer_live_receive_processes`                                                            | The process table read behind the live-receive probe (`ps -eo pid=,etimes=,args=`); tests stub it        |
+| `transfer_live_receives <dest>`                                                              | Receive processes whose last argument is exactly `<dest>`: one `<pid> <seconds running> <command line>` line each |
+| `transfer_receive_is_live <dest>`                                                            | 0 when a receive process is writing `<dest>`, 1 when none is                                           |
+| `transfer_live_receive_label <dest>`                                                         | `pid 123 (2h18m): zfs receive -s -u tank/ds` for a log line, one such item per receive; empty when no receive is visible |
+| `transfer_wait_live_receive <dest> [wait_s] [poll_s]`                                        | Wait for the receives writing `<dest>` to end, bounded by a deadline and an iteration cap; 0 = none left, 1 = still running |
+| `transfer_do <desc> <sendopts> <recvopts> <use_pv> <datatosend> <send_target> [<recv_target> [<send_target2>]]` | Run `zfs send … \| [pacer] \| [pv] \| zfs receive …` under pipefail (pacer before pv so the displayed rate is the paced rate; optional second send target for incremental sends); logs `FATAL: <desc> failed` on failure, unless `$transfer_stderr_capture_file` is set — then the receive's stderr goes to that file, is replayed once the pipeline has ended, and the caller classifies the failure |
 | `transfer_check_space <datatosend> <dest_pool>`                                              | Destination free-space check (10% margin, 1 GiB minimum buffer)                                          |
 
 **Globals:** reads `$transfer_rate_limit` (optional activity rate; the
 effective rate is the min of it and the enclosure caps, enforced by
 `lib/pace_stream.py`), `$space_check_min_buffer` (optional minimum headroom),
-and `$ZFSUTILITIES_ENCLOSURE_RATE` (resolver location override); honors the
-caller's `$dryrun` for token aborts.
+`$resume_live_receive_wait_seconds` and `$resume_live_receive_poll_seconds`
+(bound `transfer_wait_live_receive`; 120 and 5), and
+`$ZFSUTILITIES_ENCLOSURE_RATE` (resolver location override); honors the
+caller's `$dryrun` for token aborts. `$transfer_stderr_capture_file` is set
+and cleared by the callers: while it names a file, `transfer_do` runs in
+caller-classifies mode.
 
 **Called modules:** `bashinit`.
 
@@ -1562,6 +1573,8 @@ see [`zfsrestore`](../commands-and-modules/commands.md#zfsrestore)). The
 two-step copy (full copy of the oldest snapshot followed by an incremental
 catch-up to the target) is performed internally by `zfs-send-receive`; this
 wrapper makes a single `send-receive` call with the full-copy parameters set.
+It sets `dointermediates='Y'`, which selects that two-step form: a full copy
+with `dointermediates='N'` sends the target snapshot alone.
 
 Result: all source snapshots are restored to the destination.
 
@@ -1604,7 +1617,7 @@ zfsfullcopy [overrides]
 
 1. If `$nextsnap` is empty, default it to `'notneeded'` so `zfs-send-receive`
    uses the most recent existing source snapshot.
-2. Set full-copy parameters (`doincrementals='N'`,
+2. Set full-copy parameters (`doincrementals='N'`, `dointermediates='Y'`,
    `commsnap_mostrecent='OLDEST'`, `force='Y'`, `releaseholds='Y'`,
    `releaseholds_tags=('offsite-*')`).
 3. Call `send-receive` once. `zfs-send-receive` performs the full copy of the
@@ -1628,7 +1641,7 @@ a subtree).
 
 ```bash
 source_helper zfshold
-zfshold <hold-tag> <dataset> <snapshot-suffix>
+zfshold <hold-tag> <dataset> <snapshot-suffix> [<counterpart-subtree>]
 ```
 
 **Arguments:**
@@ -1638,10 +1651,11 @@ zfshold <hold-tag> <dataset> <snapshot-suffix>
 | `$1`     | Hold tag to apply                             |
 | `$2`     | Dataset (or subtree root)                     |
 | `$3`     | Snapshot suffix to match (the part after `@`) |
+| `$4`     | Optional: the subtree's counterpart on the other pool. Given, a matching snapshot is held only when the same snapshot exists under it |
 
-**Globals:** none.
+**Globals:** reads none; keeps a private lookup cache (`_zfshold_counterpart`) for the shell's lifetime.
 
-Holds every matching snapshot in the subtree individually. A tag already
+Holds every matching snapshot in the subtree individually. With a counterpart subtree, a matching snapshot is held only when the same snapshot exists there: the hold is a receipt that the counterpart has the snapshot, so a dataset the run skipped or set aside gets none. The check also covers a nested dataset reached through its parent's subtree call. A tag already
 present on a snapshot is logged at VERB and treated as success — nested
 datasets are matched by both their own call and their parent subtree
 call, so duplicates are a designed outcome (the GUI offsite payload calls
@@ -2016,11 +2030,14 @@ acquired on the source and destination datasets before a snapshot is created
 or selected, so concurrent jobs cannot insert a newer snapshot after the
 common snapshot has been chosen.
 
-A full copy (`$doincrementals='N'`) is performed as a two-step transfer:
-first the oldest source snapshot is sent as a full stream, then an incremental
-stream (`-I <oldest>`) sends every snapshot from that oldest base up to the
-target snapshot. This preserves the complete snapshot history on the
-destination.
+A full copy (`$doincrementals='N'`) takes one of two forms, chosen by
+`$dointermediates`. With `$dointermediates='Y'` (the default) it is a two-step
+transfer: the oldest source snapshot is sent as a full stream, then an
+incremental stream (`-I <oldest>`) sends every snapshot from that oldest base
+up to the target snapshot. This preserves the complete snapshot history on the
+destination. With `$dointermediates='N'` it is one full stream of the target
+snapshot alone — no base snapshot and no intermediate snapshots, the
+full-copy counterpart of an `-i` send.
 
 Because a full copy destroys and recreates destination snapshots — and send
 streams do not carry hold tags — `send-receive` preserves destination holds
@@ -2038,6 +2055,16 @@ caught up by the caller's incremental pass) instead of destroyed and
 re-copied. Resume tokens left by interrupted receives are honored on every
 pass regardless of this flag.
 
+An interrupted transfer resumes from the destination's receive resume token.
+When ZFS refuses to start that resume because another receive still owns the
+destination, the engine waits a bounded time and then sets the dataset aside:
+the rest of the run continues, and a later run finishes the dataset. A token
+the destination cannot resume from is discarded, and the dataset is restarted
+through its normal path. A discard that fails ends the run with exit 8. Every
+other failure of a resumed transfer still ends the run with exit 8 and keeps
+the token. A dry run discards nothing: a stale token is reported once, and the
+run moves on to the next dataset.
+
 ```bash
 source_helper zfs-send-receive
 # Set parameters, then:
@@ -2054,13 +2081,13 @@ arguments. Callers set the variables below, then invoke `send-receive`.
 | `$sourcefs`       | Source dataset                                                                                             | [Send/Receive](../developer-guide/global-variables.md#zfs-sendreceive) |
 | `$destfs`         | Destination pool/dataset                                                                                   | [Send/Receive](../developer-guide/global-variables.md#zfs-sendreceive) |
 | `$nextsnap`       | Snapshot name to create on source, or `'notneeded'` to use the most recent existing snapshot               | [Send/Receive](../developer-guide/global-variables.md#zfs-sendreceive) |
-| `$doincrementals` | `'Y'` = incremental from common snap; `'N'` = full copy (two-step: oldest snapshot + incremental catch-up) | [Send/Receive](../developer-guide/global-variables.md#zfs-sendreceive) |
+| `$doincrementals` | `'Y'` = incremental from common snap; `'N'` = full copy (form chosen by `$dointermediates`)                | [Send/Receive](../developer-guide/global-variables.md#zfs-sendreceive) |
 
 **Optional tuning variables:**
 
 | Variable                                                         | Default         | Role                                                                                                                                                                                                    | Reference                                                                          |
 | ---------------------------------------------------------------- | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
-| `$dointermediates`                                               | `'N'`           | `'Y'` = include intermediates with `-I`                                                                                                                                                                 | [Send/Receive](../developer-guide/global-variables.md#zfs-sendreceive)             |
+| `$dointermediates`                                               | `'Y'`           | `'Y'` = intermediate snapshots travel: `-I` on an incremental send, and the two-step full copy. `'N'` = they are skipped: `-i`, and a full copy is one stream of the target                             | [Send/Receive](../developer-guide/global-variables.md#zfs-sendreceive)             |
 | `$commsnap_mostrecent`                                           | most-recent     | `'OLDEST'` to use the oldest common snap                                                                                                                                                                | [Send/Receive](../developer-guide/global-variables.md#zfs-sendreceive)             |
 | `$sourcefsremovequalifiers`                                      | `0`             | Leading qualifiers to strip from source                                                                                                                                                                 | [Send/Receive](../developer-guide/global-variables.md#zfs-sendreceive)             |
 | `$label`, `$originlabel`, `$targetlabel`                         | `dailybackup`   | Snapshot label matching                                                                                                                                                                                 | [Send/Receive](../developer-guide/global-variables.md#zfs-sendreceive)             |
@@ -2080,6 +2107,8 @@ arguments. Callers set the variables below, then invoke `send-receive`.
 | `$transfer_rate_limit`                                           | `''`            | Max transfer rate enforced by `lib/pace_stream.py` (e.g. `200M`, `1G`). Empty = no limit                                                                                                                | [Send/Receive](../developer-guide/global-variables.md#zfs-sendreceive)             |
 | `$pvthreshold`                                                   | 300 MB          | Size above which `pv` progress display is used                                                                                                                                                          | [Send/Receive](../developer-guide/global-variables.md#zfs-sendreceive)             |
 | `$space_check_min_buffer`                                        | 1 GiB           | Minimum destination buffer required by the space check. Set to `0` for small test pools.                                                                                                                | [Send/Receive](../developer-guide/global-variables.md#zfs-sendreceive)             |
+| `$resume_live_receive_wait_seconds`                              | `120`           | How long to wait for a receive that is already writing the destination when it refuses a resume (fractional seconds; `0` = do not wait)                                                                | [Send/Receive](../developer-guide/global-variables.md#zfs-sendreceive)             |
+| `$resume_live_receive_poll_seconds`                              | `5`             | Pause between the checks of that wait                                                                                                                                                                   | [Send/Receive](../developer-guide/global-variables.md#zfs-sendreceive)             |
 | `$releaseholds`                                                  | `'N'`           | `'Y'` = release matching holds before deleting destination snapshots during full copy/rollback                                                                                                          | [Execution Control](../developer-guide/global-variables.md#execution-control)      |
 | `$releaseholds_tags`                                             | `('offsite-*')` | Hold tag patterns released when `$releaseholds='Y'`                                                                                                                                                     | [Execution Control](../developer-guide/global-variables.md#execution-control)      |
 | `$preserve_target_holds`                                         | `'Y'`           | `'Y'` = capture and reapply destination hold tags around a full copy (no-op on plain incrementals and in dry-run)                                                                                       | [Send/Receive](../developer-guide/global-variables.md#zfs-sendreceive)             |
@@ -2132,8 +2161,16 @@ source dataset and the destination dataset for each item in `$fsarray`.
       snapshot; otherwise create the snapshot if it does not exist.
     - b.  Compute the destination path with `remove_leading_qualifiers`.
     - c.  Check for a `receive_resume_token` on the destination. If present and
-      valid, resume the transfer; if invalid and `$autoproceed='Y'` or
-      non-interactive, abort the token and retry the same source dataset in the next loop iteration.
+      valid, resume the transfer (`resume_transfer`). A resume that ZFS refuses
+      to start is classified by the receive's own error text. A receive still
+      writing the destination is waited for (bounded, at most twice per dataset
+      per run); when it keeps running, the dataset is set aside and the run
+      goes on. A token the destination cannot resume from is discarded, and the
+      dataset is restarted through its normal path. Any other failure exits 8
+      with the token kept. If the token is invalid and `$autoproceed='Y'` or
+      non-interactive, abort the token and retry the same source dataset in the
+      next loop iteration. A dry run logs the would-abort line instead and
+      moves on to the next dataset.
     - d.  Call `getcommonsnap` to select the incremental base. Handle return codes:
       `0` (common snap is newest on dest), `4` (no common snap → offer full
       copy), `16` (destination has newer snapshots → offer rollback), `32`
@@ -2141,19 +2178,21 @@ source dataset and the destination dataset for each item in `$fsarray`.
     - e.  For full copies (`$doincrementals='N'`), check for running VMs on the
       destination and either delete destination snapshots (`allow_destructive`)
       or the whole destination dataset (`force`). Snapshots with non-matching
-      user holds are skipped with a warning. The same preparation covers both
-      steps of the two-step full transfer.
-    - f.  Estimate stream size with `zfs send -nP`. For full copies, the estimate
-      is the sum of the full stream (oldest snapshot) and the incremental
-      stream (oldest to target). If the destination pool has insufficient
-      space, prompt or skip (depending on `$autoproceed`).
+      user holds are skipped with a warning. The same preparation covers the
+      whole full transfer, whichever form it takes.
+    - f.  Estimate stream size with `zfs send -nP`. For the two-step full copy,
+      the estimate is the sum of the full stream (oldest snapshot) and the
+      incremental stream (oldest to target); for the single-stream full copy,
+      it is the target snapshot's full stream alone. If the destination pool
+      has insufficient space, prompt or skip (depending on `$autoproceed`).
     - g.  Build send options (`-cw`, plus `-i`/`-I` for incrementals) and receive
       options (`-uv`, plus `-F` and/or `-s` as configured). Large transfers
-      automatically enable resumable receives (`-s`). Full copies run
-      `do_transfer` twice: once for the oldest snapshot and once for the
-      incremental catch-up.
+      automatically enable resumable receives (`-s`). The two-step full copy
+      runs `do_transfer` twice: once for the oldest snapshot and once for the
+      incremental catch-up. The single-stream full copy runs it once, for the
+      target snapshot.
     - h.  Execute `zfs send | [pv] | zfs receive`. On failure, release locks and
-      exit fatally.
+      exit fatally (a resumed transfer's failures are handled in step c).
     - i.  If `$verify_after_transfer='Y'`, compare source and destination snapshot
       GUIDs.
     - j.  If this is a live (non-dry-run) full copy into an existing destination,

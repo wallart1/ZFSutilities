@@ -1317,5 +1317,80 @@ class TestPageAttention(unittest.TestCase):
         gui_helpers.set_page_tab_attention(_PlainApp(), "pools", "dirty", True)  # no crash
 
 
+class TestAppendTreeviewCopyItems(unittest.TestCase):
+    """The right-click Copy menu copies the cells the table shows."""
+
+    def _menu(self, row, titles, hit, offset):
+        """Build the menu for row *row* under the clicked column; (labels, copied)."""
+        gui_helpers = _import_gui_helpers()
+        model = MagicMock()
+        model.get_iter.return_value = 0
+        model.get_value.side_effect = lambda _iter, col: row[col]
+        model.get_n_columns.return_value = len(row)
+        columns = [MagicMock(title=title) for title in titles]
+        view = MagicMock()
+        view.get_columns.return_value = columns
+        view.get_model.return_value = model
+        menu = MagicMock()
+
+        # mock_gtk hands out ONE shared MenuItem: clear its history and read
+        # the labels off the constructor calls, the callbacks off the instance.
+        gui_helpers.Gtk.MenuItem.reset_mock()
+        gui_helpers.append_treeview_copy_items(menu, view, (0, columns[hit]), offset=offset)
+        labels = [c.kwargs["label"] for c in gui_helpers.Gtk.MenuItem.call_args_list]
+        callbacks = [
+            c.args[1] for c in gui_helpers.Gtk.MenuItem.return_value.connect.call_args_list
+        ]
+        clipboard = MagicMock()
+        gui_helpers.Gtk.Clipboard.get_default.return_value = clipboard
+        for callback in callbacks:
+            callback(None)
+        copied = [c.args[0] for c in clipboard.set_text.call_args_list]
+        return labels, copied
+
+    def test_leading_hidden_column_is_not_copied(self):
+        """The Enclosures pane: an unrendered id precedes the visible cells."""
+        #                       id          name      kind/location  disks pools  rate
+        labels, copied = self._menu(
+            ["deadbeef01", "fivebays", "usb usb2/2-2", "2", "tank", "175M"],
+            ["Name", "Kind/Location", "Disks", "Pools", "Max I/O Rate"],
+            hit=0,
+            offset=1,
+        )
+        self.assertEqual(labels, ["Copy: fivebays", "Copy row"])
+        self.assertEqual(copied, ["fivebays", "fivebays\tusb usb2/2-2\t2\ttank\t175M"])
+
+    def test_offset_applies_to_every_visible_column(self):
+        labels, copied = self._menu(
+            ["deadbeef01", "fivebays", "usb usb2/2-2", "2", "tank", "175M"],
+            ["Name", "Kind/Location", "Disks", "Pools", "Max I/O Rate"],
+            hit=4,
+            offset=1,
+        )
+        self.assertEqual(labels[0], "Copy: 175M")
+        self.assertEqual(copied[0], "175M")
+
+    def test_views_without_hidden_columns_keep_their_copies(self):
+        labels, copied = self._menu(["tank", "ONLINE"], ["Pool", "State"], hit=0, offset=0)
+        self.assertEqual(labels, ["Copy: tank", "Copy row"])
+        self.assertEqual(copied, ["tank", "tank\tONLINE"])
+
+    def test_enable_treeview_copy_hands_the_offset_to_the_menu(self):
+        """enable_treeview_copy(offset=...) reaches the menu builder on right-click."""
+        gui_helpers = _import_gui_helpers()
+        view = MagicMock()
+        view.get_path_at_pos.return_value = (0, "column")
+        with patch.object(gui_helpers, "append_treeview_copy_items") as append:
+            gui_helpers.enable_treeview_copy(view, offset=1)
+            signal, handler = view.connect.call_args.args
+            handled = handler(view, MagicMock(button=3, x=5, y=7))
+        self.assertEqual(signal, "button-press-event")
+        self.assertTrue(handled)
+        append.assert_called_once()
+        self.assertEqual(append.call_args.kwargs["offset"], 1)
+        # The menu is built for the row and column under the pointer.
+        self.assertEqual(append.call_args.args[2], (0, "column"))
+
+
 if __name__ == "__main__":
     unittest.main()

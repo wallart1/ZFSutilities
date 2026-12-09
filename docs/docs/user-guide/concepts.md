@@ -211,6 +211,11 @@ the common one and a later one. This is called **intermediate snapshot** mode.
 It ensures the destination has a complete snapshot history, not just the most
 recent state.
 
+The setting is `dointermediates`. With `'Y'`, an incremental send carries
+them, and a full copy carries every snapshot up to the target. With `'N'`, an
+incremental send carries only the latest snapshot, and a full copy sends only
+the latest snapshot as one full stream.
+
 ### The Two-Step Restore
 
 ZFSutilities restores a dataset by performing:
@@ -219,7 +224,10 @@ ZFSutilities restores a dataset by performing:
 2. **Incremental copy** with intermediates to bring the destination up to date
 
 [`zfs-send-receive`](../commands-and-modules/modules.md#zfs-send-receive) performs
-both steps automatically whenever a full copy is requested. [`zfsrestore`](../commands-and-modules/commands.md#zfsrestore) and [`zfsfullcopy`](../commands-and-modules/modules.md#zfsfullcopy) make a single call to `zfs-send-receive` with the appropriate full-copy parameters. For the internal details, see the
+both steps automatically whenever a full copy is requested with
+`dointermediates='Y'` — the engine's default, and the value the restore scripts
+set. With `dointermediates='N'`, a full copy sends only the target snapshot.
+[`zfsrestore`](../commands-and-modules/commands.md#zfsrestore) and [`zfsfullcopy`](../commands-and-modules/modules.md#zfsfullcopy) make a single call to `zfs-send-receive` with the appropriate full-copy parameters. For the internal details, see the
 [Architecture - Restore Flow](../developer-guide/architecture.md#restore-flow).
 
 ### Transfer Rate Limits and Enclosure Caps

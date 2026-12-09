@@ -38,14 +38,32 @@ unset _test_log_msg_copy
 # tag is already present, holds lists name/tag columns).
 # ------------------------------------------------------------------------------
 declare -a _mock_snaps=()
+declare -a _mock_lookups=()
 declare -gA _mock_holds=()
 
 install_default_zfs_mock() {
     zfs() {
         case "$1" in
             list)
-                local s
-                for s in "${_mock_snaps[@]}"; do echo "$s"; done
+                # `list -t snapshot <name>` is an exact-name lookup; any
+                # other list enumerates the subtree named by its last
+                # argument (the dataset's own snapshots and everything
+                # below it).
+                local last="${*: -1}" s
+                if [[ "$2" == "-t" ]]; then
+                    # Recorded: a counterpart snapshot is looked up once.
+                    _mock_lookups+=("$last")
+                    for s in "${_mock_snaps[@]}"; do
+                        [[ "$s" == "$last" ]] && { echo "$s"; return 0; }
+                    done
+                    return 1
+                fi
+                last="${last%/}"
+                for s in "${_mock_snaps[@]}"; do
+                    if [[ "$s" == "$last"@* || "$s" == "$last"/* ]]; then
+                        echo "$s"
+                    fi
+                done
                 return 0
                 ;;
             hold)
@@ -75,7 +93,9 @@ install_default_zfs_mock() {
 
 reset_mocks() {
     _mock_snaps=()
+    _mock_lookups=()
     _mock_holds=()
+    _zfshold_counterpart=()
     # Tests may install sabotage mocks (e.g. the real-failure test); every
     # reset restores the faithful default.
     install_default_zfs_mock
@@ -166,6 +186,113 @@ test_missing_pattern_argument_is_rejected() {
     if [[ $rc -eq 1 ]]; then test_pass; else test_fail "rc=$rc on missing pattern"; fi
 }
 
+# ------------------------------------------------------------------------------
+# The counterpart argument ($4): a hold is a receipt that the other pool has
+# the snapshot, so a snapshot the counterpart lacks gets none.
+# ------------------------------------------------------------------------------
+
+test_counterpart_gate_skips_what_the_other_pool_lacks() {
+    test_start "counterpart argument: no hold where the other pool lacks the snapshot"
+    reset_mocks
+    _mock_snaps=("pool/fs@snap-1" "pool/fs/nested@snap-1"
+        "destpool/fs@snap-1" "destpool/fs/other@snap-1")
+    local rc=0
+    zfshold offsite-dest "pool/fs" "@snap-1" "destpool/fs" || rc=$?
+    local log
+    log=$(cat "$(get_test_log_file)")
+    local failed=0
+    [[ $rc -eq 0 ]] || { failed=1; echo "    rc=$rc (a missing counterpart is not a failure)"; }
+    [[ "${_mock_holds[pool/fs@snap-1]:-}" == *"offsite-dest"* ]] \
+        || { failed=1; echo "    the copied snapshot was not held"; }
+    if [[ -n "${_mock_holds[pool/fs/nested@snap-1]:-}" ]]; then
+        failed=1
+        echo "    a receipt was claimed for a snapshot the other pool lacks"
+    fi
+    [[ "$log" == *"VERB: No hold offsite-dest on pool/fs/nested@snap-1:"* ]] \
+        || { failed=1; echo "    missing VERB for the skipped snapshot"; }
+    [[ "$log" != *"WARN"* ]] || { failed=1; echo "    no WARN expected"; }
+    if [[ $failed -eq 0 ]]; then test_pass; else test_fail "counterpart gate mishandled"; fi
+}
+
+test_counterpart_gate_holds_when_both_pools_have_it() {
+    test_start "counterpart argument: holds stay when both pools have the snapshot"
+    reset_mocks
+    _mock_snaps=("pool/fs@snap-1" "pool/fs/nested@snap-1"
+        "destpool/fs@snap-1" "destpool/fs/nested@snap-1")
+    local rc=0
+    zfshold offsite-dest "pool/fs" "@snap-1" "destpool/fs" || rc=$?
+    local failed=0 s
+    [[ $rc -eq 0 ]] || { failed=1; echo "    rc=$rc"; }
+    for s in "pool/fs@snap-1" "pool/fs/nested@snap-1"; do
+        [[ "${_mock_holds[$s]:-}" == *"offsite-dest"* ]] \
+            || { failed=1; echo "    $s was not held"; }
+    done
+    if [[ $failed -eq 0 ]]; then test_pass; else test_fail "counterpart present but not held"; fi
+}
+
+test_counterpart_gate_absent_holds_every_match() {
+    test_start "no counterpart argument: every matching snapshot is held"
+    reset_mocks
+    _mock_snaps=("pool/fs@snap-1" "pool/fs/nested@snap-1")
+    zfshold offsite-dest "pool/fs" "@snap-1"
+    if [[ "${_mock_holds[pool/fs/nested@snap-1]:-}" == *"offsite-dest"* ]]; then
+        test_pass
+    else
+        test_fail "the bare call changed behavior"
+    fi
+}
+
+test_counterpart_gate_from_the_destination_side() {
+    test_start "counterpart argument: the destination side checks the source"
+    reset_mocks
+    # The source has only the nested snapshot; "gone" exists offsite alone.
+    _mock_snaps=("pool/fs/nested@snap-1"
+        "destpool/fs/nested@snap-1" "destpool/fs/gone@snap-1")
+    local rc=0
+    zfshold offsite-src "destpool/fs" "@snap-1" "pool/fs" || rc=$?
+    local failed=0
+    [[ $rc -eq 0 ]] || { failed=1; echo "    rc=$rc"; }
+    [[ "${_mock_holds[destpool/fs/nested@snap-1]:-}" == *"offsite-src"* ]] \
+        || { failed=1; echo "    destination snapshot with a source counterpart not held"; }
+    if [[ -n "${_mock_holds[destpool/fs/gone@snap-1]:-}" ]]; then
+        failed=1
+        echo "    destination snapshot without a source counterpart was held"
+    fi
+    if [[ $failed -eq 0 ]]; then test_pass; else test_fail "destination-side gate mishandled"; fi
+}
+
+test_counterpart_gate_tolerates_trailing_slashes() {
+    test_start "counterpart argument: trailing slashes on either subtree are tolerated"
+    reset_mocks
+    _mock_snaps=("pool/fs@snap-1" "destpool/fs@snap-1")
+    local rc=0
+    zfshold offsite-dest "pool/fs/" "@snap-1" "destpool/fs/" || rc=$?
+    if [[ $rc -eq 0 && "${_mock_holds[pool/fs@snap-1]:-}" == *"offsite-dest"* ]]; then
+        test_pass
+    else
+        test_fail "rc=$rc holds='${_mock_holds[pool/fs@snap-1]:-}'"
+    fi
+}
+
+test_counterpart_is_looked_up_once_across_nested_calls() {
+    test_start "counterpart argument: a counterpart snapshot is looked up once"
+    reset_mocks
+    # The caller's loop holds the parent subtree, then the nested dataset
+    # by its own call. Both match pool/fs/nested@snap-1, so both would ask
+    # whether destpool/fs/nested@snap-1 exists; the second takes the cached
+    # answer.
+    _mock_snaps=("pool/fs@snap-1" "pool/fs/nested@snap-1"
+        "destpool/fs@snap-1" "destpool/fs/nested@snap-1")
+    zfshold offsite-dest "pool/fs" "@snap-1" "destpool/fs"
+    zfshold offsite-dest "pool/fs/nested" "@snap-1" "destpool/fs/nested"
+    # Counted per snapshot: the order of the lookups is the caller's.
+    local lookups
+    lookups=$(printf '%s\n' "${_mock_lookups[@]}")
+    assert_equals 2 "${#_mock_lookups[@]}"
+    assert_equals 1 "$(grep -c -x -F -- 'destpool/fs@snap-1' <<< "$lookups")"
+    assert_equals 1 "$(grep -c -x -F -- 'destpool/fs/nested@snap-1' <<< "$lookups")"
+}
+
 # =============================================================================
 # Run
 # =============================================================================
@@ -175,5 +302,11 @@ test_nested_dataset_duplicate_from_parent_subtree_hold
 test_real_hold_failure_is_loud
 test_no_matching_snapshots_returns_zero
 test_missing_pattern_argument_is_rejected
+test_counterpart_gate_skips_what_the_other_pool_lacks
+test_counterpart_gate_holds_when_both_pools_have_it
+test_counterpart_gate_absent_holds_every_match
+test_counterpart_gate_from_the_destination_side
+test_counterpart_gate_tolerates_trailing_slashes
+test_counterpart_is_looked_up_once_across_nested_calls
 
 test_summary

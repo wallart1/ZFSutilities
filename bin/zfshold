@@ -2,6 +2,11 @@
 # $1    The hold tag to add
 # $2    The subtree to work with
 # $3    Any string that will be used for finding the specific snapshot name.
+# $4    Optional: the subtree's counterpart on the other pool. Given, a
+#       matching snapshot is held only when the same snapshot exists there —
+#       a hold is a receipt that the counterpart has the snapshot, and must
+#       never claim a copy a run skipped or set aside (a nested dataset is
+#       matched by its parent's subtree call as well as by its own).
 
 _local_bashinit=$(dirname "$(realpath "${BASH_SOURCE[0]}")")/bashinit
 if [[ -f "$_local_bashinit" ]]; then
@@ -16,6 +21,10 @@ source_helper rootcheck
 source_helper zfslockmanager
 
 rootcheck
+
+# Counterpart lookups, cached for the shell's lifetime: every ancestor's
+# recursive call matches a nested snapshot again.
+declare -gA _zfshold_counterpart=()
 
 function zfshold {
     if [[ -z "${3:-}" ]]; then
@@ -36,9 +45,27 @@ function zfshold {
     # other failure is real and fails the call. The snapshot enumeration
     # runs in a process substitution so an empty match just runs zero
     # iterations (the historical rc-0 behavior).
-    local _snap _failed=0
+    local _snap _failed=0 _root="${2%/}" _counterpart_root="${4:-}"
+    local _snap_ds _counterpart
     while IFS= read -r _snap; do
         [[ -z "$_snap" ]] && continue
+        if [[ -n "$_counterpart_root" ]]; then
+            # The same snapshot under the counterpart subtree: the matched
+            # dataset's path below this subtree, appended to that root.
+            _snap_ds="${_snap%@*}"
+            _counterpart="${_counterpart_root%/}${_snap_ds#"$_root"}@${_snap##*@}"
+            if [[ -z "${_zfshold_counterpart[$_counterpart]+x}" ]]; then
+                if zfs list -t snapshot "$_counterpart" > /dev/null 2>&1; then
+                    _zfshold_counterpart["$_counterpart"]="y"
+                else
+                    _zfshold_counterpart["$_counterpart"]="n"
+                fi
+            fi
+            if [[ "${_zfshold_counterpart[$_counterpart]}" != "y" ]]; then
+                log_verb "No hold $1 on $_snap:" "$_counterpart does not exist."
+                continue
+            fi
+        fi
         if ! zfs hold "$1" "$_snap" 2>/dev/null; then
             if zfs holds -H "$_snap" 2>/dev/null | awk '{print $2}' | grep -qF -- "$1"; then
                 log_verb "Hold $1 already present on $_snap"

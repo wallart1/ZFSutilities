@@ -76,8 +76,10 @@ function zfsfullcopy {
     local releaseholds_tags=('offsite-*')
     # shellcheck disable=SC2034
     local doincrementals='N'        # 'N' means do full copies.
+    # 'Y' keeps every snapshot: the two-step full copy sends the oldest, then
+    # all intermediates up to the target.
     # shellcheck disable=SC2034
-    local dointermediates='N'       # Intermediate snapshots are handled internally.
+    local dointermediates='Y'
     # shellcheck disable=SC2034
     local commsnap_mostrecent='OLDEST'    # Start with the oldest snapshot.
     # Hold preservation on the destination is handled inside zfs-send-receive

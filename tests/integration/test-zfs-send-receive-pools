@@ -346,6 +346,78 @@ test_full_copy_to_empty_destination() {
     assert_equals "full-copy-test" "$marker" || return
 }
 
+test_full_copy_without_intermediates() {
+    test_start "Full copy without intermediates sends only the target snapshot"
+
+    local ds
+    ds="$(generate_dataset_name fullnointer)"
+    local src="${TEST_SRC_POOL}/${ds}"
+    local dst="${TEST_DST_POOL}/${ds}"
+    local older_snap="dailybackup-2020-01-01T00:00Z-d"
+
+    zfs create "$src"
+    register_test_dataset "$src"
+    register_test_dataset "$dst"
+    # An older snapshot sits between the dataset's birth and the target.
+    create_test_data "$src" "older-state"
+    zfs snapshot "${src}@${older_snap}"
+    create_test_data "$src" "full-nointer-test"
+    clear_snapfile
+
+    run_send_receive "$src" "$TEST_DST_POOL" \
+        "doincrementals='N'; dointermediates='N'; ${COMMON_OVERRIDES}" \
+        || return
+
+    assert_dataset_exists "$dst" || return
+
+    local snap_name
+    snap_name="$(get_latest_snap_name "$src")"
+    assert_snapshot_exists "${src}@${snap_name}" || return
+    assert_snapshot_exists "${dst}@${snap_name}" || return
+    assert_guid_match "$src" "$dst" "@${snap_name}" || return
+    # dointermediates='N' brings no other snapshot to the destination.
+    assert_snapshot_missing "${dst}@${older_snap}" || return
+
+    local marker
+    marker="$(read_test_marker "$dst")"
+    assert_equals "full-nointer-test" "$marker" || return
+}
+
+test_full_copy_with_intermediates() {
+    test_start "Full copy with intermediates keeps every source snapshot"
+
+    local ds
+    ds="$(generate_dataset_name fullinter)"
+    local src="${TEST_SRC_POOL}/${ds}"
+    local dst="${TEST_DST_POOL}/${ds}"
+    local older_snap="dailybackup-2020-01-02T00:00Z-d"
+
+    zfs create "$src"
+    register_test_dataset "$src"
+    register_test_dataset "$dst"
+    create_test_data "$src" "older-state"
+    zfs snapshot "${src}@${older_snap}"
+    create_test_data "$src" "full-inter-test"
+    clear_snapfile
+
+    # The restore's form: the oldest snapshot as the base, then every
+    # snapshot up to the target.
+    run_send_receive "$src" "$TEST_DST_POOL" \
+        "doincrementals='N'; dointermediates='Y'; ${COMMON_OVERRIDES}" \
+        || return
+
+    local snap_name
+    snap_name="$(get_latest_snap_name "$src")"
+    assert_snapshot_exists "${dst}@${snap_name}" || return
+    assert_snapshot_exists "${dst}@${older_snap}" || return
+    assert_guid_match "$src" "$dst" "@${older_snap}" || return
+    assert_guid_match "$src" "$dst" "@${snap_name}" || return
+
+    local marker
+    marker="$(read_test_marker "$dst")"
+    assert_equals "full-inter-test" "$marker" || return
+}
+
 test_incremental_copy_with_common_snapshot() {
     test_start "Incremental copy with common snapshot"
 
@@ -594,6 +666,8 @@ main() {
     source "${SEND_RECEIVE}"
 
     test_full_copy_to_empty_destination
+    test_full_copy_without_intermediates
+    test_full_copy_with_intermediates
     test_incremental_copy_with_common_snapshot
     test_incremental_copy_without_intermediates
     test_destination_rollback

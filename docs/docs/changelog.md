@@ -1,5 +1,126 @@
 # Changelog
 
+## 0.145.3
+
+*Released 2026-12-06*
+
+### Added
+
+- **Enclosure names and rate caps edit in place.** On the Disks tab's
+  Enclosures table, the **Name** and **Max I/O Rate** cells open an editor
+  on a click. Enter or Tab saves, and Esc or a click outside the table
+  discards. A refused rate explains itself in an error dialog and saves
+  nothing. On a two-node compute host the cells are read-only, because the
+  settings are made on the storage host.
+
+- **The Dashboard reports an unmounted parent.** A dataset that is not
+  mounted while its children are mounted beneath it is the state that
+  precedes a shadowed mount. The Dashboard lists it in **Warnings** with
+  its children, and **Repair Mount Order** fixes it: the children are
+  unmounted, the dataset is mounted first, and the children are mounted
+  again on top. A dataset with `canmount=off` is never reported, because
+  ZFS cannot mount it.
+
+- **Two settings bound the wait for a running receive.**
+  `$resume_live_receive_wait_seconds` (default 120) is how long a resumed
+  transfer waits for a receive that is still writing the destination, and
+  `$resume_live_receive_poll_seconds` (default 5) is the pause between
+  its checks.
+
+### Changed
+
+- **A full copy honors `dointermediates`.** With `'N'` on the Backup or
+  Offsite page, a dataset's first copy still brought every intermediate
+  snapshot, because the full-copy path always sent the oldest snapshot
+  and everything up to the target. A full copy with `'N'` is now one full
+  stream of the target snapshot: the newest snapshot whose label matches
+  `nextsnap`, with no base snapshot and no intermediates. With `'Y'`
+  (the engine default) the two-step transfer is unchanged, and
+  `zfsrestore`, `zfsfullcopy`, and the GUI's restore ask for `'Y'` so a
+  restore keeps its complete history.
+
+- **A refused resume does not abort the run.** When an earlier receive
+  was still running on the destination, ZFS refused to start the resumed
+  transfer and the script stopped with exit 8. The remaining datasets of
+  that step and its holds never ran. The engine now names the running
+  receive (its pid, running time, and command line), waits for it, and
+  processes the dataset again when it ends. If the receive keeps running,
+  the dataset is set aside with its token and the run goes on; the next
+  run resumes it. A token the destination cannot resume from is discarded
+  and the dataset restarted. `zfs-migrate-send` moves one dataset, so it
+  exits 8 and keeps the token. Any other failure of a resumed transfer
+  still exits 8 with the token kept. When ZFS cannot discard a token, the
+  same two rules apply: `zfs-send-receive` ends the run with exit 8, and
+  `zfs-migrate-send` logs the failure and lets its fresh send decide.
+
+- **A hold is a receipt for a copy that exists.** `zfshold` holds a
+  snapshot only when the other pool has the same snapshot. A dataset that
+  a run skipped or set aside no longer wears a hold that claims its copy
+  exists. The GUI's offsite steps and `zfssendoffsite` both pass the
+  counterpart subtree.
+
+- **Mount and Rewrite Data refuse to cover mounted children.** Mounting a
+  dataset that is not mounted while its children are mounted beneath it
+  covers every child. **Mount** and **Rewrite Data** now refuse such a
+  dataset, name the children, and point at the Dashboard's **Repair Mount
+  Order**. An rsync destination beneath it is refused with the same
+  pointer. When the dataset's `canmount` cannot be read, that warning
+  says so and names the `zfs get` check to make.
+
+### Fixed
+
+- **A dry run over a resume token ends.** A dry run of a dataset that
+  carries a resume token repeated the same step forever. It logs the step
+  once and moves on to the next dataset.
+
+- **A token that cannot be discarded no longer repeats forever.** When
+  ZFS refused to discard a partial receive, a live `zfs-send-receive` run
+  looked at the same dataset again and met the same refusal without end.
+  The run now ends with exit 8 and keeps the token.
+
+- **Mount checks for mounted children again under its locks.** A Mount
+  that waited for another operation's lock could miss a child that the
+  operation mounted meanwhile. The check now repeats once the locks are
+  held, before the first mount.
+
+- **The Datasets banner reads correctly for one finding.** The warning
+  above the dataset tree said "their mountpoint paths" when a single
+  dataset was affected.
+
+- **Copy on the Enclosures table copies the right cells.** Right-click
+  **Copy** and **Copy row** on the Enclosures table were off by one
+  column, because the table's unrendered id column shifted the lookup.
+  They now copy the cell under the pointer and the row's visible cells.
+
+### Tests
+
+- **An unfinished test fails its suite (test framework).** A bash test
+  that began but reached none of pass, fail, or skip counted in neither
+  tally, and its suite passed with one test fewer. The suite summary now
+  names it (*Started but never finished*) and fails the suite. Its
+  `Failed` count includes those tests and the defined-but-never-run ones.
+
+- **The survey's send and restore recipes judge what lands (test
+  framework).** The `zfssend` and `zfsrestore` recipes passed without
+  checking a result. Each stages its own snapshots now and compares the
+  destination's snapshot set with what the command must deliver.
+
+- **New real-pool scenarios (test framework).** The payload e2e matrix
+  gains a first copy that must arrive as a single snapshot and a resume
+  refused while a receive is still live. The pools suite gains the full
+  copy with and without intermediates. A realized-window check drives the
+  in-place enclosure editing on a private display.
+
+### Documentation
+
+- **Two dry-run notes were wrong.** The command reference and the Offsite
+  Backup guide said `zfssendoffsite` applies holds in a dry run. It skips
+  them and logs the holds it would add.
+
+- **The engine's variable table named the wrong default.** The
+  `zfs-send-receive` reference listed `dointermediates` with a default of
+  `'N'`. The default is `'Y'`.
+
 ## 0.145.1
 
 *Released 2026-12-01*

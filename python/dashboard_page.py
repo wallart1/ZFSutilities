@@ -42,7 +42,7 @@ from path_utils import (
     ssh_command,
 )
 from zfs_lock_manager import list_active_locks
-from zfs_repository import get_default_repository
+from zfs_repository import describe_mounted_children, get_default_repository
 
 # ---------------------------------------------------------------------------
 # Regex: ^vm-(\d+)-disk-(\d+)$
@@ -1804,19 +1804,16 @@ def _gather_dashboard_data(app):
     waiting_tasks = [t for t in tasks if t.get("waiting_for_lock")]
     active_locks = list_active_locks()
 
-    # Mounts the kernel lists as mounted whose path is unreachable —
-    # shadowed or orphaned; the Dashboard offers the repair.
-    from zfs_repository import find_unreachable_mounts
+    # Mount-order findings: mounts the kernel lists as mounted whose path
+    # is unreachable — shadowed or orphaned — and datasets left unmounted
+    # while their children are mounted; the Dashboard offers the repair.
+    from zfs_repository import find_mount_order_problems
 
-    unreachable_mounts = find_unreachable_mounts()
+    mount_order_findings = find_mount_order_problems()
 
     # Build warnings: live checks + startup-style checks
     warnings = _get_warnings(pools, recent, threshold, waiting_tasks)
-    for row in unreachable_mounts:
-        warnings.append(
-            f"{row['name']} is mounted at {row['mountpoint']} but the path is "
-            "unreachable (bad mount order) — use Repair Mount Order"
-        )
+    warnings.extend(_mount_order_warning(row) for row in mount_order_findings)
     # One multiplexed, batched ssh round-trip per remote host feeds the
     # Configuration card and, when its TTL expires, the fence check below.
     node_cfg = _get_node_config()
@@ -1866,7 +1863,7 @@ def _gather_dashboard_data(app):
         "warnings": warnings,
         "config_data": config_data,
         "active_locks": active_locks,
-        "unreachable_mounts": unreachable_mounts,
+        "mount_order_findings": mount_order_findings,
     }
 
 
@@ -1909,7 +1906,7 @@ def _update_dashboard_ui(app, data):
 
     # Update the contextual "Fix Locks" and "Repair Mount Order" buttons
     _update_fix_locks_button(app, data["stale_count"])
-    _update_repair_mount_order_button(app, data["unreachable_mounts"])
+    _update_repair_mount_order_button(app, data["mount_order_findings"])
 
     app.dashboard_config_frame.show_all()
     app.dashboard_pool_frame.show_all()
@@ -2836,11 +2833,26 @@ def _update_fix_locks_button(app, stale_count):
         app._fix_locks_button.set_sensitive(stale_count > 0)
 
 
-def _update_repair_mount_order_button(app, unreachable_mounts):
+def _mount_order_warning(row):
+    """Return the Dashboard Warnings line for one mount-order finding."""
+    if row.get("kind") == "unmounted_parent":
+        described = describe_mounted_children(row.get("children", []))
+        return (
+            f"{row['name']} is not mounted but {described.subject} mounted beneath "
+            f"{row['mountpoint']} (bad mount order) — mounting {row['name']} would "
+            f"cover {described.pronoun}; use Repair Mount Order"
+        )
+    return (
+        f"{row['name']} is mounted at {row['mountpoint']} but the path is "
+        "unreachable (bad mount order) — use Repair Mount Order"
+    )
+
+
+def _update_repair_mount_order_button(app, findings):
     """Enable or disable the Repair Mount Order button based on detection."""
     button = getattr(app, "_repair_mount_order_button", None)
     if button is not None:
-        button.set_sensitive(bool(unreachable_mounts))
+        button.set_sensitive(bool(findings))
 
 
 def on_dashboard_repair_mount_order(app):

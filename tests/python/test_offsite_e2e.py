@@ -18,6 +18,7 @@ pytest front end.
 """
 
 import importlib
+import os
 import sys
 import time
 
@@ -66,12 +67,17 @@ class BackupRunnerExecutor:
         # prune scenario accepts the checkagainst removal gate).
         self.answer = "n"
 
-    def run_step(self, step, timeout=None, prefeed=""):
+    def run_step(self, step, timeout=None, prefeed="", msg_level=None):
+        """Run one step; *msg_level* is exported for the child (VERB lines)."""
         timeout = timeout or self.timeout
         captured = []
         prompts = []
         done = {}
         watchdog = {"hit": False}
+        saved_level = os.environ.get("ZFSUTILITIES_MSG_LEVEL")
+        if msg_level:
+            # BackupRunner builds the child environment from os.environ.
+            os.environ["ZFSUTILITIES_MSG_LEVEL"] = msg_level
 
         def on_input_event(runner, event, uuid, text=None):
             if str(event).lower() == "req":
@@ -101,12 +107,18 @@ class BackupRunnerExecutor:
             return False
 
         started = time.monotonic()
-        GLib.timeout_add(int(timeout * 1000), on_timeout)
-        runner.start(on_complete=on_complete)
-        if prefeed:
-            runner.send_input(prefeed.strip())
-        if not done:
-            loop.run()
+        try:
+            GLib.timeout_add(int(timeout * 1000), on_timeout)
+            runner.start(on_complete=on_complete)
+            if prefeed:
+                runner.send_input(prefeed.strip())
+            if not done:
+                loop.run()
+        finally:
+            if saved_level is None:
+                os.environ.pop("ZFSUTILITIES_MSG_LEVEL", None)
+            else:
+                os.environ["ZFSUTILITIES_MSG_LEVEL"] = saved_level
         return e2e.StepResult(
             rc=done.get("rc"),
             output="\n".join(captured),

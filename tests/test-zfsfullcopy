@@ -23,6 +23,8 @@ send-receive() {
     echo "send-receive called with: $*" >> "$ZFSFULLCOPY_STATE/send-receive.calls"
     echo "doincrementals=$doincrementals" \
         >> "$ZFSFULLCOPY_STATE/send-receive.calls"
+    echo "dointermediates=${dointermediates:-}" \
+        >> "$ZFSFULLCOPY_STATE/send-receive.calls"
     echo "force=$force" >> "$ZFSFULLCOPY_STATE/send-receive.calls"
     echo "commsnap_mostrecent=$commsnap_mostrecent" \
         >> "$ZFSFULLCOPY_STATE/send-receive.calls"
@@ -161,6 +163,10 @@ test_fullcopy_sets_full_copy_parameters() {
     assert_rc 0 "$rc"
     assert_contains "$(cat "$_state_dir/send-receive.calls")" \
         "doincrementals=N"
+    # A full copy honors dointermediates: the restore asks for 'Y' so the
+    # two-step transfer keeps every intermediate snapshot.
+    assert_contains "$(cat "$_state_dir/send-receive.calls")" \
+        "dointermediates=Y"
     assert_contains "$(cat "$_state_dir/send-receive.calls")" "force=Y"
     assert_contains "$(cat "$_state_dir/send-receive.calls")" \
         "commsnap_mostrecent=OLDEST"

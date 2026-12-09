@@ -92,7 +92,10 @@ _OFFSITE_VAR_TOOLTIPS = {
     "endwith": "Skip everything after the first dataset matching this pattern (the match is kept).",
     "applyholds": "Y = apply offsite-<pool> holds after each offsite step.",
     "doincrementals": "Y = incremental send from the most recent common snapshot; N = full send.",
-    "dointermediates": "Y = include all intermediate snapshots (-I); N = skip them (-i).",
+    "dointermediates": (
+        "Y = include all intermediate snapshots (-I); N = skip them (-i); "
+        "a full copy then sends only the newest snapshot whose label matches nextsnap."
+    ),
     "allow_destructive": (
         "Y = a full copy may destroy an existing populated destination dataset and its children."
     ),

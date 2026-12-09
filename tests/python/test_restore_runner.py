@@ -159,6 +159,21 @@ class TestBuildRestoreCommand(unittest.TestCase):
         self.assertIn("Part one: Full copy using the oldest available snapshot.", script)
         self.assertIn("Part two: Incremental copy of remaining snapshots.", script)
 
+    def test_both_parts_request_intermediate_snapshots(self):
+        # A full copy honors dointermediates: Part one asks for 'Y' so its
+        # two-step transfer carries every snapshot, and Part two keeps 'Y'.
+        step = rr.build_restore_command(
+            source="backuppool/threeamigos/proxmox",
+            removequalifiers=1,
+            destfs="threeamigos",
+            parent_dir="/usr/local/lib/zfsutilities/current/bin",
+            advanced_vars={},
+        )
+        script = " ".join(step.command)
+        self.assertIn('doincrementals="N"; dointermediates="Y"; ', script)
+        self.assertIn('doincrementals="Y"; dointermediates="Y"; ', script)
+        self.assertNotIn('dointermediates="N"', script)
+
     def test_payload_enables_restore_resume(self):
         step = rr.build_restore_command(
             source="backuppool/threeamigos/proxmox",

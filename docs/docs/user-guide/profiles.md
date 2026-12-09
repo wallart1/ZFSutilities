@@ -184,9 +184,13 @@ the offsite source/includes (for example, back up `NVME1/proxmox` instead of
   top-down or via `zfs mount -a`) before re-running the profile. A missing
   destination directory on a *clean* chain is created automatically below the
   deepest dataset mountpoint, so a fresh destination needs no manual setup.
-  The Dashboard detects unreachable mounts on its own and enables **Repair
+  The Dashboard detects unreachable mounts on its own, and also the state
+  that precedes them — a dataset left unmounted while its children are
+  mounted. It enables **Repair
   Mount Order**, so fixing the condition is one approved action rather than a
-  shell session.
+  shell session. When the unmounted dataset on a destination path has mounted
+  children, the WARN points at that repair instead of at a manual mount,
+  which would cover the children.
 - A run cancelled from the Dashboard (or by SIGTERM/SIGINT to the runner)
   finishes with `rc=125`, a `cancelled` history entry, and a `# END: cancelled`
   session trailer — distinct from a failure. The in-flight step is terminated

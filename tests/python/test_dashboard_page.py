@@ -5070,7 +5070,7 @@ class TestFixIscsiButton(unittest.TestCase):
 
 
 class TestDashboardMountOrderRepair(unittest.TestCase):
-    """The Dashboard flags unreachable mounts and offers the repair."""
+    """The Dashboard flags mount-order findings and offers the repair."""
 
     def test_repair_button_sensitivity_follows_findings(self):
         app = MagicMock()
@@ -5080,6 +5080,13 @@ class TestDashboardMountOrderRepair(unittest.TestCase):
         app_empty = MagicMock()
         dp._update_repair_mount_order_button(app_empty, [])
         app_empty._repair_mount_order_button.set_sensitive.assert_called_once_with(False)
+
+    def test_repair_button_enabled_by_an_unmounted_parent_alone(self):
+        app = MagicMock()
+        dp._update_repair_mount_order_button(
+            app, [{"name": "tank", "kind": "unmounted_parent", "children": []}]
+        )
+        app._repair_mount_order_button.set_sensitive.assert_called_once_with(True)
 
     def test_repair_button_missing_is_tolerated(self):
         import types
@@ -5095,10 +5102,19 @@ class TestDashboardMountOrderRepair(unittest.TestCase):
         mock_run.assert_called_once_with(app, scope=None)
         mock_refresh.assert_called_once()
 
-    def test_gather_reports_unreachable_mounts_as_warnings(self):
-        app = MagicMock()
-        app.config = {"backup": {"pull_steps": ["x"]}, "offsite": {"steps": ["x"]}}
-        rows = [{"name": "tank/proxmox", "mountpoint": "/tank/proxmox"}]
+    @staticmethod
+    def _parent(name="NVME1", children=("proxmox", "zfsutilities")):
+        return {
+            "name": name,
+            "mountpoint": f"/{name}",
+            "kind": "unmounted_parent",
+            "children": [
+                {"name": f"{name}/{child}", "mountpoint": f"/{name}/{child}"} for child in children
+            ],
+        }
+
+    def _gather(self, app, findings):
+        """Run _gather_dashboard_data with the standard patches and *findings*."""
         with (
             patch.object(dp, "_get_pool_health", return_value=[]),
             patch.object(dp, "_get_recent_entries", return_value=[]),
@@ -5110,21 +5126,50 @@ class TestDashboardMountOrderRepair(unittest.TestCase):
             patch("scrub_manager.get_all_pool_scrub_states", return_value={}),
             patch.object(dp, "_collect_running_tasks", return_value=[]),
             patch.object(dp, "list_active_locks", return_value=[]),
-            patch("zfs_repository.find_unreachable_mounts", return_value=rows),
+            patch("zfs_repository.find_mount_order_problems", return_value=findings),
             patch.object(dp, "_get_warnings", return_value=[]),
             patch("feature_config.get_pools", return_value=["tank"]),
             patch("feature_config.get_checkagainst", return_value={"pool": "*"}),
             patch.object(dp, "_get_disk_wear_warnings", return_value=[]),
             patch.object(dp, "_gather_config_section_data", return_value={}),
         ):
-            data = dp._gather_dashboard_data(app)
-        self.assertEqual(data["unreachable_mounts"], rows)
+            return dp._gather_dashboard_data(app)
+
+    @staticmethod
+    def _app():
+        app = MagicMock()
+        app.config = {"backup": {"pull_steps": ["x"]}, "offsite": {"steps": ["x"]}}
+        return app
+
+    def test_gather_reports_unreachable_mounts_as_warnings(self):
+        rows = [{"name": "tank/proxmox", "mountpoint": "/tank/proxmox", "kind": "unreachable"}]
+        data = self._gather(self._app(), rows)
+        self.assertEqual(data["mount_order_findings"], rows)
         self.assertTrue(
             any(
-                "tank/proxmox is mounted at /tank/proxmox" in warning
+                "tank/proxmox is mounted at /tank/proxmox but the path is "
+                "unreachable (bad mount order) — use Repair Mount Order" in warning
                 for warning in data["warnings"]
             )
         )
+
+    def test_gather_reports_unmounted_parents_as_warnings(self):
+        # The stewie shape (2026-12-06): pool root canmount=noauto and not
+        # mounted, both children mounted beneath it.
+        rows = [self._parent()]
+        data = self._gather(self._app(), rows)
+        self.assertEqual(data["mount_order_findings"], rows)
+        self.assertIn(
+            "NVME1 is not mounted but NVME1/proxmox and NVME1/zfsutilities are mounted "
+            "beneath /NVME1 (bad mount order) — mounting NVME1 would cover them; "
+            "use Repair Mount Order",
+            data["warnings"],
+        )
+
+    def test_unmounted_parent_warning_folds_a_long_child_list(self):
+        warning = dp._mount_order_warning(self._parent(children=("a", "b", "c", "d")))
+        self.assertIn("NVME1/a, NVME1/b, NVME1/c and 1 more are mounted beneath /NVME1", warning)
+        self.assertIn("would cover them", warning)
 
     def test_gather_reports_pool_identity_as_warnings(self):
         app = MagicMock()
@@ -5146,7 +5191,7 @@ class TestDashboardMountOrderRepair(unittest.TestCase):
             patch("scrub_manager.get_all_pool_scrub_states", return_value={}),
             patch.object(dp, "_collect_running_tasks", return_value=[]),
             patch.object(dp, "list_active_locks", return_value=[]),
-            patch("zfs_repository.find_unreachable_mounts", return_value=[]),
+            patch("zfs_repository.find_mount_order_problems", return_value=[]),
             patch.object(dp, "_get_warnings", return_value=[]),
             patch("feature_config.get_pools", return_value=["tank"]),
             patch("feature_config.get_checkagainst", return_value={"pool": "*"}),
