@@ -1106,6 +1106,25 @@ test_lvm_filter_two_settings_are_refused() {
     test_pass
 }
 
+test_lvm_filter_same_named_group_is_left_to_the_proofs() {
+    test_start "a hidden group that carries the root's own name is not mistaken for" \
+        "an active one; the proofs judge the candidate"
+
+    make_world
+    write_lvm_world
+    printf '%s\n' '  /dev/nvme0n1p3 pve' '  /dev/sda pve' '  /dev/sdb ' > "$_mock_pvs_wide"
+    run_script --dry-run --only lvm-filter
+    if [[ $rc -ne 0 || "$out" != *"pve (another group of that name) on /dev/sda"* \
+            || "$out" != *"would set global_filter"* \
+            || "$out" == *"is active on this host"* ]]; then
+        test_fail "rc=$rc; output:\n$out"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
 test_lvm_filter_active_hidden_group_is_refused() {
     test_start "a guest's volume group that is active on the host is never hidden"
 
@@ -1379,6 +1398,7 @@ test_lvm_filter_dry_run_names_the_candidate
 test_lvm_filter_apply_rewrites_the_file_and_the_images
 test_lvm_filter_adds_a_missing_setting
 test_lvm_filter_two_settings_are_refused
+test_lvm_filter_same_named_group_is_left_to_the_proofs
 test_lvm_filter_active_hidden_group_is_refused
 test_lvm_filter_wrong_filtered_scan_is_refused
 test_lvm_filter_partial_root_group_is_refused

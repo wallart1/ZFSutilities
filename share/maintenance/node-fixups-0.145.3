@@ -541,13 +541,17 @@ _lvm_filter_scan() {
                 "from the host's LVM"
             continue
         fi
-        [[ "$vg_name" != "$vg" ]] || vg_name="$vg (another group of that name)"
-        _note "lvm-filter: would hide the volume group $vg_name on $pv_name" \
-            "from the host's LVM"
-        # An active group has device-mapper volumes of its own name.
-        if compgen -G "$fix_mapper_dir/${vg_name%% *}-*" > /dev/null; then
+        if [[ "$vg_name" == "$vg" ]]; then
+            # A group of the root's own name: were the host to activate
+            # it, its device-mapper volumes could not be told from the
+            # root's. The proofs below judge the candidate for that case.
+            vg_name="$vg (another group of that name)"
+        elif compgen -G "$fix_mapper_dir/$vg_name-*" > /dev/null; then
+            # An active group has device-mapper volumes of its own name.
             active=1
         fi
+        _note "lvm-filter: would hide the volume group $vg_name on $pv_name" \
+            "from the host's LVM"
     done <<< "$wide"
     if (( ! hidden )); then
         _note "lvm-filter: no volume group other than the root's is visible to the" \
