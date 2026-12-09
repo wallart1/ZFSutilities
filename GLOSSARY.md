@@ -4,7 +4,7 @@
 
 
 Plain-language definitions of terms as they are actually used in this
-repository — in agent work reports, SESSION_NOTES.md, CI output, and the
+repository — in agent work reports, the session notes, CI output, and the
 docs. Entries are added alphabetically as jargon comes to light, without
 waiting for a request; a term belongs here the moment a report has to
 pause to explain it.
@@ -717,6 +717,18 @@ its own history; finished work is merged from a lane into the main
 repository, and the lanes are then fast-forwarded to match. Lanes let
 several sessions work at the same time without stepping on each other.
 
+## lane working file
+
+The file where one lane keeps its working notes while it develops:
+`session-notes/<lane>.md` at the repository root. Only that lane writes
+the file, so a lane merge never has to combine two versions of it.
+
+The [publication pass](#publication-pass) reads every lane's working file,
+moves undocumented gotchas and open threads into `SESSION_NOTES.md`, and
+clears the file. Cleared notes remain recoverable from git. Compare
+`SESSION_NOTES.md`, which holds only the notes that outlive one
+development cycle. See [Lane](#lane).
+
 ## linked clone
 
 A Proxmox clone that shares the template's disk blocks instead of
@@ -1134,6 +1146,16 @@ answer as it would in a terminal window. Scripts test for a terminal with
 test therefore runs in GUI and terminal sessions but not under the test
 suites, whose input is a pipe. `tests/pty_run.py` gives a test child a PTY
 so such code can be exercised.
+
+## publication pass
+
+The steps that publish a release on GitHub and then tidy the repository.
+After the push, the tag and the release, the pass cleans up the session
+notes and prunes published entries from the records under
+`tests/integrated/`. The pass also refreshes the base VMs that the
+integrated tests use, lists the unresolved work, and verifies CI. For
+the session notes, the pass folds every lane's working file into
+`SESSION_NOTES.md` and then prunes that file.
 
 ## pv
 

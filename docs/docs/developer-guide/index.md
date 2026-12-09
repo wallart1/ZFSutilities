@@ -22,13 +22,15 @@ relevant to developers working on ZFS Utilities.
 
 | Directory               | Contents                            |
 | ----------------------- | ----------------------------------- |
-| `/` (root)  | Project root (`bin/`, `lib/`, `python/`, `docs/`, `share/`, `tests/`) |
+| `/` (root)  | Project root (`bin/`, `lib/`, `python/`, `docs/`, `share/`, `tests/`, `session-notes/`, `spikes/`) |
 | `bin/`      | Executable bash scripts                                             |
 | `lib/`      | Sourced shell libraries                                             |
 | `python/`   | GTK GUI frontend and Python helpers                                 |
 | `docs/`     | This documentation                                                  |
 | `share/`    | Static resources, templates, and sample configurations              |
 | `tests/`    | Bash and Python test suites                                         |
+| `session-notes/` | Each lane's working notes |
+| `spikes/` | Charting proof-of-concept scripts (see [GUI Charting](charting.md)) |
 
 ## Key Dependencies
 

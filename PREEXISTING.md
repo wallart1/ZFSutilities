@@ -41,3 +41,53 @@
 - 2026-12-09: the dry run on the node, with the corrected task, names exactly the four devices above (two `itfvg`, two guest `pve`) as what the filter would hide, proposes admitting only the local NVMe partition, and passed its three LVM proofs. Not applied yet: the apply and the reboot that proves the boot path are the operator's. The entry stays until then.
 - 0.145.3 ships the repair: `node-fixups-0.145.3` (task `lvm-filter`, installation guide, "Node follow-up tasks after activating 0.145.3") builds the allow-list from the devices that back the active volumes of the root's group, proves it with LVM before the file is written (the filtered scan lists exactly those devices, the root's group stays whole, no duplicate-name warning remains), refreshes every initramfs image and reads its copy back, and restores the previous file when any step fails. The task refuses while a hidden group is active on the host, and on a node where the root's disk carries a name the kernel gives in the order it finds the disks (the storage node's boot disk is named that way, so the task will refuse there if that node's LVM sees another group); it has nothing to do on a node whose root filesystem is not on a logical volume. The entry stays here until the node has been checked after the run (the reboot that proves the boot path is the operator's).
 - Acceptable to leave in place: nothing fails today, and the warnings alone are not a reason to edit a boot-critical file by hand.
+
+---
+
+## GLOSSARY.md: two entries sit outside the alphabetical order
+
+- Where: `GLOSSARY.md`. `device filter` stands before `deferred
+  destruction` and `DEL`. `initramfs` stands before `idle bound` and
+  `in-place edit`. Seen 2026-12-09, while two entries were added to the
+  file.
+- Cause: the glossary sorts its headings by lower-cased characters, and a
+  hyphen sorts before the letters. The usual check compares each heading
+  with the next one. That check finds the two pairs that touch. It cannot
+  see that `initramfs` belongs after `in-place edit`, because `idle bound`
+  stands between them.
+- What is fine today: every entry is present and complete. Only the order
+  is wrong, so a reader who scans by alphabet may overlook an entry.
+- Why it matters: the glossary is the index that decodes reports. In
+  alphabetical order, a reader finds a term without searching.
+- Fix direction: move `device filter` after `DEL`. Move `initramfs` after
+  `in-place edit`. Both are block moves that change no text. Check the
+  result with a sort of all headings, not only of neighbouring pairs.
+
+---
+
+## Tests: a parallel full run can lose a live suite's mock state directory (`test-zfshold` failed that way)
+
+- Where: `tests/test-lib.sh`, the sweep for stale mock state directories
+  that runs when the library is sourced (the loop over
+  `/tmp/mock_zfs_state_*`). Seen 2026-12-09, in a full run without soaks
+  on the development host.
+- Symptom: `test-zfshold` failed while other suites ran in parallel. From
+  its second test on, the suite's mock state directory
+  `/tmp/mock_zfs_state_<pid>` was gone, so the suite could not read or
+  write its `holds` file. Run on its own, the suite passed. The same code
+  passed in CI on 2026-12-09.
+- Cause: not established. The sweep removes every mock state directory
+  whose owning process no longer answers `kill -0`. A sweep that runs in
+  another suite, or in a child process that sources `test-lib.sh`, is the
+  likeliest way for a live suite's directory to disappear.
+- What is fine today: a standalone run and CI are green. Only the parallel
+  full run on the development host showed the failure.
+- Why it matters: a full run can turn red with no change in the
+  repository, and the report then names a suite that has no defect.
+- Fix direction: run the full suite again and note which suites share a
+  parallel batch with `test-zfshold`. Then make the sweep leave a live
+  suite's directory alone, or give each suite a directory that no other
+  process can mistake for stale.
+- Side find: with the suite's clock file missing, the mocked `date`
+  printed nothing. The headless-deadline comparison in `bin/zfshold` then
+  stopped with a bash arithmetic syntax error instead of a log line.

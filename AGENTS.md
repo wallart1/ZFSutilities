@@ -85,6 +85,10 @@ There are times during development activities when you will encounter issues or 
 > Two ruff format nits remain in zfs_repository.py/test_zfs_repository.py — they sit in code from
      your uncommitted changes that I didn't touch, so I left them alone.
 
+## Session notes
+
+Session, progress notes, and notes to yourself are to be kept in your lane's working file, session-notes/<lane>.md in the repository root, never in AGENTS.md. Leave SESSION_NOTES.md unchanged during a development cycle; the publication pass folds the working files into it.
+
 ## Project Overview
 
 ZFS Utilities is a collection of bash and Python scripts and a GUI for managing ZFS backup,

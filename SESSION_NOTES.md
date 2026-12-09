@@ -1,11 +1,15 @@
 # SESSION_NOTES.md
 
-Session notes, progress notes, and notes to myself. Per the root `AGENTS.md`
-Hard Rules, these live here — never in AGENTS.md (which is user-owned). I
-maintain this file and remove obsolete entries as work evolves: an entry is
-obsolete once its cycle is committed, durable knowledge belongs in `docs/`
-or PREEXISTING.md, and only undocumented gotchas and active threads are kept
-here. Pruned history remains recoverable from git.
+Notes that outlive one development cycle: the publication-pass records,
+undocumented gotchas, and active or parked threads. Each lane keeps its
+session and progress notes in its own working file under `session-notes/`.
+The publication pass folds those files into this one. Per the root
+`AGENTS.md` Hard Rules, notes never go in AGENTS.md, which is user-owned.
+
+I maintain this file and remove obsolete entries as work evolves. An entry
+is obsolete once its cycle is committed. Durable knowledge belongs in
+`docs/` or PREEXISTING.md, and only undocumented gotchas and active threads
+are kept here. Pruned history remains recoverable from git.
 
 ## Publication passes (condensed 2026-12-09; each pass pruned that cycle's entries)
 
@@ -53,8 +57,11 @@ here. Pruned history remains recoverable from git.
   (zfstestvm1, zfstestvm2); the Unresolved register was rewritten in the
   user's plan dir. The three owner items of the 0.145.2 pass are closed:
   pub2 and pub3 stand at 16a14b4, and the GitHub dependency graph lists
-  the 0.145.0 manifest (read 2026-12-09). PREEXISTING.md keeps one entry,
-  the tweety LVM filter, whose apply and reboot are the operator's.
+  the 0.145.0 manifest (read 2026-12-09). CI was red on the release push;
+  two repairs on the same day made it green again (see the gotchas below).
+  PREEXISTING.md keeps two entries: the tweety LVM filter, whose apply and
+  reboot are the operator's, and the runner image the CI test jobs follow
+  (an owner decision).
 
 ## Persistent gotchas (not documented in docs/)
 
