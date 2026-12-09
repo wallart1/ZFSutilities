@@ -54,7 +54,7 @@ from profile_dialogs import (
 )
 from runner_factory import new_dataset_action_runner
 from workload_profiles import ZFS_GET_PROPERTIES, match_profile
-from zfs_repository import find_unreachable_mounts, zvol_device_path
+from zfs_repository import find_mount_order_problems, zvol_device_path
 
 # ---------------------------------------------------------------------------
 # Page builder
@@ -340,29 +340,52 @@ def refresh_datasets_page(app, pool_filter=None):
     _update_ds_mount_order_warning(app)
 
 
+def _mount_order_problem_text(findings):
+    """Return the banner's statement of *findings*, one clause per kind."""
+    unreachable = [row for row in findings if row.get("kind") != "unmounted_parent"]
+    parents = [row for row in findings if row.get("kind") == "unmounted_parent"]
+    clauses = []
+    if unreachable:
+        count = len(unreachable)
+        dataset_word = "dataset" if count == 1 else "datasets"
+        owner = "its" if count == 1 else "their"
+        path_word = "path" if count == 1 else "paths"
+        clauses.append(
+            f"{count} mounted {dataset_word} cannot be reached through "
+            f"{owner} mountpoint {path_word}"
+        )
+    if parents:
+        count = len(parents)
+        dataset_word = "dataset" if count == 1 else "datasets"
+        verb = "is" if count == 1 else "are"
+        owner = "its" if count == 1 else "their"
+        clauses.append(f"{count} {dataset_word} {verb} not mounted while {owner} children are")
+    if len(clauses) == 2:
+        return f"{clauses[0]}, and {clauses[1]}"
+    return clauses[0]
+
+
 def _update_ds_mount_order_warning(app):
     """Show or hide the mount-order warning banner for the Datasets page.
 
-    Runs the same unreachable-mount check the Dashboard refresh uses. With
-    findings the banner states the problem and points at the Dashboard,
-    which names each dataset and offers the repair; without findings (or
-    when the mount state cannot be queried — the detector returns []) the
-    banner stays hidden.
+    Runs the same mount-order check the Dashboard refresh uses: mounted
+    datasets that cannot be reached, and datasets left unmounted while
+    their children are mounted. With findings the banner states the
+    problem and points at the Dashboard, which names each dataset and
+    offers the repair; without findings (or when the mount state cannot be
+    queried — the detector returns []) the banner stays hidden.
     """
     label = getattr(app, "_ds_mount_order_warning", None)
     if label is None:
         return
-    unreachable = find_unreachable_mounts()
-    if not unreachable:
+    findings = find_mount_order_problems()
+    if not findings:
         label.set_visible(False)
         return
-    count = len(unreachable)
-    dataset_word = "dataset" if count == 1 else "datasets"
     label.set_markup(
         f"<span foreground='#CC0000'>⚠</span> <b>Mount order problem:</b> "
-        f"{count} mounted {dataset_word} cannot be reached through "
-        "their mountpoint paths. Go to the Dashboard — its Warnings list "
-        "names them, and its <b>Repair Mount Order</b> action fixes them."
+        f"{_mount_order_problem_text(findings)}. Go to the Dashboard — its Warnings "
+        "list names them, and its <b>Repair Mount Order</b> action fixes them."
     )
     label.set_visible(True)
 

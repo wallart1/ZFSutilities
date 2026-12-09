@@ -2230,23 +2230,44 @@ class TestOnDatasetsSeverClone(unittest.TestCase):
 class TestMountOrderWarning(unittest.TestCase):
     """_update_ds_mount_order_warning shows the Dashboard pointer only with findings."""
 
+    UNREACHABLE = (
+        {"name": "tank/a", "mountpoint": "/tank/a", "kind": "unreachable"},
+        {"name": "tank/b", "mountpoint": "/tank/b", "kind": "unreachable"},
+    )
+
+    @staticmethod
+    def _parent(name="tank"):
+        return {
+            "name": name,
+            "mountpoint": f"/{name}",
+            "kind": "unmounted_parent",
+            "children": [{"name": f"{name}/a", "mountpoint": f"/{name}/a"}],
+        }
+
     def _app(self):
         return SimpleNamespace(_ds_mount_order_warning=MagicMock())
 
-    def test_hidden_when_no_unreachable_mounts(self):
+    def _markup_for(self, findings):
         app = self._app()
-        with patch.object(dp, "find_unreachable_mounts", return_value=[]):
+        with patch.object(dp, "find_mount_order_problems", return_value=findings):
+            dp._update_ds_mount_order_warning(app)
+        return app._ds_mount_order_warning.set_markup.call_args.args[0]
+
+    def test_hidden_when_no_findings(self):
+        app = self._app()
+        with patch.object(dp, "find_mount_order_problems", return_value=[]):
             dp._update_ds_mount_order_warning(app)
         app._ds_mount_order_warning.set_markup.assert_not_called()
         app._ds_mount_order_warning.set_visible.assert_called_once_with(False)
 
     def test_shown_with_count_and_dashboard_pointer(self):
         app = self._app()
+        # Rows without a kind are unreachable mounts, the first finding kind.
         findings = [
             {"name": "tank/a", "mountpoint": "/tank/a"},
             {"name": "tank/b", "mountpoint": "/tank/b"},
         ]
-        with patch.object(dp, "find_unreachable_mounts", return_value=findings):
+        with patch.object(dp, "find_mount_order_problems", return_value=findings):
             dp._update_ds_mount_order_warning(app)
         label = app._ds_mount_order_warning
         markup = label.set_markup.call_args.args[0]
@@ -2255,11 +2276,20 @@ class TestMountOrderWarning(unittest.TestCase):
         self.assertIn("Repair Mount Order", markup)
         label.set_visible.assert_called_once_with(True)
 
+    def test_unreachable_mounts_keep_their_wording(self):
+        self.assertEqual(
+            self._markup_for(list(self.UNREACHABLE)),
+            "<span foreground='#CC0000'>⚠</span> <b>Mount order problem:</b> "
+            "2 mounted datasets cannot be reached through their mountpoint paths. "
+            "Go to the Dashboard — its Warnings list names them, and its "
+            "<b>Repair Mount Order</b> action fixes them.",
+        )
+
     def test_singular_count_wording(self):
         app = self._app()
         with patch.object(
             dp,
-            "find_unreachable_mounts",
+            "find_mount_order_problems",
             return_value=[{"name": "tank/a", "mountpoint": "/tank/a"}],
         ):
             dp._update_ds_mount_order_warning(app)
@@ -2267,8 +2297,39 @@ class TestMountOrderWarning(unittest.TestCase):
         self.assertIn("1 mounted dataset cannot", markup)
         self.assertNotIn("datasets", markup)
 
+    def test_unmounted_parent_wording(self):
+        markup = self._markup_for([self._parent()])
+        self.assertIn(
+            "<b>Mount order problem:</b> 1 dataset is not mounted while its children "
+            "are. Go to the Dashboard",
+            markup,
+        )
+        self.assertNotIn("cannot be reached", markup)
+
+    def test_plural_unmounted_parent_wording(self):
+        markup = self._markup_for([self._parent("tank"), self._parent("other")])
+        self.assertIn("2 datasets are not mounted while their children are.", markup)
+
+    def test_singular_unreachable_mount_wording(self):
+        # One unreachable mount reads in the singular: "its mountpoint path".
+        markup = self._markup_for(list(self.UNREACHABLE[:1]))
+        self.assertIn(
+            "<b>Mount order problem:</b> 1 mounted dataset cannot be reached through "
+            "its mountpoint path. ",
+            markup,
+        )
+        self.assertNotIn("their", markup)
+
+    def test_both_kinds_are_stated(self):
+        markup = self._markup_for([self.UNREACHABLE[0], self._parent()])
+        self.assertIn(
+            "1 mounted dataset cannot be reached through its mountpoint path, "
+            "and 1 dataset is not mounted while its children are.",
+            markup,
+        )
+
     def test_noop_without_label(self):
         app = SimpleNamespace()
-        with patch.object(dp, "find_unreachable_mounts") as detector:
+        with patch.object(dp, "find_mount_order_problems") as detector:
             dp._update_ds_mount_order_warning(app)
         detector.assert_not_called()

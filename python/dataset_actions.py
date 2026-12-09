@@ -36,8 +36,11 @@ from gui_helpers import (
 )
 from runner_factory import new_dataset_action_runner
 from zfs_repository import (
-    find_unreachable_mounts,
+    describe_mounted_children,
+    find_mount_order_problems,
+    lies_beneath,
     mount_order_property_fixes,
+    mounted_beneath,
     mountpoint_unreachable,
     mounts_stacked_on,
     zvol_device_path,
@@ -680,17 +683,76 @@ def _lock_conflict_reason(targets, exc):
     return "; ".join(parts) if parts else str(exc)
 
 
-def _mount_dataset_targets(targets, dataset=None):
+def _covered_children_reason(target, repo):
+    """Return why mounting *target* is refused, or None when no mounted child is beneath it.
+
+    Mounting a dataset over children that are already mounted covers them
+    — the shadowed-mount fault — so Mount refuses and sends the operator to
+    Repair Mount Order, which brings the children down first. Only
+    reachable children count: an unreachable one is an orphan whose
+    recovery is remounting this dataset. A mount state that cannot be
+    listed refuses as well, since the mount cannot be shown to cover
+    nothing.
+    """
+    try:
+        mountpoint = repo.get_property(target, "mountpoint")
+    except (subprocess.CalledProcessError, FileNotFoundError) as e:
+        log_msg(f"WARN: Error resolving mountpoint for {target}: {e}")
+        return f"{target}: could not read its mountpoint ({e})"
+    if not mountpoint or not mountpoint.startswith("/"):
+        return None  # legacy/none: zfs mount answers for itself
+    children = mounted_beneath(mountpoint, reachable_only=True)
+    if children is None:
+        log_msg(
+            f"WARN: Cannot mount {target}: could not list the mounted filesystems "
+            f"beneath {mountpoint} to show the mount would cover none"
+        )
+        return f"{target}: could not verify that nothing is mounted beneath {mountpoint}"
+    if not children:
+        return None
+    described = describe_mounted_children(children)
+    log_msg(
+        f"WARN: Cannot mount {target}: {described.subject} mounted beneath "
+        f"{mountpoint}; mounting it would cover {described.pronoun} — use Repair "
+        "Mount Order on the Dashboard"
+    )
+    return (
+        f"{target}: {described.subject} mounted beneath it; mounting it would "
+        f"cover {described.pronoun} — use Repair Mount Order on the Dashboard"
+    )
+
+
+def _mount_dataset_targets(targets, repo, dataset=None):
     """Mount *targets* root-first under write locks; return None if all mounted.
 
     The write locks are held only for the duration of the mount commands and
     are released on any exit path. *dataset* only labels the lock-conflict
-    warning; it defaults to the deepest target. On failure (a lock conflict
-    or a failed zfs mount) the WARN is logged as before and a one-line reason
-    string is returned for the caller to surface to the user.
+    warning; it defaults to the deepest target. Before any lock or mount,
+    a target with reachable mounted children beneath it is refused (see
+    ``_covered_children_reason``): mounting it would cover them. The same
+    check runs again under the lock, because the lock can wait for another
+    operation that mounts a child of a target meanwhile. On failure (that
+    refusal, a lock conflict, or a failed zfs mount) the WARN is logged and
+    a one-line reason string is returned for the caller to surface to the
+    user.
     """
+
+    def _refused():
+        """Return the first target's reason to refuse, or None."""
+        for target in targets:
+            reason = _covered_children_reason(target, repo)
+            if reason is not None:
+                return reason
+        return None
+
+    reason = _refused()
+    if reason is not None:
+        return reason
     try:
         with zlm.locks("w", targets):
+            reason = _refused()
+            if reason is not None:
+                return reason
             for target in targets:
                 result = subprocess.run(
                     ["sudo", "zfs", "mount", target],
@@ -737,7 +799,7 @@ def _mount_one_dataset(item, repo, app):
     if not targets_to_mount:
         return None
 
-    return _mount_dataset_targets(targets_to_mount, dataset)
+    return _mount_dataset_targets(targets_to_mount, repo, dataset)
 
 
 def _mount_one_snapshot(item, repo, app):
@@ -863,7 +925,7 @@ def _offer_snapshot_parent_mounts(snap_items, repo, app):
     if response != Gtk.ResponseType.OK:
         return
 
-    reason = _mount_dataset_targets(mount_list)
+    reason = _mount_dataset_targets(mount_list, repo)
     if reason:
         _warn_busy(app, "Could not mount parent dataset(s)", reason)
         log_msg(
@@ -1433,40 +1495,62 @@ def plan_mount_repair(app, scope=None):
     """Compute a mount-order repair plan; return None when nothing is wrong.
 
     *scope* limits the repair to one dataset subtree (the Datasets-page
-    action); None considers every unreachable mount (the Dashboard offer).
-    The plan dict carries: ``rows`` (the erroneous mounts), ``unmount``
-    (every currently mounted member of the affected set, deepest first),
+    action); None considers every finding (the Dashboard offer). The plan
+    dict carries: ``rows`` (the findings), ``unmount`` (every currently
+    mounted member of the affected set, deepest mountpoint first),
     ``remount`` (every mountable member — canmount != off — shallowest
-    first), and ``property_fixes`` (the canmount corrections that make the
-    correct order survive reboots). The affected set is the erroneous
-    mounts plus all their dataset-name ancestors.
+    mountpoint first), and ``property_fixes`` (the canmount corrections
+    that make the correct order survive reboots). The affected set is each
+    finding plus all its dataset-name ancestors — and, for an unmounted
+    parent, its mounted children with theirs: they have to come down
+    before the parent can go up beneath them. Order follows mountpoints,
+    not names: a child can be mounted anywhere, and only the mountpoint
+    decides what covers what.
     """
-    rows = find_unreachable_mounts()
+    rows = find_mount_order_problems()
     if scope:
         rows = [r for r in rows if r["name"] == scope or r["name"].startswith(scope + "/")]
     if not rows:
         return None
     repo = _repo(app)
-    affected = set()
-    for row in rows:
-        parts = row["name"].split("/")
-        for i in range(1, len(parts) + 1):
-            affected.add("/".join(parts[:i]))
-    unmount = []
-    remount = []
-    for name in sorted(affected):
+    members = {}
+
+    def add(name):
+        """Record *name*'s (mounted, mountable, mountpoint); False when unreadable."""
+        if name in members:
+            return True
         try:
             mounted = repo.get_property(name, "mounted") == "yes"
             canmount = repo.get_property(name, "canmount")
+            mountpoint = _path_mountpoint(name, repo)
         except (subprocess.CalledProcessError, FileNotFoundError) as e:
             log_msg(f"WARN: Error checking mount state for {name}: {e}")
+            return False
+        members[name] = (mounted, canmount != "off", mountpoint)
+        return True
+
+    def add_lineage(name):
+        parts = name.split("/")
+        return all(add("/".join(parts[:i])) for i in range(1, len(parts) + 1))
+
+    for row in rows:
+        if not add_lineage(row["name"]):
             return None
-        if mounted:
-            unmount.append(name)
-        if canmount != "off":
-            remount.append(name)
-    unmount.sort(key=lambda name: name.count("/"), reverse=True)
-    remount.sort(key=lambda name: name.count("/"))
+        for child in row.get("children", []):
+            if not add_lineage(child["name"]):
+                return None
+
+    def depth(name):
+        # A dataset without a path mountpoint takes no part in covering:
+        # first up, last down.
+        mountpoint = members[name][2]
+        return -1 if mountpoint is None else mountpoint.count("/")
+
+    # Alphabetical inside one depth: the stable sorts below then follow depth.
+    unmount = sorted(name for name, state in members.items() if state[0])
+    remount = sorted(name for name, state in members.items() if state[1])
+    unmount.sort(key=depth, reverse=True)
+    remount.sort(key=depth)
     return {
         "rows": rows,
         "unmount": unmount,
@@ -1477,6 +1561,8 @@ def plan_mount_repair(app, scope=None):
 
 def _format_repair_plan(plan):
     """Render the plan lines shown in the confirmation dialog."""
+    unreachable = [row for row in plan["rows"] if row.get("kind") != "unmounted_parent"]
+    parents = [row for row in plan["rows"] if row.get("kind") == "unmounted_parent"]
     lines = [
         (
             "This repair unmounts and remounts the listed filesystems. Their "
@@ -1485,11 +1571,22 @@ def _format_repair_plan(plan):
             "refuses to start while any is in use."
         ),
         "",
-        "The following mounts are unreachable and will be reordered:",
     ]
-    for row in plan["rows"]:
-        lines.append(f"  • {row['name']} (mountpoint {row['mountpoint']})")
-    lines.append("")
+    if unreachable:
+        lines.append("The following mounts are unreachable and will be reordered:")
+        lines.extend(f"  • {row['name']} (mountpoint {row['mountpoint']})" for row in unreachable)
+        lines.append("")
+    if parents:
+        lines.append(
+            "The following datasets are not mounted while their children are. "
+            "Each is mounted first, then its children on top:"
+        )
+        for row in parents:
+            children = ", ".join(child["name"] for child in row.get("children", []))
+            lines.append(
+                f"  • {row['name']} (mountpoint {row['mountpoint']}) — children: {children}"
+            )
+        lines.append("")
     lines.append("Unmount (shadowed covers lifted as needed):")
     lines.extend(f"  • {name}" for name in plan["unmount"])
     lines.append("Remount parents first:")
@@ -1570,6 +1667,32 @@ def _repair_leftovers(plan, repo):
     return unknown, unmounted, hidden
 
 
+def _unmount_order(names, repo):
+    """Order the repair's unmount phase over *names*.
+
+    Deepest-first order is kept, except that members which are reachable
+    and cover no hidden member move ahead of the rest. Bringing a hidden
+    mount out in the open mounts its unmounted ancestors, and that would
+    cover any member still mounted beneath them — so such members come
+    down first. A reachable cover of a hidden member keeps its place
+    behind it: it is detached only once the hidden member is down.
+    """
+    hidden = {name: _mount_hidden(name, repo) for name in names}
+    mountpoints = {name: _path_mountpoint(name, repo) for name in names}
+
+    def deferred(name):
+        if hidden[name]:
+            return True
+        mountpoint = mountpoints[name]
+        return mountpoint is not None and any(
+            lies_beneath(mountpoints[other], mountpoint)
+            for other, is_hidden in hidden.items()
+            if is_hidden and mountpoints[other] is not None
+        )
+
+    return sorted(names, key=deferred)
+
+
 def execute_mount_repair(app, plan):
     """Execute a mount-order repair plan; return True on verified success.
 
@@ -1641,7 +1764,7 @@ def execute_mount_repair(app, plan):
                 )
 
             aborted = False
-            for name in plan["unmount"]:
+            for name in _unmount_order(plan["unmount"], repo):
                 if name in lifted:
                     log_msg(f"VERB: Unmounted {name}")
                     continue

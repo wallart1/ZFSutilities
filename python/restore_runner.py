@@ -267,11 +267,13 @@ def build_restore_command(
     # Part 1: destructive full-copy pass from the oldest snapshot. With
     # restore_resume="Y" this destroys only datasets without a verified
     # lineage; interrupted resumable receives are resumed from their tokens.
+    # dointermediates="Y" asks for the two-step full copy, whose -I catch-up
+    # carries every snapshot up to the target — the restore's full history.
     part1_script = (
         'log_msg "Part one: Full copy using the oldest available snapshot."; '
         'force="Y"; releaseholds="Y"; '
         'releaseholds_tags=("offsite-*"); '
-        'doincrementals="N"; dointermediates="N"; '
+        'doincrementals="N"; dointermediates="Y"; '
         'commsnap_mostrecent="OLDEST"; '
         'autoproceed="N"; '
         'send-receive "$sourcefs"; rc=$?; '

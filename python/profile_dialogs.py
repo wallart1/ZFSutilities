@@ -70,7 +70,7 @@ from workload_profiles import (
     warning_text,
     zfs_set_commands_with_entries,
 )
-from zfs_repository import TopologyNode
+from zfs_repository import TopologyNode, describe_mounted_children, mounted_beneath
 
 
 def _user_friendly_property_error(dataset: str, exc: Exception) -> str:
@@ -133,7 +133,12 @@ def _build_rewrite_command(
 
     1. Records whether the dataset is already mounted.
     2. Mounts it (non-recursively) only if it is not mounted; the mount must
-       succeed or the script exits non-zero.
+       succeed or the script exits non-zero. Before mounting, the script
+       lists the filesystems mounted beneath the mountpoint and exits
+       non-zero when there are any: the mount would cover them, and the
+       unmount in step 4 would take them down with it. The check runs here,
+       at mount time, because the confirmation dialog can stay open while a
+       background run mounts a state dataset beneath the target.
     3. Appends a header block (time, dataset, mountpoint, session log) to
        the persistent Rewrite Data log *rewrite_log* and logs a pointer to
        it, then runs ``zfs rewrite -P -r -x -v <mountpoint>`` — physical
@@ -168,6 +173,23 @@ def _build_rewrite_command(
         f"mounted_before=$(zfs get -H -o value mounted {q_ds})\n"
         "mounted_by_us=0\n"
         'if [[ "$mounted_before" != "yes" ]]; then\n'
+        # Children already mounted beneath it would be covered by the
+        # mount, and the unmount below takes them down with it.
+        "    if ! beneath_rows=$(zfs list -H -t filesystem -o name,mountpoint,mounted "
+        "2>/dev/null); then\n"
+        f'        log_msg "FATAL: could not mount {ds_name} to rewrite data: '
+        'could not list mounted filesystems"\n'
+        "        exit 1\n"
+        "    fi\n"
+        "    beneath=$(printf '%s\\n' \"$beneath_rows\" | awk -F'\\t' -v mp="
+        + q_mp
+        + ' \'$3 == "yes" && index($2, mp "/") == 1 { print $1 }\')\n'
+        '    if [[ -n "$beneath" ]]; then\n'
+        f'        log_msg "FATAL: could not mount {ds_name} to rewrite data: '
+        "mounted beneath it: $(printf '%s ' $beneath)"
+        '— mounting it would cover them; use Repair Mount Order on the Dashboard"\n'
+        "        exit 1\n"
+        "    fi\n"
         f"    if ! zfs mount {q_ds}; then\n"
         f'        log_msg "FATAL: could not mount {ds_name} to rewrite data"\n'
         "        exit 1\n"
@@ -291,6 +313,42 @@ def _rewrite_success_message(results_path, dataset_count, target):
     return f"INFO: Rewrite Data complete for {target} ({total} files rewritten)"
 
 
+def _rewrite_covers_children(dataset, mountpoint, repo):
+    """Return True when a rewrite of *dataset* would mount it over mounted children.
+
+    The rewrite script mounts an unmounted dataset to reach its files. With
+    children already mounted beneath the mountpoint that mount covers them,
+    and the script's unmount afterwards takes them down with it, so the run
+    is refused here with a WARN naming the children. A mount state that
+    cannot be listed refuses as well. This is the early answer before the
+    confirmation dialog; the script checks again at mount time (see
+    ``_build_rewrite_command``) and counts there every mounted filesystem
+    beneath the mountpoint, so an unreachable one — left out here because
+    remounting the dataset is its recovery — is refused by the script.
+    """
+    try:
+        if repo.get_property(dataset, "mounted") != "no":
+            return False
+    except Exception:  # the script's own check answers at mount time
+        return False
+    children = mounted_beneath(mountpoint, reachable_only=True)
+    if children is None:
+        log_msg(
+            f"WARN: Cannot rewrite data for {dataset}: could not list the mounted "
+            f"filesystems beneath {mountpoint} to show a temporary mount would cover none"
+        )
+        return True
+    if not children:
+        return False
+    described = describe_mounted_children(children)
+    log_msg(
+        f"WARN: Cannot rewrite data for {dataset}: {described.subject} mounted beneath "
+        f"{mountpoint}; mounting it for the rewrite would cover {described.pronoun} — "
+        "use Repair Mount Order on the Dashboard"
+    )
+    return True
+
+
 def on_rewrite_data(app, datasets, refresh=None):
     """Rewrite data on *datasets* (all filesystems) using ``zfs rewrite -P``.
 
@@ -341,6 +399,8 @@ def on_rewrite_data(app, datasets, refresh=None):
         mountpoint = props.get("mountpoint", "-")
         if mountpoint in ("none", "legacy", "-"):
             log_msg(f"WARN: Cannot rewrite data for {ds_name}: mountpoint is '{mountpoint}'")
+            return
+        if _rewrite_covers_children(ds_name, mountpoint, repo):
             return
         mountpoints[ds_name] = mountpoint
 

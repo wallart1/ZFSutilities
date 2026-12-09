@@ -15,6 +15,7 @@ gi tests/python/test_run_now_input_realized.py
 gi tests/python/test_datasets_banner_realized.py
 gi tests/python/test_log_search_realized.py
 gi tests/python/test_disks_dialogs_realized.py
+gi tests/python/test_enclosure_edit_realized.py
 gi tests/python/test_rolling_realized.py
 gi tests/python/test_dashboard_page.py
 gi tests/python/test_profile_dialogs.py

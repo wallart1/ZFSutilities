@@ -3,11 +3,11 @@
 Spawns ``datasets_banner_realized_check.py`` as a child process and asserts
 it passed.  The child builds the real Datasets page (GTK 3) inside a
 realized window and drives the banner contract end to end — hidden through
-``show_all``, hidden when the unreachable-mount detector is clean, visible
-with the affected count and the Dashboard pointer when it finds mounts,
-and hidden again once the detector is clean — while the child-process
-boundary keeps the pytest interpreter's mock-bound GUI module caches
-untouched for the other suites.
+``show_all``, hidden when the mount-order detector is clean, visible with
+the affected count and the Dashboard pointer when it finds unreachable
+mounts or unmounted parents, and hidden again once the detector is clean —
+while the child-process boundary keeps the pytest interpreter's mock-bound
+GUI module caches untouched for the other suites.
 
 The child needs a display, and it must be one it made itself: the check
 starts a private Xvfb and never touches the ambient display (a realized
@@ -57,8 +57,15 @@ class TestDatasetsBannerRealized(unittest.TestCase):
             self.skipTest(output.strip() or "realized check skipped (no display)")
         self.assertEqual(proc.returncode, 0, f"realized check failed:\n{output}")
         self.assertIn("DATASETS-BANNER-REALIZED-OK", proc.stdout)
-        self.assertIn("PASS banner: hidden when clean", proc.stdout)
-        self.assertIn("PASS banner: hides again", proc.stdout)
+        # Every scenario the child runs must have reported its pass.
+        self.assertIn(
+            "PASS banner: hidden when clean, visible with findings and Dashboard pointer",
+            proc.stdout,
+        )
+        self.assertIn(
+            "PASS banner: visible for an unmounted parent with its own statement", proc.stdout
+        )
+        self.assertIn("PASS banner: hides again once the detector is clean", proc.stdout)
 
     def test_realized_check_never_uses_the_ambient_display(self):
         proc = self._run_check()

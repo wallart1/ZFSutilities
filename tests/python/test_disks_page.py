@@ -3,7 +3,8 @@
 import os
 import sys
 import unittest
-from unittest.mock import MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, call, patch
 
 REPO_ROOT = os.path.realpath(os.path.join(os.path.dirname(__file__), "../.."))
 PYTHON_SRC = os.path.join(REPO_ROOT, "python")
@@ -59,6 +60,10 @@ class FakeListStore:
 
     def get_iter(self, path):
         return _Iter(path if isinstance(path, int) else 0)
+
+    def get_iter_from_string(self, path):
+        index = int(str(path))
+        return _Iter(index) if 0 <= index < len(self.rows) else None
 
     def get_value(self, it, col):
         return self.rows[it.index][col]
@@ -179,9 +184,22 @@ class FakeTreeView:
         self.scrolled_to = []
         self.expanded = []
         self.collapsed = []
+        self.cursor = None
 
     def get_selection(self):
         return self._selection
+
+    def set_cursor(self, path, column, start_editing):
+        """Move the keyboard cursor; in SINGLE mode GTK selects the row too."""
+        self.cursor = (path, column, start_editing)
+        self._selection.select_path(path)
+
+    def get_cursor(self):
+        """The keyboard cursor's (path, column); both None until it is set."""
+        if self.cursor is None:
+            return (None, None)
+        path, column, _start_editing = self.cursor
+        return (path, column)
 
     def expand_row(self, path, open_all):
         self.expanded.append((path, open_all))
@@ -228,6 +246,9 @@ def _make_app(disks=None, topologies=None, enclosures=None):
     app.enclosures_store = FakeListStore()
     app.enclosures_view = FakeTreeView(app.enclosures_store)
     app._disks_enclosure_rate_btn = MagicMock()
+    # No in-place enclosure edit is open and none is waiting on one.
+    app._disks_enclosure_editing = False
+    app._disks_enclosure_repopulate_pending = False
 
     # Selection helpers.
     app.disks_view.get_selection.return_value.get_selected_rows.return_value = (
@@ -409,12 +430,26 @@ class TestCreateDisksPage(unittest.TestCase):
 
         # Every pane renderer is an END-ellipsizing CellRendererText: under
         # mock_gtk all renderers share one instance, so the 13+5+7 column
-        # loops must account for every set_property call on it.
+        # loops must account for the ellipsize calls on it (the Enclosures
+        # loop also sets "editable", asserted on its own below).
         renderer = dp.Gtk.CellRendererText.return_value
         ellipsize = dp.Pango.EllipsizeMode.END
+        properties = [c.args for c in renderer.set_property.call_args_list]
         self.assertEqual(
-            renderer.set_property.call_args_list,
-            [(("ellipsize", ellipsize),)] * 25,
+            [args for args in properties if args[0] == "ellipsize"],
+            [("ellipsize", ellipsize)] * 25,
+        )
+        # Only the Enclosures pane's Name and Max I/O Rate cells are
+        # editable; the other three panes set no "editable" property at all.
+        self.assertEqual(
+            [args for args in properties if args[0] == "editable"],
+            [
+                ("editable", True),
+                ("editable", False),
+                ("editable", False),
+                ("editable", False),
+                ("editable", True),
+            ],
         )
 
     def test_pool_selector_combo_carries_tooltip(self):
@@ -2674,6 +2709,463 @@ class TestEnclosureRateButtonSensitivity(unittest.TestCase):
             dp.update_disks_button_sensitivity(app)
         app._disks_enclosure_rate_btn.set_sensitive.assert_called_once_with(True)
         app._disks_enclosure_rate_btn.set_tooltip_text.assert_called_once_with(self._RATE_TOOLTIP)
+
+
+class TestEnclosureCellEditability(unittest.TestCase):
+    """The Name and Max I/O Rate cells are editable on the storage host only."""
+
+    _CELL_TIP = "Click the cell to edit (a second click on a row that is not selected yet)."
+    _HOST_TIP = "Enclosure names and rates are set on the storage host."
+
+    def _page(self, dp, two_node, storage_host):
+        app = MagicMock()
+        app.config = {"pools": []}
+        app.enable_treeview_copy = MagicMock()
+        app.ctx = MagicMock()
+        with (
+            patch.object(dp.node_config, "is_two_node", return_value=two_node),
+            patch.object(dp.node_config, "is_storage_host", return_value=storage_host),
+            patch.object(dp, "refresh_disks_page"),
+            patch.object(dp, "set_column_header_tooltip") as tips,
+        ):
+            dp.create_disks_page(app)
+        renderer = dp.Gtk.CellRendererText.return_value
+        editable = [
+            c.args[1] for c in renderer.set_property.call_args_list if c.args[0] == "editable"
+        ]
+        signals = [c.args[0] for c in renderer.connect.call_args_list]
+        return app, editable, signals, tips
+
+    def test_storage_host_and_single_node_edit_the_two_cells(self):
+        for two_node in (False, True):
+            dp = _import_disks_page()
+            app, editable, signals, tips = self._page(dp, two_node, storage_host=True)
+
+            self.assertEqual(editable, [True, False, False, False, True])
+            # The three edit signals, on each of the two editable cells.
+            self.assertEqual(signals, ["editing-started", "edited", "editing-canceled"] * 2)
+            # Both headers explain that the cell is edited by clicking it.
+            enclosure_tips = [c.args for c in tips.call_args_list[:5]]
+            self.assertTrue(enclosure_tips[0][2].endswith(self._CELL_TIP))
+            self.assertTrue(enclosure_tips[4][2].endswith(self._CELL_TIP))
+            # The pane description says how an edit is saved and discarded.
+            described = [c.kwargs.get("label") for c in dp.Gtk.Label.call_args_list]
+            self.assertTrue(
+                any(
+                    label
+                    and "Click a Name or Max I/O Rate cell to edit it; Enter or Tab saves the edit"
+                    in label
+                    for label in described
+                )
+            )
+            # The Copy menu skips the unrendered id column.
+            app.enable_treeview_copy.assert_any_call(app.enclosures_view, offset=1)
+
+    def test_compute_host_cells_are_read_only(self):
+        dp = _import_disks_page()
+        _app, editable, signals, tips = self._page(dp, two_node=True, storage_host=False)
+
+        self.assertEqual(editable, [False, False, False, False, False])
+        self.assertEqual(signals, [])
+        enclosure_tips = [c.args for c in tips.call_args_list[:5]]
+        self.assertTrue(enclosure_tips[0][2].endswith(self._HOST_TIP))
+        self.assertTrue(enclosure_tips[4][2].endswith(self._HOST_TIP))
+        described = [c.kwargs.get("label") for c in dp.Gtk.Label.call_args_list]
+        self.assertTrue(any(label and "set on the storage host" in label for label in described))
+
+
+class TestEnclosureInlineEditing(unittest.TestCase):
+    """The Enclosures pane's Name and Max I/O Rate cells edit in place."""
+
+    def _app(self, saved=None):
+        """An app whose one usb enclosure has the config entry *saved*."""
+        enclosure = _enclosure()
+        app = _make_app(enclosures=[enclosure])
+        app.config = {}
+        if saved is not None:
+            app.config["enclosures"] = {enclosure.id: dict(saved)}
+        saved = saved or {}
+        app.enclosures_store = FakeListStore(
+            [
+                [
+                    enclosure.id,
+                    saved.get("name") or "usb usb2/2-2",
+                    "usb usb2/2-2",
+                    "2",
+                    "tank",
+                    saved.get("max_rate") or "unlimited",
+                ]
+            ]
+        )
+        app.enclosures_view = FakeTreeView(app.enclosures_store, paths=[0])
+        return app, enclosure
+
+    def _started(self, dp, app, store_col):
+        """Open an editor as GTK's "editing-started" signal does."""
+        editable = MagicMock()
+        visible_col = 0 if store_col == dp.COL_E_NAME else 4
+        dp._on_enclosure_editing_started(None, editable, "0", app, store_col, visible_col)
+        return editable
+
+    def _edited(self, dp, app, store_col, new_text, refresh=None):
+        """Commit an editor as GTK's "edited" signal does, with GTK's side
+        effects (config write, page refresh, error dialog) captured."""
+        refresh = refresh if refresh is not None else MagicMock()
+        with (
+            patch.object(dp, "save_enclosures_config") as save,
+            patch.object(dp, "refresh_disks_page", refresh),
+            patch.object(dp, "show_error") as show_error,
+            patch.object(dp.GLib, "idle_add") as idle_add,
+            capture_logs() as logs,
+        ):
+            dp._on_enclosure_edited(None, "0", new_text, app, store_col)
+        return SimpleNamespace(
+            save=save, refresh=refresh, show_error=show_error, idle_add=idle_add, logs=logs
+        )
+
+    @staticmethod
+    def _run_idles(outcome):
+        """Run the callbacks the handler queued on the idle loop, in order."""
+        for queued in outcome.idle_add.call_args_list:
+            queued.args[0](*queued.args[1:])
+
+    # --- editing-started -------------------------------------------------
+
+    def test_editing_started_shows_the_saved_name_and_marks_the_pane(self):
+        dp = _import_disks_page()
+        app, _enclosure = self._app({"name": "fivebays", "max_rate": "175M"})
+        editable = self._started(dp, app, dp.COL_E_NAME)
+
+        self.assertTrue(app._disks_enclosure_editing)
+        editable.set_text.assert_called_once_with("fivebays")
+        editable.set_placeholder_text.assert_called_once_with("usb usb2/2-2")
+        editable.set_tooltip_text.assert_called_once_with(dp._ENCLOSURE_NAME_FIELD_TIP)
+        editable.select_region.assert_called_once_with(0, -1)
+        editable.connect.assert_called_once_with(
+            "key-press-event",
+            dp.handle_editing_key_press,
+            app.enclosures_view,
+            "0",
+            0,
+            [0, 4],
+        )
+
+    def test_editing_started_unnamed_enclosure_opens_blank(self):
+        """The cell shows the generated name; the editor holds the saved
+        (empty) name, so an untouched editor commits no change."""
+        dp = _import_disks_page()
+        app, _enclosure = self._app({"max_rate": "175M"})
+        editable = self._started(dp, app, dp.COL_E_NAME)
+
+        editable.set_text.assert_called_once_with("")
+        editable.set_placeholder_text.assert_called_once_with("usb usb2/2-2")
+
+    def test_editing_started_rate_shows_the_saved_value_or_blank(self):
+        dp = _import_disks_page()
+        for saved, text in (
+            ({"name": "fivebays", "max_rate": "175M"}, "175M"),
+            ({"name": "fivebays"}, ""),
+        ):
+            app, _enclosure = self._app(saved)
+            editable = self._started(dp, app, dp.COL_E_RATE)
+
+            editable.set_text.assert_called_once_with(text)
+            editable.set_placeholder_text.assert_called_once_with("unlimited")
+            editable.set_tooltip_text.assert_called_once_with(dp._ENCLOSURE_RATE_FIELD_TIP)
+            editable.select_region.assert_called_once_with(0, -1)
+            editable.connect.assert_called_once_with(
+                "key-press-event",
+                dp.handle_editing_key_press,
+                app.enclosures_view,
+                "0",
+                4,
+                [0, 4],
+            )
+
+    # --- edited ----------------------------------------------------------
+
+    def test_name_edit_saves_the_cell_in_place_then_refreshes_and_logs(self):
+        dp = _import_disks_page()
+        app, enclosure = self._app({"max_rate": "175M"})
+        self._started(dp, app, dp.COL_E_NAME)
+        row = app.enclosures_store.rows[0]
+
+        outcome = self._edited(dp, app, dp.COL_E_NAME, "  fivebays ")
+
+        config_arg, data_arg = outcome.save.call_args[0]
+        self.assertIs(config_arg, app.config)
+        # The other setting rides along untouched.
+        self.assertEqual(data_arg, {enclosure.id: {"name": "fivebays", "max_rate": "175M"}})
+        # The committed cell is written where it stands; the table is not
+        # rebuilt inside the commit (a rebuild there swallows the click
+        # that is still being processed — see the realized check).
+        self.assertIs(app.enclosures_store.rows[0], row)
+        self.assertEqual(row[dp.COL_E_NAME], "fivebays")
+        self.assertEqual(row[dp.COL_E_RATE], "175M")
+        outcome.refresh.assert_not_called()
+        outcome.idle_add.assert_called_once_with(outcome.refresh, app)
+        outcome.show_error.assert_not_called()
+        self.assertFalse(app._disks_enclosure_editing)
+        _assert_log_contains(outcome.logs, "VERB: enclosure usb usb2/2-2 named 'fivebays'")
+
+        # The page refresh runs from the idle loop.
+        self._run_idles(outcome)
+        outcome.refresh.assert_called_once_with(app)
+
+    def test_clearing_the_name_saves_a_blank_one(self):
+        dp = _import_disks_page()
+        app, enclosure = self._app({"name": "fivebays", "max_rate": "175M"})
+
+        outcome = self._edited(dp, app, dp.COL_E_NAME, "")
+
+        _config, data_arg = outcome.save.call_args[0]
+        self.assertEqual(data_arg, {enclosure.id: {"name": "", "max_rate": "175M"}})
+        self.assertEqual(app.enclosures_store.rows[0][dp.COL_E_NAME], "usb usb2/2-2")
+        _assert_log_contains(outcome.logs, "VERB: enclosure usb usb2/2-2 name cleared")
+
+    def test_rate_edit_saves_and_logs_with_the_enclosure_name(self):
+        dp = _import_disks_page()
+        app, enclosure = self._app({"name": "fivebays"})
+
+        outcome = self._edited(dp, app, dp.COL_E_RATE, "100m")
+
+        _config, data_arg = outcome.save.call_args[0]
+        self.assertEqual(data_arg, {enclosure.id: {"name": "fivebays", "max_rate": "100m"}})
+        self.assertEqual(app.enclosures_store.rows[0][dp.COL_E_RATE], "100m")
+        outcome.refresh.assert_not_called()
+        outcome.idle_add.assert_called_once_with(outcome.refresh, app)
+        _assert_log_contains(outcome.logs, "VERB: enclosure fivebays max I/O rate set to 100m")
+
+    def test_clearing_the_rate_saves_unlimited(self):
+        dp = _import_disks_page()
+        app, enclosure = self._app({"name": "fivebays", "max_rate": "175M"})
+
+        outcome = self._edited(dp, app, dp.COL_E_RATE, "")
+
+        _config, data_arg = outcome.save.call_args[0]
+        self.assertEqual(data_arg, {enclosure.id: {"name": "fivebays", "max_rate": ""}})
+        self.assertEqual(app.enclosures_store.rows[0][dp.COL_E_RATE], "unlimited")
+        _assert_log_contains(outcome.logs, "VERB: enclosure fivebays max I/O rate set to unlimited")
+
+    def test_clearing_the_name_shows_the_generated_one_in_the_cell(self):
+        dp = _import_disks_page()
+        app, _enclosure = self._app({"name": "fivebays", "max_rate": "175M"})
+
+        self._edited(dp, app, dp.COL_E_NAME, "")
+
+        self.assertEqual(app.enclosures_store.rows[0][dp.COL_E_NAME], "usb usb2/2-2")
+
+    def test_refused_rate_is_not_saved_and_opens_the_error_dialog(self):
+        """Every refusal the dialog's grammar check produces: the setting and
+        the cell keep their values, and the standard error dialog explains."""
+        dp = _import_disks_page()
+        for text, needle in (
+            ("10x", "invalid max I/O rate '10x'"),
+            ("0", "max I/O rate '0' is zero"),
+        ):
+            app, enclosure = self._app({"name": "fivebays", "max_rate": "175M"})
+
+            outcome = self._edited(dp, app, dp.COL_E_RATE, text)
+
+            outcome.save.assert_not_called()
+            outcome.refresh.assert_not_called()
+            self.assertEqual(
+                app.config["enclosures"],
+                {enclosure.id: {"name": "fivebays", "max_rate": "175M"}},
+            )
+            self.assertEqual(app.enclosures_store.rows[0][dp.COL_E_RATE], "175M")
+            # The dialog opens from an idle callback, after GTK has finished
+            # taking the editor down.
+            outcome.idle_add.assert_called_once()
+            func, target, message = outcome.idle_add.call_args.args
+            self.assertIs(func, outcome.show_error)
+            self.assertIs(target, app)
+            self.assertIn("Enclosure fivebays: max I/O rate not saved.", message)
+            self.assertIn(needle, message)
+            self.assertFalse(app._disks_enclosure_editing)
+
+    def test_unchanged_value_saves_nothing(self):
+        """GTK commits an editor nobody typed in; nothing may be written."""
+        dp = _import_disks_page()
+        for store_col, text in (
+            (dp.COL_E_NAME, "fivebays"),
+            (dp.COL_E_RATE, "175M"),
+        ):
+            app, _enclosure = self._app({"name": "fivebays", "max_rate": "175M"})
+
+            outcome = self._edited(dp, app, store_col, text)
+
+            outcome.save.assert_not_called()
+            outcome.refresh.assert_not_called()
+            outcome.idle_add.assert_not_called()
+            self.assertFalse(
+                [line for line in outcome.logs if "enclosure" in line],
+                outcome.logs,
+            )
+
+    def test_untouched_blank_editors_save_nothing(self):
+        """An unnamed, uncapped enclosure opened and committed as-is."""
+        dp = _import_disks_page()
+        for saved in ({}, None):
+            for store_col in (dp.COL_E_NAME, dp.COL_E_RATE):
+                app, enclosure = self._app(saved)
+
+                outcome = self._edited(dp, app, store_col, "")
+
+                outcome.save.assert_not_called()
+                if saved is None:
+                    # No entry before the edit: none is created for it. The
+                    # section itself exists only because the config was read.
+                    self.assertEqual(app.config, {"enclosures": {}})
+                else:
+                    # Reading the config normalized the entry to its two fields.
+                    self.assertEqual(
+                        app.config,
+                        {"enclosures": {enclosure.id: {"name": "", "max_rate": ""}}},
+                    )
+
+    def test_commit_for_a_vanished_row_only_ends_the_edit(self):
+        """GTK emits "edited" for the row the editor opened on.  When that
+        row is gone by then, there is nothing left to name: no setting is
+        written and the pane is left not-editing."""
+        dp = _import_disks_page()
+        app, _enclosure = self._app({"name": "fivebays", "max_rate": "175M"})
+        self._started(dp, app, dp.COL_E_NAME)
+        app.enclosures_store.rows = []
+
+        outcome = self._edited(dp, app, dp.COL_E_NAME, "sixbays")
+
+        outcome.save.assert_not_called()
+        outcome.idle_add.assert_not_called()
+        outcome.refresh.assert_not_called()
+        self.assertFalse(app._disks_enclosure_editing)
+
+    # --- end of an edit / the waiting rebuild ----------------------------
+
+    def test_committed_edit_clears_the_marks_before_its_refresh(self):
+        """A rebuild that waited for the edit is queued first, the edit's own
+        refresh after it — both from the idle loop, both after the marks
+        clear, so neither is taken for a refresh that has to wait."""
+        dp = _import_disks_page()
+        app, _enclosure = self._app({"name": "fivebays"})
+        app._disks_enclosure_editing = True
+        app._disks_enclosure_repopulate_pending = True
+        seen = []
+
+        def _refresh(target):
+            seen.append(
+                (target._disks_enclosure_editing, target._disks_enclosure_repopulate_pending)
+            )
+
+        outcome = self._edited(dp, app, dp.COL_E_NAME, "sixbays", refresh=_refresh)
+
+        self.assertEqual(
+            outcome.idle_add.call_args_list,
+            [call(dp._repopulate_enclosures, app), call(_refresh, app)],
+        )
+        self.assertFalse(app._disks_enclosure_editing)
+        self.assertFalse(app._disks_enclosure_repopulate_pending)
+        self._run_idles(outcome)
+        self.assertEqual(seen, [(False, False)])
+
+    def test_canceled_edit_clears_the_mark_and_runs_the_waiting_rebuild(self):
+        dp = _import_disks_page()
+        app, enclosure = self._app({"name": "fivebays"})
+        app._disks_enclosure_editing = True
+        app._disks_enclosure_repopulate_pending = True
+        # Another writer changed the name while the editor was open.
+        app.config["enclosures"][enclosure.id]["name"] = "other"
+
+        with patch.object(dp.GLib, "idle_add") as idle_add:
+            dp._on_enclosure_editing_canceled(None, app)
+
+        self.assertFalse(app._disks_enclosure_editing)
+        self.assertFalse(app._disks_enclosure_repopulate_pending)
+        # The rebuild is queued, not run inside GTK's signal handler.
+        idle_add.assert_called_once_with(dp._repopulate_enclosures, app)
+        self.assertEqual(app.enclosures_store.rows[0][dp.COL_E_NAME], "fivebays")
+
+        idle_add.call_args.args[0](*idle_add.call_args.args[1:])
+
+        self.assertEqual(app.enclosures_store.rows[0][dp.COL_E_NAME], "other")
+
+    def test_canceled_edit_without_a_waiting_rebuild_queues_nothing(self):
+        dp = _import_disks_page()
+        app, _enclosure = self._app({"name": "fivebays"})
+        app._disks_enclosure_editing = True
+
+        with patch.object(dp.GLib, "idle_add") as idle_add:
+            dp._on_enclosure_editing_canceled(None, app)
+
+        self.assertFalse(app._disks_enclosure_editing)
+        idle_add.assert_not_called()
+
+    def test_repopulate_waits_for_an_open_edit_then_runs(self):
+        """A page refresh during an edit leaves the table alone (GTK would
+        cancel the edit); the rebuild runs when the edit ends."""
+        dp = _import_disks_page()
+        app, enclosure = self._app({"name": "fivebays", "max_rate": "175M"})
+        app._disks_enclosure_editing = True
+        app.enclosures_store.rows[0][dp.COL_E_RATE] = "typed-in-the-editor"
+        # The cap changed elsewhere while the editor is open.
+        app.config["enclosures"][enclosure.id]["max_rate"] = "50m"
+
+        dp._repopulate_enclosures(app)
+
+        self.assertEqual(app.enclosures_store.rows[0][dp.COL_E_RATE], "typed-in-the-editor")
+        self.assertTrue(app._disks_enclosure_repopulate_pending)
+        self.assertTrue(app._disks_enclosure_editing)
+
+        # The edit ends as a commit of the value the config already holds:
+        # nothing is saved, and the waiting rebuild is queued.
+        outcome = self._edited(dp, app, dp.COL_E_RATE, "50m")
+
+        outcome.save.assert_not_called()
+        outcome.idle_add.assert_called_once_with(dp._repopulate_enclosures, app)
+        self.assertEqual(app.enclosures_store.rows[0][dp.COL_E_RATE], "typed-in-the-editor")
+        self.assertFalse(app._disks_enclosure_repopulate_pending)
+        self.assertFalse(app._disks_enclosure_editing)
+
+        self._run_idles(outcome)
+
+        self.assertEqual(app.enclosures_store.rows[0][dp.COL_E_RATE], "50m")
+
+    def test_repopulate_is_never_deferred_for_an_unmarked_app(self):
+        """Apps that never set the mark (plain MagicMocks) answer getattr
+        with a truthy mock; that must not read as an open edit."""
+        dp = _import_disks_page()
+        app = MagicMock()
+        enclosure = _enclosure()
+        app._disks_inventory_cache.get.return_value = SimpleNamespace(
+            disks=[], topologies={}, enclosures=[enclosure]
+        )
+        app.config = {"pools": []}
+        app.enclosures_store = FakeListStore()
+
+        dp._repopulate_enclosures(app)
+
+        self.assertEqual(len(app.enclosures_store.rows), 1)
+
+    def test_refresh_restores_the_keyboard_cursor_with_the_selection(self):
+        """GTK opens the editor on the first click only for the cursor row,
+        so the restored selection must bring the cursor back with it."""
+        dp = _import_disks_page()
+        app, _enclosure = self._app({"name": "fivebays"})
+        app.enclosures_view.set_cursor(0, "rate-column", False)
+
+        dp._repopulate_enclosures(app)
+
+        self.assertEqual(app.enclosures_view.cursor, (0, "rate-column", False))
+        self.assertIn(0, app.enclosures_view.get_selection().selected_paths)
+
+    def test_refresh_keeps_a_cursor_column_the_table_never_had(self):
+        dp = _import_disks_page()
+        app, _enclosure = self._app({"name": "fivebays"})
+
+        dp._repopulate_enclosures(app)
+
+        self.assertEqual(app.enclosures_view.cursor, (0, None, False))
+        self.assertIn(0, app.enclosures_view.get_selection().selected_paths)
 
 
 if __name__ == "__main__":

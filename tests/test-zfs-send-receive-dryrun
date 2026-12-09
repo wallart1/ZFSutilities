@@ -1801,6 +1801,156 @@ guid1"
 }
 
 # ---------------------------------------------------------------------------
+# Test dointermediates governs the full copy too: 'N' sends one full stream
+# of the target snapshot; 'Y' (the default) keeps the two-step transfer
+# ---------------------------------------------------------------------------
+
+# Record every `zfs send` argv in $1. The record lives in a FILE: the size
+# probes run inside command substitutions, so array appends made there die
+# with the subshell.
+_install_send_trace() {
+    local trace_file="$1"
+    _saved_zfs_fn=$(declare -f zfs | sed 's/^zfs ()/_send_trace_orig_zfs ()/')
+    eval "$_saved_zfs_fn"
+    zfs() {
+        if [[ "$1" == "send" ]]; then
+            # $* already leads with the "send" subcommand.
+            printf '%s\n' "$*" >> "$_send_trace_file"
+        fi
+        _send_trace_orig_zfs "$@"
+    }
+    _send_trace_file="$trace_file"
+    : > "$_send_trace_file"
+}
+
+_restore_send_trace() {
+    eval "$(declare -f _send_trace_orig_zfs | sed 's/^_send_trace_orig_zfs ()/zfs ()/')"
+    unset -f _send_trace_orig_zfs
+    unset _saved_zfs_fn _send_trace_file
+}
+
+# One source dataset whose newest snapshot is $nextsnap and an absent
+# destination: send-receive's own rc=4 fallback turns the run into a full
+# copy, so no test has to force doincrementals.
+_setup_full_copy_source() {
+    reset_mocks
+    set_msg_level VERB
+
+    _mock_zfs_fs_list="pool/src/data"
+    _mock_zfs_props["pool/src/data:origin"]="-"
+    _mock_zfs_props["pool:available"]="10000000000"
+    _mock_zfs_datasets["pool/src/data"]=1
+    _mock_zfs_snaps["pool/src/data@snap3"]=1
+    _mock_zfs_snaps["pool/src/data@snap2"]=1
+    _mock_zfs_snaps["pool/src/data@snap1"]=1
+    # Newest first, as returned by zfs list -S createtxg.
+    _mock_zfs_snap_lists["pool/src/data"]="pool/src/data@snap3
+pool/src/data@snap2
+pool/src/data@snap1"
+    _mock_zfs_send_size="1000000"
+    nextsnap="@snap3"
+    # Earlier tests leave their override values in this shared shell; a
+    # full copy must not inherit force='Y' or OLDEST mode from them.
+    force='N'
+    allow_destructive='N'
+    receive_F_option=''
+    commsnap_mostrecent=''
+}
+
+test_single_stream_full_copy() {
+    test_start "Full copy with dointermediates=N sends only the target snapshot"
+
+    _setup_full_copy_source
+    local trace="$_mock_zfs_state_dir/single_stream_send.trace"
+    _install_send_trace "$trace"
+
+    clear_log
+    capture_stderr
+    send-receive "pool/src" "pool/dest" \
+        "dryrun='Y'; autoproceed='Y'; sourcefsremovequalifiers=2; dointermediates='N'" || true
+    restore_stderr
+    _restore_send_trace
+
+    local log
+    log=$(get_stderr_log)
+
+    if [[ "$log" != *"Doing a full copy of pool/src/data to pool/dest/data"* ]]; then
+        test_fail "Missing full-copy announcement; log='$log'"
+        return
+    fi
+    if [[ "$log" != *"INFO: Full copy sends only pool/src/data@snap3 (dointermediates=N)."* ]]; then
+        test_fail "Missing single-snapshot full-copy line; log='$log'"
+        return
+    fi
+    local _steps
+    _steps=$(grep -c "Dry-run: Would send pool/src/data@" <<<"$log")
+    if [[ "$_steps" -ne 1 ]]; then
+        test_fail "Expected exactly one transfer step, got $_steps; log='$log'"
+        return
+    fi
+    if [[ "$log" != *"Would send pool/src/data@snap3 -> pool/dest/data (full copy"* ]]; then
+        test_fail "The single step must be the target's full stream; log='$log'"
+        return
+    fi
+    if [[ "$log" == *"pool/src/data@snap1"* || "$log" == *"pool/src/data@snap2"* ]]; then
+        test_fail "Older snapshots must not be sent; log='$log'"
+        return
+    fi
+    # The size estimate comes from one probe of the target alone.
+    local _probes
+    _probes=$(grep -c '^send ' "$trace")
+    if [[ "$_probes" -ne 1 ]] || ! grep -qxF 'send -nPcw pool/src/data@snap3' "$trace"; then
+        test_fail "Size must be probed once, from the target alone; trace='$(cat "$trace")'"
+        return
+    fi
+    # One stream or two, a full copy stays force-received and resumable.
+    if [[ "$log" != *"force-receive resumable"* ]] ||\
+       [[ "$log" != *"VERB: Full copy — transfer of pool/dest/data will be resumable."* ]]; then
+        test_fail "Single-stream full copy must stay force-received and resumable; log='$log'"
+        return
+    fi
+    test_pass
+}
+
+test_two_step_full_copy_explicit_intermediates() {
+    test_start "Full copy with dointermediates=Y keeps the two-step transfer"
+
+    _setup_full_copy_source
+    local trace="$_mock_zfs_state_dir/two_step_send.trace"
+    _install_send_trace "$trace"
+
+    clear_log
+    capture_stderr
+    send-receive "pool/src" "pool/dest" \
+        "dryrun='Y'; autoproceed='Y'; sourcefsremovequalifiers=2; dointermediates='Y'" || true
+    restore_stderr
+    _restore_send_trace
+
+    local log
+    log=$(get_stderr_log)
+
+    if [[ "$log" == *"INFO: Full copy sends only"* ]]; then
+        test_fail "Two-step full copy must not log the single-snapshot line; log='$log'"
+        return
+    fi
+    if [[ "$log" != *"Would send pool/src/data@snap1 -> pool/dest/data (full copy"* ]]; then
+        test_fail "Missing Step 1 full-copy dry-run log; log='$log'"
+        return
+    fi
+    if [[ "$log" != *"Would send pool/src/data@snap3 -> pool/dest/data (incremental"* ]]; then
+        test_fail "Missing Step 2 incremental dry-run log; log='$log'"
+        return
+    fi
+    # The size estimate is the full + (-I) pair.
+    if ! grep -qxF 'send -nPcw pool/src/data@snap1' "$trace" ||\
+       ! grep -qxF 'send -nPcw -I pool/src/data@snap1 pool/src/data@snap3' "$trace"; then
+        test_fail "Size must be probed as the full + (-I) pair; trace='$(cat "$trace")'"
+        return
+    fi
+    test_pass
+}
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -1876,6 +2026,8 @@ test_missing_proxmox_tools_uses_log_debug() {
 }
 
 test_two_step_full_copy_oldest_common_snap
+test_single_stream_full_copy
+test_two_step_full_copy_explicit_intermediates
 test_missing_proxmox_tools_uses_log_debug
 
 test_summary

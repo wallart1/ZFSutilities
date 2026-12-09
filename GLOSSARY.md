@@ -164,6 +164,17 @@ from the dev host (the guests' time authority). A forward-only fence
 (the `itf_guest_time_*` helpers in `guest-lib.sh`) refuses any backward
 or lateral jump after that first deliberate rewind, so a walk can only
 age forward. Related: world variant.
+
+## common snapshot
+
+A snapshot that exists on two datasets under the same GUID — usually a
+source dataset and a copy made from it. The matching GUID proves the two
+are the same snapshot. An incremental send starts from the most recent
+common snapshot: the destination already has it, so only the changes since
+then travel. With no common snapshot there is nothing to start from, and
+the copy must be a [full copy](#full-copy). `zfscommsnap` finds the common
+snapshot.
+
 ## compositing
 
 A desktop feature that lets windows be drawn with transparency. The
@@ -375,7 +386,6 @@ status only to explain it — the SMART Details warning names the set
 bits ("error-log entries (rc=32)") instead of hiding the report behind
 the nonzero code.
 
-
 ## Feeder
 
 A small side process on the compute node that holds the writing end of
@@ -424,6 +434,18 @@ it, and a distro package sets a trap there (see
 [RECORD file](#record-file)). In this repository Dependabot's pip pull
 requests raise floors (`versioning-strategy: increase` in
 `.github/dependabot.yml`); they do not pin versions.
+
+## full copy
+
+A copy that sends a snapshot whole, instead of the difference from a
+[common snapshot](#common-snapshot). ZFSutilities' full copy takes one of
+two forms, chosen by the `dointermediates` setting. With `'Y'` it is two
+steps: the oldest source snapshot as a full stream, then every later
+snapshot up to the target. With `'N'` it is one full stream of the target
+snapshot alone. A restore uses the two-step form to rebuild the complete
+history. The Offsite page defaults to `'N'`, so an offsite pool receives
+only the snapshot the run asked for. See
+[intermediate snapshot](#intermediate-snapshot).
 
 ## full gate
 
@@ -517,6 +539,14 @@ can notice that its answer channel closed, it is hung up. The step's
 exit cleanup still runs, and the profile runner records the hangup as a
 closed answer channel (rc 9).
 
+## Hold session
+
+The SSH connection through which the compute node keeps a dataset lock
+on the storage node. The lock agent there holds the lock until the
+connection's input closes, so the connection is the lock's lifetime: a
+release ends the session, and so does the end of the process that took
+the lock. See [Feeder](#feeder) for what keeps it open.
+
 ## hold tag
 
 A named bookmark placed on a snapshot (`zfs hold`) that refuses its
@@ -537,14 +567,6 @@ cannot hold a copy beside the original: the reblocking copy is built on
 the holding pool, and once verified it is sent back after the original is
 removed. The holding pool keeps its own name and datasets throughout.
 
-## idle bound
-
-The longest the transfer pacer waits for a peer that is connected but
-sends nothing. Waiting itself is normal: the other side may be busy with
-its disks. Waiting forever is not. After an hour without a single byte
-(`PACE_STREAM_MAX_IDLE_SECONDS`), the pacer stops with a reason instead of
-hanging the step; the bound can be raised for a source known to pause long.
-
 ## idiom
 
 A recurring, recognized code pattern that other work reuses by
@@ -554,6 +576,24 @@ way that existing surface does" — the named page is the reference
 implementation. House style now uses the word sparingly in agent
 reports (name the pattern plainly instead), but the developer docs
 still use it freely.
+
+## idle bound
+
+The longest the transfer pacer waits for a peer that is connected but
+sends nothing. Waiting itself is normal: the other side may be busy with
+its disks. Waiting forever is not. After an hour without a single byte
+(`PACE_STREAM_MAX_IDLE_SECONDS`), the pacer stops with a reason instead of
+hanging the step; the bound can be raised for a source known to pause long.
+
+## in-place edit
+
+A table cell edited where it stands, without opening a dialog. Click the
+cell and an editor opens inside it, holding the saved value. Enter or Tab
+saves, and Tab moves on to the next editable cell; Esc, or a click outside
+the table, discards. On the Disks tab, the Enclosures table's Name and Max
+I/O Rate cells work this way. A save is written at once, and the table is
+never rebuilt while an editor is open, because a rebuild cancels the edit.
+An edit that changes nothing saves nothing.
 
 ## incomplete dataset
 
@@ -579,6 +619,15 @@ Without the GUI the helpers ask on the terminal directly. The mechanics
 live with BackupRunner (tab jobs), profile_run (Run Now), and
 input_channel in the python-modules reference.
 
+## intermediate snapshot
+
+A snapshot on the source that sits between a copy's starting point and the
+snapshot the run is sending. It was created by an earlier run and is not
+the target. `zfs send -i` skips these snapshots, so only the target
+arrives. `zfs send -I` carries them, and the destination ends with an
+unbroken history. The `dointermediates` setting chooses: `'Y'` for `-I`,
+`'N'` for `-i`. See [full copy](#full-copy).
+
 ## invariant sweep
 
 The checks the function survey makes of the whole lab at the end of a
@@ -590,15 +639,6 @@ Per-item verdicts say whether each action worked; the sweep says
 whether the actions together left the system intact — cross-item
 damage is what it exists to catch. It runs in every world variant and
 its findings fail the run. Related: world variant, function survey.
-
-
-## Hold session
-
-The SSH connection through which the compute node keeps a dataset lock
-on the storage node. The lock agent there holds the lock until the
-connection's input closes, so the connection is the lock's lifetime: a
-release ends the session, and so does the end of the process that took
-the lock. See [Feeder](#feeder) for what keeps it open.
 
 ## IQN
 
@@ -626,6 +666,15 @@ Reports call them by short names: j15 is `j15-iscsi-boot-keys`. The
 [function survey](#function-survey) is the journey that draws a random
 sample instead of following one fixed path.
 
+## Keepalive
+
+A short line (a single dot) that the storage node's lock agent writes at
+a fixed interval, 30 seconds by default, while it holds a lock for the
+compute node through a [hold session](#hold-session). Nothing reads the
+line for content. It proves the session is still there: once the write
+fails, the session is gone, and the agent ends the hold instead of
+waiting forever. `ZFSLOCK_REMOTE_HOLD_KEEPALIVE` sets the interval.
+
 ## keys pending
 
 The posture of an encrypted LUN whose key is not loaded — on this
@@ -637,16 +686,6 @@ while pending (the read stalls for hours against the dead target), and
 the upgrade path must not write iSCSI state — the pool map stays the
 recovery authority until the key ceremony. j25 exercises the whole
 posture.
-
-
-## Keepalive
-
-A short line (a single dot) that the storage node's lock agent writes at
-a fixed interval, 30 seconds by default, while it holds a lock for the
-compute node through a [hold session](#hold-session). Nothing reads the
-line for content. It proves the session is still there: once the write
-fails, the session is gone, and the agent ends the hold instead of
-waiting forever. `ZFSLOCK_REMOTE_HOLD_KEEPALIVE` sets the interval.
 
 ## Lane
 
@@ -704,6 +743,14 @@ teardown deletes records only together with their guests), "the
 distinction is load-bearing" (ACL entry: mapped-LUN grants vs TPG
 mappings). Spotting one is a wrap-up finding in itself.
 
+## Lock authority
+
+The node that holds the lock for a dataset. In a two-node install it is
+the storage node for every pool in the [pool map](#pool-map); every
+other dataset, and every dataset on a single-node host, is locked on the
+local host. A job on the compute node asks the lock authority instead of
+taking the lock locally, so a job on either node meets the other's lock.
+
 ## lock caller
 
 The job a [dataset lock](#dataset-lock) was taken for: a profile run, a
@@ -736,15 +783,6 @@ served over iSCSI. **Unmount** on the volume row unmounts every
 partition by device (an exact-layer `umount`, so a foreign mount stacked
 on a partition's mountpoint is never touched) and then detaches the
 loop device.
-
-
-## Lock authority
-
-The node that holds the lock for a dataset. In a two-node install it is
-the storage node for every pool in the [pool map](#pool-map); every
-other dataset, and every dataset on a single-node host, is locked on the
-local host. A job on the compute node asks the lock authority instead of
-taking the lock locally, so a job on either node meets the other's lock.
 
 ## LUN
 
@@ -898,6 +936,16 @@ verified against that file's steps, not against a summary or memory.
 Distinguished from a mock (which fakes a dependency for testing): an
 oracle defines truth for a verification.
 
+## paced transport
+
+The chain that carries a rate-limited rsync step: the helper
+`lib/rsync-paced-rsh` stands in for `ssh` as rsync's remote shell, with a
+[pacer](#pacer) on each side of the connection. The transport's parts
+speak only when they fail, each with a line that starts with its own name
+(`pace_stream:` or `rsync-paced-rsh:`). A failed step lists those lines in
+the session log, and its warning names the cause with `The paced
+transport failed: ...`.
+
 ## pacer
 
 The flat rate limiter, `lib/pace_stream.py`: a small filter that reads
@@ -924,16 +972,6 @@ A standard way to name a package from any ecosystem in one string:
 `pkg:<type>/<name>`. `pkg:deb/debian/pv` is the Debian package `pv`;
 `pkg:pypi/pytest` is the PyPI package `pytest`. A version after `@` is
 optional. The dependency snapshot carries package URLs.
-
-## paced transport
-
-The chain that carries a rate-limited rsync step: the helper
-`lib/rsync-paced-rsh` stands in for `ssh` as rsync's remote shell, with a
-[pacer](#pacer) on each side of the connection. The transport's parts
-speak only when they fail, each with a line that starts with its own name
-(`pace_stream:` or `rsync-paced-rsh:`). A failed step lists those lines in
-the session log, and its warning names the cause with `The paced
-transport failed: ...`.
 
 ## Phase-4 precedent
 
@@ -972,6 +1010,18 @@ target must pickle). Python 3.14 made forkserver the default, which is
 why several suites now pin the fork start context explicitly — the
 pickling constraint is about the process model, not the test logic.
 
+## Pool map
+
+The `POOL_TARGET` table in `node.conf`: which pools of a two-node install
+live on the storage node, and under which iSCSI target each appears.
+More than the iSCSI side reads it: the [dataset lock](#dataset-lock)
+manager uses the same table to decide that a dataset of a mapped pool is
+locked on the [lock authority](#lock-authority), the storage node. The
+installer writes the table as a `declare -A` block; a legacy
+one-line-per-pool form is still read. Until 0.145.3 the lock manager
+could not read the block form, so no lock taken on a compute node was
+ever forwarded.
+
 ## pre-migrate copy
 
 The original dataset after a dataset migration's copy is swapped in. It is
@@ -1002,19 +1052,6 @@ matrix") across the three baseline templates to measure the OpenZFS
 behaviors the backup engine's design rests on; `probes.tsv` in the run
 report is the recorded outcome. Unrelated to the GUI's guest-filesystem
 probe (the Alignment view's validator, journey j06).
-
-
-## Pool map
-
-The `POOL_TARGET` table in `node.conf`: which pools of a two-node install
-live on the storage node, and under which iSCSI target each appears.
-More than the iSCSI side reads it: the [dataset lock](#dataset-lock)
-manager uses the same table to decide that a dataset of a mapped pool is
-locked on the [lock authority](#lock-authority), the storage node. The
-installer writes the table as a `declare -A` block; a legacy
-one-line-per-pool form is still read. Until 0.145.3 the lock manager
-could not read the block form, so no lock taken on a compute node was
-ever forwarded.
 
 ## Process group
 
@@ -1222,6 +1259,11 @@ instead of restarting from scratch. While one is outstanding the
 dataset cannot be destroyed ("dataset is busy"); `zfs receive -A`
 discards the token together with the partial data. The busy resolver
 offers exactly that, as a destructive choice with a safe default.
+The token is also present the whole time a receive is still running,
+so the property alone cannot tell a running receive from an interrupted
+one. ZFS tells them apart itself: a second receive on that dataset is
+refused with `cannot receive resume stream`, and the discard is refused
+too while the receive runs.
 
 ## RID-suffixed datasets
 
@@ -1314,7 +1356,9 @@ called the *cover*; the GUI repairs the order by unmounting the affected
 set (detaching covers with an exact-layer `umount` so unrelated mounted
 children are not cascaded) and remounting parents-first. Contrast an
 *orphaned* mount, where an ancestor is unmounted and the path is simply
-missing.
+missing. An [unmounted parent](#unmounted-parent) is the state that
+precedes a shadowed mount: the children are mounted, the dataset above
+them is not, and mounting it is what covers them.
 
 ## shape
 
@@ -1350,6 +1394,14 @@ The copy a dataset migration builds on a holding pool. It already holds
 the data in the profile's block size. After the original is removed from
 the source pool, the staging copy is sent back by `zfs send | zfs receive`
 and becomes the rewritten dataset; the staging copy itself is removed.
+
+## started but never finished
+
+The line a bash suite's summary prints when a test began but reached none
+of `test_pass`, `test_fail` or `test_skip`: its function was abandoned on
+the way, by an expansion error, a stray `return`, or an exit path in a
+helper. The summary names the test and fails the suite, so the test cannot
+drop out of a passing [full gate](#full-gate) unnoticed.
 
 ## state dataset
 
@@ -1497,6 +1549,21 @@ switch is sticky for the run. The run records this in a small marker file
 (`<profile>.unattended`, beside the profile lock) that the prompt helpers
 check. Distinct from a closed answer channel, which nobody can answer ever
 again: that ends the job (exit 9) instead of carrying on.
+
+## unmounted parent
+
+A dataset that is not mounted while datasets beneath its mountpoint are
+mounted. ZFS mounted the children without their parent, so each child
+sits on a directory of the filesystem above it. A pool root with
+`canmount=noauto` is the usual cause: boot mounts the children and skips
+the root. Nothing is out of reach in this state. The danger is one step
+away: mounting the dataset covers every child beneath it, which is the
+[shadowed mount](#shadowed-mount) fault. The GUI treats it as a
+mount-order problem. The Dashboard lists it and enables Repair Mount
+Order, which unmounts the children, mounts the dataset, and remounts the
+children on top. A dataset that should stay unmounted carries
+`canmount=off` instead. ZFS can never mount such a dataset, so it covers
+nothing, and the GUI does not report it.
 
 ## Wayland
 

@@ -116,6 +116,29 @@ zfs() {
             return "${_mock_transfer_rc:-0}"
             ;;
         receive)
+            # A staged refusal of a resumed receive (mock_zfs_refuse_resume):
+            # print the staged text and exit 1 once, like real ZFS refusing
+            # to start a resume. `zfs receive -A` is never refused.
+            local _mrr_file="${_mock_zfs_state_dir:-}/refused-resumes" _mrr_text=""
+            if [[ -n "${_mock_zfs_state_dir:-}" && -f "$_mrr_file" && "$*" != *" -A "* ]]; then
+                _mrr_text=$(awk -F'\t' -v ds="${*: -1}" \
+                    '$1 == ds { print $2; exit }' "$_mrr_file" || true)
+                if [[ -n "$_mrr_text" ]]; then
+                    local _mrr_tmp="${_mrr_file}.tmp.${BASHPID}"
+                    awk -F'\t' -v ds="${*: -1}" \
+                        '!done && $1 == ds { done = 1; next } { print }' \
+                        "$_mrr_file" > "$_mrr_tmp" && mv "$_mrr_tmp" "$_mrr_file"
+                    echo "$_mrr_text" >&2
+                    return 1
+                fi
+            fi
+            # A staged failed discard (mock abort): `zfs receive -A` refuses
+            # and the dataset keeps its token, as when real ZFS cannot
+            # discard a partial receive.
+            if [[ "$*" == *" -A "* && "${_mock_abort_rc:-0}" -ne 0 ]]; then
+                echo "${_mock_abort_err:-cannot receive: dataset is busy}" >&2
+                return "$_mock_abort_rc"
+            fi
             return "${_mock_transfer_rc:-0}"
             ;;
         *)
@@ -148,6 +171,11 @@ reset_state() {
     _mock_send_size="5000000"
     _mock_available="100000000000"
     _mock_transfer_rc=0
+    _mock_abort_rc=0
+    _mock_abort_err=""
+    : > "$_mock_zfs_state_dir/refused-resumes" 2>/dev/null || true
+    : > "$_fake_live_counter" 2>/dev/null || true
+    _fake_live_polls=0
     sourcefs="pool/src/ds"
     destfs="pool/dest/ds"
     snapname="migrate-1"
@@ -157,12 +185,59 @@ reset_state() {
     unset ZFSUTILITIES_TEST_ENCLOSURE_RATE
 }
 
+# The engine's capture files land in the mock state dir (removed with it).
+TMPDIR="$_mock_zfs_state_dir"
+
+# Live-receive probe: a scripted answer to "is a receive writing <dest>".
+# The stub runs inside a process substitution, so its counter is a file.
+# The first $_fake_live_polls calls answer with one receive (pid 4242,
+# running 8268 s); every later call answers with none. The script sources
+# transfer-lib.sh once at load, so these stubs stay in place.
+_fake_live_counter="$_mock_zfs_state_dir/migrate-live-polls"
+_fake_live_polls=0
+# The label the engine logs for that receive, and the WARN prefix it sits in.
+_ms_live_label="pid 4242 (2h17m): zfs receive -s -u pool/dest/ds"
+_ms_refused_warn="WARN: Resume of pool/dest/ds refused; a receive is still running "
+_ms_not_started="FATAL: Migrate Pool transfer not started; a receive is still running "
+transfer_live_receive_processes() {
+    local _fp_n
+    _fp_n=$(wc -l 2>/dev/null < "$_fake_live_counter") || _fp_n=0
+    echo x >> "$_fake_live_counter"
+    if (( _fp_n < _fake_live_polls )); then
+        printf '%s\n' "4242 8268 zfs receive -s -u pool/dest/ds"
+    fi
+}
+
+# No real sleeps inside the bounded wait.
+transfer_wait_sleep() { :; }
+
+# Capture files the engine left behind (none expected).
+capture_litter() {
+    ls "$_mock_zfs_state_dir"/zfs-migrate-send-resume-stderr.* 2>/dev/null || true
+}
+
 get_log() {
     cat "$(get_test_log_file)" 2>/dev/null
 }
 
 get_zfs_calls() {
     cat "$_zfs_capture_file" 2>/dev/null
+}
+
+# Run the engine under errexit, as in production; the run's exit status is
+# $ms_run_rc and its stderr $ms_run_err. The subshell must be a plain
+# command: on the left of a `||` (or inside a `$(...)` that is) bash ignores
+# errexit even for a `set -e` made inside it, so a strict-mode hazard would
+# go unproven.
+_ms_strict_run() {
+    local stderr_file="$_mock_zfs_state_dir/migrate-run-stderr"
+    ms_run_rc=0
+    (
+        set -e
+        zfs_migrate_send
+    ) > /dev/null 2>"$stderr_file"
+    ms_run_rc=$?
+    ms_run_err=$(cat "$stderr_file" 2>/dev/null)
 }
 
 # ---------------------------------------------------------------------------
@@ -455,6 +530,140 @@ test_resume_transfer_failure_hint() {
 }
 
 # ---------------------------------------------------------------------------
+# A resume that ZFS refuses to start
+# ---------------------------------------------------------------------------
+
+test_resume_refused_live_receive_waited_then_resumes() {
+    test_start "a receive still writing the destination is waited for, then the resume runs"
+    reset_state
+    _mock_zfs_datasets["pool/dest/ds"]=1
+    _mock_resume_token="tok-1"
+    _mock_token_remaining="12345678"
+    mock_zfs_refuse_resume pool/dest/ds
+    _fake_live_polls=1
+
+    resume_live_receive_wait_seconds=10 zfs_migrate_send 2>/dev/null
+    assert_rc 0 "$?"
+    local calls log
+    calls=$(get_zfs_calls)
+    log=$(get_log)
+    # The refused attempt, then the resumed one.
+    assert_equals 2 "$(grep -c -- "zfs send -t tok-1" <<< "$calls")"
+    assert_contains "$log" "${_ms_refused_warn}(${_ms_live_label})."
+    assert_contains "$log" "INFO: Waiting up to 10s for it to finish."
+    assert_contains "$log" "INFO: The receive on pool/dest/ds has ended; checking again."
+    if [[ "$log" == *"FATAL:"* || "$calls" == *"zfs receive -A"* \
+            || "$calls" == *"zfs send -Rw"* ]]; then
+        test_fail "A waited-for receive must not fail the migrate or discard the token"
+        return
+    fi
+    assert_equals "" "$(capture_litter)"
+    test_pass
+}
+
+test_resume_refused_live_receive_still_running_returns_8() {
+    test_start "a receive that keeps running fails the migrate, names the receive, keeps the token"
+    reset_state
+    _mock_zfs_datasets["pool/dest/ds"]=1
+    _mock_resume_token="tok-1"
+    _mock_token_remaining="12345678"
+    mock_zfs_refuse_resume pool/dest/ds
+    _fake_live_polls=1000000
+
+    resume_live_receive_wait_seconds=5 zfs_migrate_send 2>/dev/null
+    assert_rc 8 "$?"
+    local calls log
+    calls=$(get_zfs_calls)
+    log=$(get_log)
+    assert_contains "$log" "${_ms_refused_warn}(${_ms_live_label})."
+    assert_contains "$log" "INFO: Waiting up to 5s for it to finish."
+    assert_contains "$log" "${_ms_not_started}(${_ms_live_label}) on pool/dest/ds."
+    assert_contains "$log" "FATAL: Re-run Migrate Pool to resume from the receive resume token."
+    if [[ "$log" == *"transfer interrupted"* || "$calls" == *"zfs receive -A"* \
+            || "$calls" == *"zfs send -Rw"* ]]; then
+        test_fail "A still-running receive must neither discard the token nor start a fresh send"
+        return
+    fi
+    assert_equals "" "$(capture_litter)"
+    test_pass
+}
+
+test_resume_refused_waits_at_most_twice() {
+    test_start "each ended wait is followed by one more attempt; at most two waits"
+    reset_state
+    _mock_zfs_datasets["pool/dest/ds"]=1
+    _mock_resume_token="tok-1"
+    _mock_token_remaining="12345678"
+    mock_zfs_refuse_resume pool/dest/ds
+    mock_zfs_refuse_resume pool/dest/ds
+    mock_zfs_refuse_resume pool/dest/ds
+    _fake_live_polls=1
+
+    zfs_migrate_send 2>/dev/null
+    assert_rc 8 "$?"
+    local calls log
+    calls=$(get_zfs_calls)
+    log=$(get_log)
+    assert_equals 3 "$(grep -c -- "zfs send -t tok-1" <<< "$calls")"
+    assert_equals 2 "$(grep -c -- "INFO: Waiting up to" "$(get_test_log_file)")"
+    assert_equals 1 "$(grep -c -- "transfer not started" "$(get_test_log_file)")"
+    test_pass
+}
+
+test_resume_refused_unusable_token_discarded_then_fresh_send() {
+    test_start "a resume refused because the token is unusable is discarded and a fresh send runs"
+    reset_state
+    _mock_zfs_datasets["pool/dest/ds"]=1
+    _mock_resume_token="tok-1"
+    mock_zfs_refuse_resume pool/dest/ds \
+        "cannot receive resume stream: dataset's resume token is corrupt"
+
+    local err rc=0
+    err=$(zfs_migrate_send 2>&1 >/dev/null) || rc=$?
+    assert_rc 0 "$rc"
+    # The receive's own text is replayed, not dropped.
+    assert_contains "$err" "cannot receive resume stream: dataset's resume token is corrupt"
+    local calls log
+    calls=$(get_zfs_calls)
+    log=$(get_log)
+    assert_contains "$log" "WARN: Resume token cannot be received; see the ZFS error above."
+    assert_contains "$log" "WARN: Aborting resume token and retrying..."
+    assert_contains "$calls" "zfs receive -A pool/dest/ds"
+    assert_contains "$calls" "zfs send -Rw pool/src/ds@migrate-1"
+    if [[ "$log" == *"FATAL:"* || "$log" == *"a receive is still running"* ]]; then
+        test_fail "An unusable token is a restart, not an abort or a wait"
+        return
+    fi
+    assert_equals "" "$(capture_litter)"
+    test_pass
+}
+
+test_mid_resume_failure_keeps_token() {
+    test_start "a resumed transfer that fails mid-stream returns 8 with the token kept"
+    reset_state
+    _mock_zfs_datasets["pool/dest/ds"]=1
+    _mock_resume_token="tok-1"
+    mock_zfs_refuse_resume pool/dest/ds "cannot receive: out of space"
+
+    local err rc=0
+    err=$(zfs_migrate_send 2>&1 >/dev/null) || rc=$?
+    assert_rc 8 "$rc"
+    assert_contains "$err" "cannot receive: out of space"
+    local calls log
+    calls=$(get_zfs_calls)
+    log=$(get_log)
+    assert_contains "$log" "FATAL: resume transfer for pool/dest/ds failed. RC=1"
+    assert_contains "$log" "re-run Migrate Pool to resume"
+    if [[ "$calls" == *"zfs receive -A"* || "$calls" == *"zfs send -Rw"* \
+            || "$log" == *"Waiting up to"* ]]; then
+        test_fail "A mid-stream failure must keep the token and must not wait"
+        return
+    fi
+    assert_equals "" "$(capture_litter)"
+    test_pass
+}
+
+# ---------------------------------------------------------------------------
 # Stale / unexpected tokens
 # ---------------------------------------------------------------------------
 
@@ -490,6 +699,50 @@ test_unexpected_token_error_aborts_then_fresh_send() {
     local log
     log=$(get_log)
     assert_contains "$log" "unexpected error"
+}
+
+# The script runs under `set -euo pipefail` in production (the harness
+# relaxes the options after sourcing it), so the two discard-failure tests
+# below run the engine with errexit back on.
+test_stale_token_discard_failure_does_not_end_the_script() {
+    test_start "a stale token whose discard fails is logged and the fresh send runs"
+    reset_state
+    _mock_zfs_datasets["pool/dest/ds"]=1
+    _mock_resume_token="tok-1"
+    _mock_token_error="cannot resume: snapshot no longer exists"
+    _mock_abort_rc=1
+
+    _ms_strict_run
+    assert_rc 0 "$ms_run_rc"
+    assert_contains "$ms_run_err" "cannot receive: dataset is busy"
+    local calls log
+    calls=$(get_zfs_calls)
+    log=$(get_log)
+    assert_contains "$log" "WARN: The partial receive on pool/dest/ds could not be discarded;"
+    assert_contains "$calls" "zfs receive -A pool/dest/ds"
+    assert_contains "$calls" "zfs send -Rw pool/src/ds@migrate-1"
+}
+
+test_unusable_token_discard_failure_is_logged() {
+    test_start "an unusable token whose discard fails is logged and the fresh send answers"
+    reset_state
+    _mock_zfs_datasets["pool/dest/ds"]=1
+    _mock_resume_token="tok-1"
+    mock_zfs_refuse_resume pool/dest/ds \
+        "cannot receive resume stream: dataset's resume token is corrupt"
+    _mock_abort_rc=1
+
+    _ms_strict_run
+    assert_rc 0 "$ms_run_rc"
+    assert_contains "$ms_run_err" "cannot receive: dataset is busy"
+    local calls log
+    calls=$(get_zfs_calls)
+    log=$(get_log)
+    assert_contains "$log" "WARN: The partial receive on pool/dest/ds could not be discarded;"
+    assert_equals 1 "$(grep -c -- "could not be discarded" "$(get_test_log_file)")"
+    assert_contains "$calls" "zfs receive -A pool/dest/ds"
+    assert_contains "$calls" "zfs send -Rw pool/src/ds@migrate-1"
+    test_pass
 }
 
 # ---------------------------------------------------------------------------
@@ -630,7 +883,14 @@ test_clone_full_step_skipped_when_dest_has_oldest
 test_clone_local_compression_carried
 test_resume_transfer
 test_resume_transfer_failure_hint
+test_resume_refused_live_receive_waited_then_resumes
+test_resume_refused_live_receive_still_running_returns_8
+test_resume_refused_waits_at_most_twice
+test_resume_refused_unusable_token_discarded_then_fresh_send
+test_unusable_token_discard_failure_is_logged
+test_mid_resume_failure_keeps_token
 test_stale_token_aborts_then_fresh_send
+test_stale_token_discard_failure_does_not_end_the_script
 test_unexpected_token_error_aborts_then_fresh_send
 test_fresh_transfer_failure_returns_8
 test_pv_args_passed_with_log_inherit

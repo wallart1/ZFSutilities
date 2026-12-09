@@ -468,6 +468,10 @@ Live compilation of issues that need attention:
   or replaced). Registered pools are named; pools missing from the registry
   are summarized by count, never by name
 - Stale lock files in `/run/lock/zfsutilities/.locks/`
+- Mount-order problems: a mounted dataset whose mountpoint path cannot be
+  reached (a shadowed or orphaned mount), or a dataset that is not mounted
+  while its children are mounted beneath it. Each dataset is named; for
+  the second kind the children are named too
 
 ### Pool Health
 
@@ -655,7 +659,7 @@ remote host cannot be reached, its version is shown as *unknown*.
 | ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Refresh**               | Re-gather all dashboard data immediately                                                                                                                                                                                                                                                          |
 | **Fix Locks**             | Removes stale locks and refreshes the view                                                                                                                                                                                                                                                        |
-| **Repair Mount Order**    | Enabled only when unreachable mounts were detected. Runs the approval-gated mount-order repair for every finding: unmount the affected set with covers lifted as needed, remount parents-first, and set `canmount=on` on noauto ancestors so boot preserves the order. Detected mounts also appear in **Warnings**. The confirmation dialog warns that the affected filesystems are unmounted and remounted — briefly inaccessible — and anything using them must be closed; No is the default, so Enter cancels. |
+| **Repair Mount Order**    | Enabled only when a mount-order finding exists: a mounted dataset that cannot be reached, or a dataset that is not mounted while its children are. Runs the approval-gated mount-order repair for every finding: unmount the affected set with covers lifted as needed, remount parents-first, and set `canmount=on` on a `noauto` dataset so boot preserves the order. Findings also appear in **Warnings**. The confirmation dialog warns that the affected filesystems are unmounted and remounted — briefly inaccessible — and anything using them must be closed; No is the default, so Enter cancels. |
 | **Cancel Selected Tasks** | Cancels the selected waiting or running rows in the **Tasks** list                                                                                                                                                                                                                                 |
 | **Remove Selected**       | Removes the selected completed rows from the **Tasks** list. The rows stay hidden across refreshes; the history entries themselves are kept. Enabled only when at least one completed row is selected                                                                                              |
 | **View Log**              | Switches to the Logs tab and selects the session log for the selected **Tasks** row. The log path is cached when the button becomes sensitive, so the action still opens the intended log even if a background refresh changes the selection before you click.                                    |
@@ -2089,16 +2093,39 @@ disks turns teal in the Pool Topology. Each pool holding a tinted device
 expands automatically, so every tinted row stays visible. The pool drop-down
 does not move.
 
+You can give an enclosure a name and a rate cap in the table itself or in
+the **Set Max I/O Rate…** dialog.
+
+The **Name** and **Max I/O Rate** cells edit in place:
+
+- **Open the editor** — click the cell. A row that is not selected yet
+  takes one click to select it and a second click to edit.
+- **Read the editor** — it opens holding the saved value, selected. An
+  unnamed or uncapped enclosure opens blank; grey placeholder text says
+  what a blank entry means (the generated name, or `unlimited`).
+- **Save** — press Enter or Tab, or click elsewhere in the table. Tab
+  moves on to the next editable cell (the next row after Max I/O Rate)
+  and Shift+Tab moves back.
+- **Discard** — press Esc, or click anywhere outside the table.
+
+A save is written at once and logged; an unchanged value saves nothing. A
+refused rate leaves the setting as it was and explains the reason in an
+error dialog.
+
+Right-click a cell for **Copy** (that cell) or **Copy row** (the row's
+visible cells, tab-separated).
+
 Select an enclosure and click **Set Max I/O Rate…** to give it a name and a
-rate cap. The rate accepts the pacer grammar — digits with an optional
-`k`/`m`/`g`/`t`/`p`/`e` suffix (`i` and `b` also accepted, 1024-based).
-Bare digits mean bytes per second (`100` = 100 bytes/s), and the suffixes
-scale by 1024-based units (`100m` = 100 MiB/s ≈ 104.9 million bytes/s,
-`64KiB` = 64 KiB/s). A rate of zero is refused — it cannot be paced; leave
-the field blank for unlimited. The dialog shows this syntax under the rate
-field. ZFSutilities does not have a way to control the absolute I/O rate to
-any device; the cap controls only the rate at which ZFSutilities scripts
-issue I/Os at the program level. The cap governs every paced transfer
+rate cap in one dialog. The rate field accepts the pacer grammar — digits
+with an optional `k`/`m`/`g`/`t`/`p`/`e` suffix (`i` and `b` also accepted,
+1024-based). Bare digits mean bytes per second (`100` = 100 bytes/s), and
+the suffixes scale by 1024-based units (`100m` = 100 MiB/s ≈ 104.9 million
+bytes/s, `64KiB` = 64 KiB/s). A rate of zero is refused — it cannot be
+paced; leave the field blank for unlimited. The dialog shows this syntax
+under the rate field, and the cell's editor carries it as a tooltip.
+ZFSutilities does not have a way to control the absolute I/O rate to any
+device; the cap controls only the rate at which ZFSutilities scripts issue
+I/Os at the program level. The cap governs every paced transfer
 that touches the enclosure's disks on the source *or* destination side, and
 the lower of it and any activity-specific rate limit always wins — see
 [Transfer Rate Limits and Enclosure Caps](concepts.md#transfer-rate-limits-and-enclosure-caps)
@@ -2108,8 +2135,9 @@ rather than capped.
 The enclosure rate is enforced by the transfer pipelines themselves, so a
 change takes effect for transfers started after the save. On two-node systems
 the setting is made on the storage host; the compute host's button is
-disabled. The same dialog edits the name shown in the disk inventory's
-*Enclosure* column. Live read/write rates for every enclosure — including
+disabled and its two cells are read-only. The cells and the dialog both
+edit the name shown in the disk inventory's *Enclosure* column.
+Live read/write rates for every enclosure — including
 the kernel-driven scrub I/O a cap cannot limit — are shown on the
 Performance tab (see [Live enclosure rates](#live-enclosure-rates)).
 
@@ -2835,6 +2863,7 @@ lock's holder.
   rate cap (see [Enclosures](#enclosures)). Storage host only on two-node
   systems; requires an enclosure row to be selected. Editing the rate only
   changes saved configuration, so it is never blocked by running operations.
+  The table's Name and Max I/O Rate cells edit the same two settings in place.
 - **Refresh** — reloads the disk inventory and topology from cache.
 
 ### Wipe Labels
@@ -3127,10 +3156,11 @@ scrolls rather than squeezing the tree. The top level lists managed pools
 only — pools that are both registered and online; unregistered pools appear
 solely in the Pool Registry on the Pools tab.
 
-When mounted datasets cannot be reached through their mountpoint paths (bad
-mount order), a warning appears above the tree instead of any repair action
-here: it states how many datasets are affected and points at the
-[Dashboard](#dashboard-tab), whose **Warnings** list names each one and whose
+Two mount-order problems raise a warning above the tree: a mounted dataset
+that cannot be reached through its mountpoint path, and a dataset that is not
+mounted while its children are. The warning states how many datasets are
+affected. It points at the [Dashboard](#dashboard-tab) instead of offering a
+repair here: the Dashboard's **Warnings** list names each dataset, and its
 **Repair Mount Order** action fixes them. The warning re-checks on every
 refresh of this tab and disappears once the repair succeeds.
 
@@ -3184,10 +3214,10 @@ Action buttons are enabled or disabled based on what is selected.
 | **Add Hold**                   | At least one snapshot selected                                                                                                        | Prompts for a tag (default `keep`) and applies it to each selected snapshot                                                                                                                                                                                                                                                                                                                                                                      |
 | **Rollback**                   | Exactly one snapshot selected                                                                                                         | Rolls the dataset back to that snapshot (destroys newer snapshots and data updates)                                                                                                                                                                                                                                                                                                                                                              |
 | **Browse**                     | Exactly one mounted filesystem, snapshot, or volume partition selected                                                                | Opens the selected item in the default file manager. Filesystems (including pool root datasets) open at their ZFS mountpoint; snapshots open via `.zfs/snapshot/<name>`; volume partitions open at their loop-mount directory. Nothing launches silently: a filesystem that is not mounted — or a snapshot whose parent dataset is not mounted — is refused with a logged warning, and so is a dataset whose mountpoint path does not exist even though it reports mounted (an orphaned or shadowed mount); that warning points at the Dashboard's **Repair Mount Order**.                                                                                                                                                                                                                   |
-| **Mount**                      | One or more mountable filesystems, snapshots, or volumes selected                                                                     | Mounts each selected filesystem (`sudo zfs mount`) or triggers ZFS auto-mount for each selected snapshot. Unmounted ancestor datasets are mounted first so the target's mountpoint is not hidden. Ancestors with `canmount=off` are skipped — they cannot be mounted, and ZFS creates their mountpoint directory automatically when the target mounts. Filesystems with `canmount=off` (including pool roots) can never be mounted either: Mount is disabled for them with an explanatory tooltip, and when a mixed selection is mounted they are skipped with the same gated-skip message as ancestors. Mount is also disabled while a running operation (backup, offsite transfer, or send/receive) holds a conflicting dataset lock on every mountable selected filesystem — the tooltip says so — and any selected item that still cannot be mounted (a lock conflict with a running operation, a failed mount command, or a `canmount=off` filesystem in a mixed selection) is reported in one warning dialog naming the blocking lock holder, never silently dropped. If a selected snapshot's parent dataset is unmounted, a dialog first lists the unmounted parent datasets and the snapshots they block and offers to mount them all: confirming mounts the parents root-first and then the snapshots; cancelling skips the mounts, and the snapshots report the parent-not-mounted warning. A selected volume is attached to a read-only loop device and its partitions are listed under the volume's entry (see below). Partitions labeled `No filesystem` cannot be mounted. Snapshots of volumes cannot be mounted; Mount is disabled for them with an explanatory tooltip. Disabled for holds.                                         |
+| **Mount**                      | One or more mountable filesystems, snapshots, or volumes selected                                                                     | Mounts each selected filesystem (`sudo zfs mount`) or triggers ZFS auto-mount for each selected snapshot. Unmounted ancestor datasets are mounted first so the target's mountpoint is not hidden. Ancestors with `canmount=off` are skipped — they cannot be mounted, and ZFS creates their mountpoint directory automatically when the target mounts. Filesystems with `canmount=off` (including pool roots) can never be mounted either: Mount is disabled for them with an explanatory tooltip, and when a mixed selection is mounted they are skipped with the same gated-skip message as ancestors. Mount is also disabled while a running operation (backup, offsite transfer, or send/receive) holds a conflicting dataset lock on every mountable selected filesystem — the tooltip says so — and any selected item that still cannot be mounted (a lock conflict with a running operation, a failed mount command, or a `canmount=off` filesystem in a mixed selection) is reported in one warning dialog naming the blocking lock holder, never silently dropped. If a selected snapshot's parent dataset is unmounted, a dialog first lists the unmounted parent datasets and the snapshots they block and offers to mount them all: confirming mounts the parents root-first and then the snapshots; cancelling skips the mounts, and the snapshots report the parent-not-mounted warning. A selected volume is attached to a read-only loop device and its partitions are listed under the volume's entry (see below). Partitions labeled `No filesystem` cannot be mounted. Snapshots of volumes cannot be mounted; Mount is disabled for them with an explanatory tooltip. A dataset that is not mounted while its children are mounted beneath it is refused the same way: mounting it would cover them. The reason names the children and points at the Dashboard's **Repair Mount Order**. Disabled for holds.                                         |
 | **Unmount**                    | One or more mounted filesystems, snapshots, volume partitions, or loop-attached volumes selected                                      | Unmounts each selected filesystem (`sudo zfs unmount`) or snapshot (`sudo umount` on its `.zfs/snapshot/<name>` path). Pool root datasets can be unmounted. Unmounting a filesystem also unmounts its mounted children (see the note below). Unmounting a volume detaches its loop device after unmounting its mounted partitions. If processes are still using an item, a warning dialog lists them and asks you to close them before retrying. Unreachable (orphaned or shadowed) mounts are recovered automatically (see the note below). |
 | **Apply Profile…**             | Exactly one pool/dataset row (filesystem or volume) selected; snapshots, holds, volume partitions, and multi-selections disable it | Shows the workload-profile picker for the selected dataset; the list contains only the profiles whose *applies to* includes the dataset's type (filesystem or volume). A preview lists the exact `zfs set` commands; profiles that may be unsafe (e.g. `sync=disabled`) require explicit confirmation. Applying to a pool root sets pool-wide inheritance defaults. See [Workload profiles](#workload-profiles).          |
-| **Rewrite Data**               | Every selected item is a filesystem dataset, and OpenZFS 2.3.4+/2.4+ with the pool's `physical_rewrite` feature                       | Runs `zfs rewrite -P -r -x -v <mountpoint>` on each selected dataset in turn, physically rewriting existing blocks so they match the current compression, checksum, and copies properties (see [Workload profiles](#workload-profiles)). A block size is never changed this way — `zfs rewrite` gives each new block the size of the one it replaces, so use [Migrate…](#selected-datasets) to put existing data into a new block size. Volumes cannot be rewritten. Unmounted datasets are mounted temporarily and returned to their prior state. This may take a long time and cannot be undone. The completion summary states what was actually rewritten — the per-dataset file counts captured from `zfs rewrite -v` — and says "rewrote nothing" when the command finished rc=0 without rewriting any file, never a bare "complete". The list of rewritten files goes to the Rewrite Data log (`/var/log/zfsutilities/rewrite-data.log`, in the Logs tab's Miscellaneous list), not to the Messages panel or the session log; the session log names that log for each dataset. Error lines from `zfs rewrite` stay in the session log and are not counted as rewritten files.                   |
+| **Rewrite Data**               | Every selected item is a filesystem dataset, and OpenZFS 2.3.4+/2.4+ with the pool's `physical_rewrite` feature                       | Runs `zfs rewrite -P -r -x -v <mountpoint>` on each selected dataset in turn, physically rewriting existing blocks so they match the current compression, checksum, and copies properties (see [Workload profiles](#workload-profiles)). A block size is never changed this way — `zfs rewrite` gives each new block the size of the one it replaces, so use [Migrate…](#selected-datasets) to put existing data into a new block size. Volumes cannot be rewritten. Unmounted datasets are mounted temporarily and returned to their prior state. This may take a long time and cannot be undone. The completion summary states what was actually rewritten — the per-dataset file counts captured from `zfs rewrite -v` — and says "rewrote nothing" when the command finished rc=0 without rewriting any file, never a bare "complete". The list of rewritten files goes to the Rewrite Data log (`/var/log/zfsutilities/rewrite-data.log`, in the Logs tab's Miscellaneous list), not to the Messages panel or the session log; the session log names that log for each dataset. Error lines from `zfs rewrite` stay in the session log and are not counted as rewritten files. A dataset that is not mounted while its children are mounted beneath it refuses the run: the script would have to mount it over them. The warning names the children and points at the Dashboard's **Repair Mount Order**.                   |
 | **Sever Clone**                | At least one selected row is a clone dataset — a volume whose Origin column names a snapshot                                            | Runs `sever-vm-clone` on the selected clone dataset(s) only — never on the unselected disks of the same VM. A typed-confirmation dialog names the selected dataset(s), their origin snapshot(s), and the owning VM(s) (derived from the `vm-<id>-disk-<n>` name), and states that severance is a full copy and that the VM(s) must be stopped for the cutover phase. The script's remaining questions (transfer mode, tight-space holding pool, origin-snapshot destruction) appear as prompts in the log panel, and the tree refreshes when the step finishes. See [Severing a Clone](../user-guide/concepts.md#severing-a-clone) for what severance does and why `zfs promote` is not it.                                  |
 | **Migrate…** | At least one selected row is a dataset, and the selected datasets all belong to one pool (a pool root alone is not enough) | Opens the Migrate dialog on its Datasets scope with the selected datasets ticked on their pool (see [Selected datasets](#selected-datasets)). A selection that spans pools is refused with a log line that names the pools. Storage host only in two-node configurations. |
 | **Advanced: Manage Profiles…** | Always                                                                                                                                | Opens the workload profile manager: add, edit, delete, or reset profiles. Built-in profiles can be opened for editing as a starting point but cannot be overwritten — saving requires a new profile name or an existing custom profile (with an overwrite confirmation); they also cannot be deleted. See [Workload profiles](#workload-profiles).                                                                                                        |
@@ -3249,6 +3279,32 @@ Right-click any cell for a context menu:
     before children. The Datasets page points at the same fix: its warning
     banner names the count and sends you to the Dashboard, where each
     affected dataset is listed.
+
+!!! note "Unmounted parents (a dataset is not mounted while its children are)"
+    A dataset can be unmounted while datasets beneath its mountpoint are
+    mounted. ZFS then mounted the children without their parent, so each
+    child sits on a directory of the filesystem above it. A pool root with
+    `canmount=noauto` is the usual cause: boot mounts the children and skips
+    the root. Nothing is out of reach in this state.
+
+    The risk is one action away. Mounting the dataset covers every child
+    beneath it, which is the shadowed mount described above. The GUI
+    therefore reports the state and repairs it the same way:
+
+    - The Dashboard lists the dataset in **Warnings**, with its children,
+      and enables **Repair Mount Order**. The repair unmounts the children,
+      mounts the dataset, remounts the children on top, and sets
+      `canmount=on` on a `noauto` dataset so boot keeps that order.
+    - The Datasets page shows the mount-order banner above the tree.
+    - **Mount** and **Rewrite Data** refuse the dataset, name its children,
+      and point at the Dashboard's **Repair Mount Order**.
+    - An rsync destination beneath the dataset is refused with the same
+      pointer, because mounting the dataset by hand is the one wrong move.
+
+    A dataset that should stay unmounted needs `canmount=off`. ZFS can never
+    mount such a dataset, so it covers nothing, and the GUI does not report
+    it. **Mount** stays disabled for it. A dataset whose mountpoint is `/` is
+    never reported as an unmounted parent.
 
 ### Mounting ZFS volumes (zvols)
 
@@ -3422,7 +3478,7 @@ which fields have been changed from their defaults.
 | **receive_F_option**      | Backup, Offsite          | text | `'F'` = force rollback of destination modifications later than the common snapshot.                 |
 | **releaseholds**          | Backup                   | Y/N  | `'Y'` = release holds on snapshots before destroying rather than refusing.                          |
 | **doincrementals**        | Backup, Offsite          | Y/N  | `'Y'` = incremental send from the most recent common snapshot; `'N'` = full send.                   |
-| **dointermediates**       | Backup, Offsite          | Y/N  | `'Y'` = include all intermediate snapshots (`-I`); `'N'` = skip them (`-i`).                        |
+| **dointermediates**       | Backup, Offsite          | Y/N  | `'Y'` = include all intermediate snapshots (`-I`); `'N'` = skip them (`-i`); a full copy then sends only the newest snapshot whose label matches `nextsnap`. |
 | **allow_destructive**     | Backup, Offsite          | Y/N  | `'Y'` = full copy may destroy an existing destination dataset and its children.                     |
 | **verify_after_transfer** | Backup, Offsite          | Y/N  | `'Y'` = after each receive, compare destination snapshot GUID with source; treat mismatch as fatal. |
 | **property_manifest**     | Offsite                  | Y/N  | `'Y'` = capture property manifests on first-hop transfers. Onward legs (a step whose source is another step's or the backup's destination) never capture — their manifest datasets are added to the step automatically. |

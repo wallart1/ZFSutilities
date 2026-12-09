@@ -388,6 +388,15 @@ class TestBuildOffsiteStepCommand(unittest.TestCase):
         self.assertIn('zfshold "${label:1}-$sourcefspool"', script)
         self.assertIn('zfshold "${label:1}-$destfspool"', script)
 
+    def test_holds_name_the_counterpart(self):
+        # Each hold is a receipt that the other pool has the snapshot: both
+        # calls pass the other side as zfshold's fourth argument, so a
+        # dataset the run skipped or set aside gets none.
+        step = self._build({})
+        script = step.command[2]
+        self.assertIn('zfshold "${label:1}-$destfspool" "$fs" "$nextsnap" "$destpath"; ', script)
+        self.assertIn('zfshold "${label:1}-$sourcefspool" "$destpath" "$nextsnap" "$fs"; ', script)
+
     def test_dryrun_flag_propagated(self):
         step = self._build({}, dryrun=True)
         script = step.command[2]

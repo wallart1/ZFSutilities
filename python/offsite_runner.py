@@ -267,8 +267,10 @@ def build_offsite_step_command(
         var_assignments += "excludes=(); "
 
     # Combined send-receive + hold application in a single bash invocation.
-    # After send-receive, $fsarray contains the datasets that were copied —
-    # holds are applied to exactly those datasets on both source and dest.
+    # After send-receive, $fsarray holds the selected datasets. zfshold's
+    # counterpart argument keeps every hold truthful: a snapshot is held
+    # only when the other pool has it too, so a dataset the run skipped or
+    # set aside gets no receipt.
     bash_script = (
         f'source ~/bashinit; bashinit; mydir="{parent_dir}"; '
         f'source "$mydir/zfshold"; '
@@ -281,8 +283,8 @@ def build_offsite_step_command(
         f'log_msg "Applying holds to $sourcefspool and $destfspool snapshots."; '
         f'for fs in "${{fsarray[@]}}"; do '
         f'destpath="$destfs/$fs"; '
-        f'zfshold "${{label:1}}-$destfspool" "$fs" "$nextsnap"; '
-        f'zfshold "${{label:1}}-$sourcefspool" "$destpath" "$nextsnap"; '
+        f'zfshold "${{label:1}}-$destfspool" "$fs" "$nextsnap" "$destpath"; '
+        f'zfshold "${{label:1}}-$sourcefspool" "$destpath" "$nextsnap" "$fs"; '
         f"done; "
         f'elif [[ $rc -eq 0 && $applyholds = "Y" && $dryrun = "Y" ]]; then '
         f'log_msg "Dry-run: Would apply holds to source and destination snapshots."; '

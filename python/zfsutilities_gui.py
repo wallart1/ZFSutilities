@@ -510,11 +510,20 @@ class ZFSUtilitiesWindow(Gtk.ApplicationWindow):
         self.action_box.pack_start(button, False, False, 0)
         return button
 
-    def enable_treeview_copy(self, treeview):
-        """Add right-click Copy to a TreeView."""
+    def enable_treeview_copy(self, treeview, offset=0):
+        """Add right-click Copy to a TreeView.
+
+        *offset* is the number of leading store columns the view does not
+        render, so the menu copies what the table shows.
+        """
         from gui_helpers import enable_treeview_copy as _etc
 
-        _etc(treeview, app=self, datasets_view=getattr(self, "datasets_view", None))
+        _etc(
+            treeview,
+            app=self,
+            datasets_view=getattr(self, "datasets_view", None),
+            offset=offset,
+        )
 
     def _on_log_size_allocate(self, widget, allocation):
         """Scroll to bottom after every layout if auto-scroll is active."""

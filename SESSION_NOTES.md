@@ -464,6 +464,11 @@ next release prune.)
 - Running shellcheck over the whole documented file list takes many
   minutes — lint only the files touched.
 
+- A comment inside a single-quoted script chunk ends the quote at its
+  first apostrophe (ShellCheck SC1011); the suite stayed green only
+  because `_source_survey` evaluates `"$*"` (2026-12-06 wrap-up).
+
+
 ## Active / parked threads
 
 - **0.145.3 wrap-up (2026-12-06, in the tree).** Step 1 resolved every
@@ -960,4 +965,382 @@ next release prune.)
   quiet-step test drives `cat` (no real sleep); both send/receive gates'
   wiring to `stdin_is_interactive` is pinned. The full gate's result
   belongs to that turn's report, not here.
+
+(pub3 lane history block — unioned at the 0.145.3 lane merge of pub3 into pub on 2026-12-08; prune it at the next release prune.)
+
+## 2026-11-30 (pub2) — Backup rate limit governs pull steps: the pacer inside rsync's transport (uncommitted)
+
+- User question: does the Backup page's rate limit apply to pull steps? It
+  did not, on either run path — `build_rsync_command` took no rate, and
+  the enclosure caps never reached pulls. Proven on stewie (read-only):
+  the 12:00 `root-backup-dailybackup2` session logged pull commands with
+  no limit beside a send/receive carrying `transfer_rate_limit="150M"`.
+- First cut used rsync's `--bwlimit`. User requirement (same day):
+  `--bwlimit` is an average, not a hard cap — "It needs to be a hard cap",
+  the pacer's. Measured at the stream (tap, 4 MiB/s cap, 32 MiB):
+  `--bwlimit` put 480 KiB on the wire in under 2 ms; neither limiter
+  caught up after a 3 s sender stall (bwlimit: 4.25 MiB in the first
+  resumed second), so the difference is burst size, not catch-up.
+- Three facts the design rests on (all measured before planning):
+  - The pacer was NOT a transparent relay: `src.read(chunk)` blocks for a
+    full chunk (64 KiB–16 MiB), so a 5-byte message arrived only at EOF —
+    harmless for a continuous `zfs send`, fatal for rsync's protocol.
+  - A remote-shell script that WAITS on the stdin-side limiter deadlocks
+    at teardown: rsync waits for its rsh child, the limiter waits for
+    rsync. The transport must be the process rsync sees.
+  - A pull needs nothing on the remote host: the data arrives on this
+    host's `ssh` stdout.
+- `lib/pace_stream.py` is a transparent relay now: `read1` (fallback
+  `read`), at most 64 KiB per read, each read charged its own bytes, and
+  a sleep only when the lead is ≥ 5 ms. `chunk_size_for` is unchanged
+  (burst bound and forfeit window). Read-request size is what cost
+  throughput: 16 MiB requests allocate a fresh 16 MiB buffer per ~64 KiB
+  pipe read. Spot-check on the final code, 1 GiB stream: 100M → both
+  loops 99.7 MiB/s; 1G → 548 (old) vs 669 MiB/s (new); unpaced ceiling
+  617 vs 853 MiB/s (a busier machine than the investigation's 575 → 1460);
+  less CPU in every case.
+- New `lib/rsync-paced-rsh`: rsync's remote shell. Two pacers as side
+  processes (process substitution), then `exec` replaces the helper with
+  the transport (`ssh`, or a shell in `--local` mode). `--local` must run
+  the server command through `bash -c "exec $*"`: rsync protects remote
+  arguments with backslashes (`dan\(NFS1\)`) that a remote login shell
+  strips and a bare exec does not. No `bashinit` (a directly executed
+  script would open a session log per step). Deployed by the `lib/` copy.
+- `build_rsync_command`: `--rsh='<helper> [--local] <rate>'` for pull,
+  push, local, and log-wrapped shapes; a local copy is presented
+  remote-style (`localhost:` destination + `--whole-file`). Remote→remote
+  (rsync runs on the source host; this host streams nothing) keeps
+  `--bwlimit` through `rsync_bwlimit`, with an INFO line; its 1K floor and
+  2T ceiling lines apply only there. `resolve_rsync_rate` skips a limited
+  step with a WARN when the helper is missing — never silently unlimited.
+- User decisions kept: a rate below 1 KiB/s is never a reason to skip
+  (the pacer honors it exactly); an invalid-grammar rate (including `0`)
+  skips that pull with a WARN and a profile run reports rc=11.
+- Validated read-only against stewie during the investigation (real sshd,
+  rsync 3.5.0): 607 KB at 300K in 2.04 s; ssh failure still 255. Both
+  cancel paths unwind (scheduled runner: group SIGTERM; GUI runner:
+  terminate rsync only) — rc 20, no survivors, no partial file.
+- Tests: `test_pace_stream` relay contract (incl. five bytes on an open
+  pipe), `test_command_builders`, `test_profile_runner`, new bash suite
+  `tests/test-rsync-paced-rsh` (red-proven: with the committed pacer
+  swapped in, the tiny-copy check stalls to its timeout), and
+  `test_rsync_paced_rsh_real.py` (replaces the morning's bwlimit suite).
+  Neither needs a manifest capability; both skip without rsync.
+- Gotchas this session: (1) an Edit `old_string` typed with too little
+  leading whitespace still matches as a substring and silently dedents
+  the replaced lines — anchor at a line start, review `git diff` + ruff
+  after each batch; (2) `getattr(src, "read1", src.read)` evaluates the
+  default eagerly — use `hasattr`; (3) `test_gui_infrastructure`'s import
+  guard is full-suite-only — no bare in-function GUI import in a test
+  body, hand the module back from a helper under `mock_gtk`; (4) running
+  shellcheck over the whole documented file list takes many minutes —
+  lint only the files touched.
+- Not touched: `bin/zfsdailybackup` / `bin/rsync-dailybackup` (site-owned
+  CLI template pulls). Pyright (not a project gate) still reports nine
+  optional-access findings in untouched code.
+- After deploy, stewie's pull commands should carry
+  `--rsh='…/lib/rsync-paced-rsh' 100M` for the `100M` profile (the
+  activity limit wins there — the threeamigos cap is 175M) and `… 150M`
+  for the `150M` one; the four `stewie:` rows take the `--local` transport.
+
+(pub3 lane history block, unioned at the 0.145.0 pub3-lane merge (1557651) — pruned at the next release prune. PREEXISTING retirements at this merge, each verified in the merged tree first: realized-check Xvfb race (tests/python/private_xvfb.py in pub b7065f0), snapshot-dialog tooltip flake (per-worker xdist lock dirs in pub b7065f0), and stewie desktop menu entry (already retired in pub b7065f0). Reconciliation: bin/backup-settings keeps pub2's content-copy install_settings_file / copy_settings_tree + log_debug offline-pool skip together with pub3's state_dataset_mount / state_dataset_finish temporary-mount and lock open/close; survey-lib.sh keeps pub3's 3-leg survey_recipe_backup_settings.)
+
+## 2026-11-30 (pub3) — Pool-resident writes: temporary mounts + the nightly backup failure
+
+User cue: "Does ZFSutilities now require all pools to be mounted?" — the
+settings backup had failed on stewie every night since the 11-26 deploy.
+User decisions: temporary mounts, and only for datasets unmounted at
+runtime; the restore side (`--list`/`--restore`) included; a dan-side copy
+reproduction inside /temp/extrabackups authorized.
+
+- Root cause of the nightly failure (reproduced as dan on stewie):
+  /var/lib/zfsutilities/config.json carries a POSIX ACL (`user:dan:r--`,
+  set outside the product — the product has no ACL code). cp's mode
+  preservation (-p, -a) carries the ACL along, and the pool datasets are
+  `acltype=off`: "preserving permissions … Operation not supported", on
+  that one file, in every preserve variant.
+- Copy fix: the tree copy is a tar pipe (tar stores an ACL only with
+  --acls); single-file copies are `cp --preserve=ownership,timestamps` +
+  `chmod --reference`. A pool copy carries content, mode, owner, and
+  timestamps — never an ACL; a restore does not recreate one (documented).
+- Second defect (the user's real question): state_dataset_mountpoint
+  tested only `-d` on the mountpoint path — an unmounted dataset with a
+  leftover directory would take the write and be reported as written.
+- lib/iscsi-lib.sh: state_dataset_mount <pool> [nocreate] /
+  state_dataset_finish replace it. Sequence: non-blocking `w` lock on the
+  dataset (WARN names the holder through the new
+  zfslock_conflict_holder), create on first use (never for readers),
+  temporary mount when unmounted at runtime (INFO line, EXIT-trap
+  backstop via append_exit_trap), findmnt path verification (leftover
+  directory / shadowed mount refused), unmount guard (zfs unmount
+  cascades — a mount beneath keeps the dataset mounted). zfs unmount does
+  NOT remove the mountpoint directory (measured on the lab guest, ZFS
+  2.3.9, and visible as stewie's residual zfsutilities-manifests dirs), so
+  the unmount rmdir's a directory the mount itself created and leaves one
+  that was already there. Fail closed when
+  the lock manager is not loaded. Direct calls only — both scripts stopped
+  calling through `$(...)`.
+- backup-settings: --list/--restore open datasets the same way and never
+  create one; `_settings_existing_mountpoint` gone; every cp/mv/zfs
+  failure logs the tool's error text (the old WARNs discarded it — which
+  is why the nightly cause was invisible).
+- Harness law (both bash suites): the script now captures tool stderr in
+  nested command substitutions, so mock state set there is lost — mount
+  state and created datasets live on the FILESYSTEM (`.ds/` registry +
+  `.mounts/` markers) and the fake ZFS hides a dataset's files while it is
+  unmounted. Red-proofs via a swap-and-restore driver (/tmp): reverting
+  each behavior alone fails exactly its own tests (copy, temp mount, path
+  check, lock, unmount guard).
+- Survey: the `cli-backup-settings` row was a vacuous pass (`--list`, any
+  rc, no assert). Now bespoke — survey_recipe_backup_settings: a real
+  backup on the pools the node writes to, the temporary-mount leg,
+  --list/--restore from the unmounted dataset (over a planted leftover
+  directory, left as found); destroys only what it created and puts
+  pre-existing datasets back as found. Live-proven on the two-node lab:
+  the journey is green with it (run-20261130-121056).
+- ITF harness fix (outside the plan, it blocked the journey): the pool
+  staging script installed parted without `apt-get update`; the template's
+  lists had gone stale and the mirror answered 404
+  (run-20261130-105346). The refresh is now part of the step.
+- Docs: commands.md, two-node.md, modules.md (iscsi-lib.sh + the
+  zfslockmanager row), messages/index.md (new refusal rows, plus three
+  WARNs that had no row), data-structures.md (also corrects "offline
+  pools are skipped with a warning" to the informational note),
+  lock-manager.md + concurrency-collisions.md (both scripts listed),
+  testing.md, integrated-testing.md, gtk-gui.md, GLOSSARY (`state
+  dataset`, `temporary mount`), journeys/README.md.
+- Open for the owner: deploy, then check the next nightly log on stewie —
+  fivebays should show "Mounted fivebays/zfsutilities temporarily" and be
+  `mounted=no` again afterwards.
+
+## 2026-12-05 (pub3) — dointermediates=N governs full copies (uncommitted)
+
+User cue: "Intermediate snapshots should not be sent because dointermediates=N
+is specified in Offsite page -> Advanced", with the 2026-12-04 stewie
+offsite session log. Correction during planning: the prune half of the
+report ("For offsite pools the policy is to retain nothing in buckets d, w
+and m. However, it is not removing any snapshots in those buckets.") was
+withdrawn — "Do not prune anything regardless of the label. That report was
+my blunder." Retention code is untouched and stays label-scoped.
+
+- Root cause (session log + config, read-only on stewie): the four datasets
+  on the `fivebays -> z22tb` leg with no common snapshot took the full-copy
+  path, whose step 2 hard-coded `-I`; every `dailybackup-…-w/-m/-d` between
+  the oldest snapshot and the target came along.
+- Contract change in bin/zfs-send-receive: `dointermediates='N'` makes a
+  full copy one full stream of the target — no oldest-snapshot base, no
+  intermediates. `'Y'` (the engine default) keeps the two-step transfer.
+  `zfsrestore`, `zfsfullcopy`, and restore_runner Part 1 ask for `'Y'`.
+- Why not two-step with `-i`: it would still plant the source's oldest
+  snapshot, often a `dailybackup` one, on the offsite pool, where the
+  label-scoped prune would never remove it.
+- Docs: the engine's variable table in modules.md said `$dointermediates`
+  defaults to `'N'`; the engine default is `'Y'` (corrected, disclosed).
+  architecture.md's Send/Receive Decision Flow forks its full-copy branch
+  on `dointermediates` at the size estimate and at the transfer; rendered
+  and geometry-checked on the built page.
+- ITF `j11-payload-e2e` (user go: "Please wait up to 60 minutes for the
+  ITF to become available"): first run red on two scenarios not touched by
+  this work — restore-receive-encrypted and holds-roundtrip assert on lines
+  that 0.145.1 switched to log_verb (off the terminal by default). Test-side
+  fix: Harness.run / run_step take msg_level; those two scenarios opt into
+  VERB (e2e_support.py, test_offsite_e2e.py). Rerun green; lab torn down.
+- Still not run on real ZFS: the two pools-suite full-copy scenarios —
+  see PREEXISTING.md.
+- j22 (user: "Use ITF journey j22 and make sure the suite you want is in
+  the test sample and run"; chose "Harden j22 recipes"): j22 samples
+  functions, not suites. Both send-copy recipes had been passing vacuously
+  — zfssend fed source=/dest= (it reads sourcefs/destfs; copied
+  "notgiven"), zfsrestore fed source= (it reads restoresourcefs; FATAL).
+  Recipes now stage their own snapshots and judge what lands
+  (survey-lib.sh); unit test test_recipe_sendcopy carries red cases.
+  Seed 5 draws both. First run red on cli-zfssend only (ran before the
+  override-name fix); rerun green: zfssend lands 1 snapshot, zfsrestore
+  the whole history. Labs destroyed at verdict.
+- Still not run on real ZFS: the two pools-suite full-copy scenarios —
+  see PREEXISTING.md.
+- Existing `dailybackup-…` snapshots on z22tb from the 12-04 run are
+  untouched by this change.
+
+## 2026-12-05 (pub3) — A refused resume never aborts the operation (uncommitted)
+
+User cue: "Refer to this log: /var/log/zfsutilities/sessions/
+2026-12-04_08-57-34_offsite_gui.log I expected it to either resume the
+transfer or restart it. There was no need to abort the operation at this
+point."
+
+- Root cause (session log + OpenZFS 2.2.2 source, read-only): step 5/5
+  `fivebays -> z22tb`, `vm-202-disk-5`. The resume was refused with
+  `cannot receive resume stream: destination … contains partially-complete
+  state` — the kernel's EBUSY from `dmu_recv_resume_begin_check`, returned
+  in one case only: a receive that still owns the dataset. The Dec 3 23:16
+  receive was still running (the 08:40 GUI cancel did not stop it — pub
+  lane's fix). The resume branch validated the token on the send side and
+  had nothing for a receive that refused to start: FATAL, exit 8; the
+  leg's remaining datasets and its holds step never ran.
+- The daily backup (09:05:30 log) was fine by contrast: its interrupted
+  stream was not resumable, ZFS rolled it back, no token, plain re-send.
+- Behavior, both engines (`lib/transfer-lib.sh` shared): a resumed
+  transfer that fails is classified by the receive's own stderr
+  (`transfer_do` caller-classifies mode, `$transfer_stderr_capture_file`).
+  A receive still running → WARN naming pid, running time, command; wait
+  (`$resume_live_receive_wait_seconds` 120, `$resume_live_receive_poll_seconds`
+  5); re-process when it ends; still running → zfs-send-receive sets the
+  dataset aside and the run continues (token kept; at most two waits per
+  dataset per run), zfs-migrate-send exits 8 and keeps the token. An
+  unusable token (stale patterns + `resume token is corrupt`) → discard,
+  restart the dataset. Anything else → exit 8, token kept.
+- Why wait, not restart: `zfs receive -A` is a plain destroy and is
+  refused while the receive is live (`dsl_destroy_head_check_impl` counts
+  the receive's long hold).
+- Receipts found while reviewing the set-aside outcome: the holds step
+  runs after rc 0 over `$fsarray`, and `zfshold` matches recursively, so
+  a set-aside dataset's source snapshot would have worn
+  `offsite-<pool>` — a receipt for a copy the offsite pool lacks (the
+  same already held for the older skip-after-snapshot paths). Fix:
+  `zfshold` takes the counterpart subtree as an optional `$4` and holds a
+  snapshot only when the same snapshot exists there; both callers pass it
+  (offsite_runner.py's step payload, bin/zfssendoffsite's `applyholds`).
+  `$fsarray` itself is unchanged — restore_runner's Part 2 reuses it as
+  the selection to catch up. Skipped snapshots get a VERB line only.
+- Fixed in passing: a dry-run over a dataset with a resume token looped
+  forever (the resume branch always decremented the loop counter).
+- Tests: refusals staged through `$_mock_zfs_state_dir/refused-resumes`
+  (tests/test-lib.sh `mock_zfs_refuse_resume`); coverage added to
+  test-transfer-lib, test-zfs-send-receive-resume, test-zfs-migrate-send,
+  test-zfshold and test_offsite_runner; red-proof by swap-and-restore
+  against HEAD. NOT yet run on real ZFS:
+  `offsite-resume-refused-while-receive-live` (tests/python/e2e_support.py,
+  now also asserting the receipts follow the data) — ITF on the user's cue
+  (`j11-payload-e2e`, or the guest driver with
+  `--scenarios offsite-resume-refused`). j07 (holds on real ZFS) not rerun
+  either.
+- Lane facts: the cancel/quit fix and F-055 (`-u -s` on a resumed
+  receive) are uncommitted in pub and absent here. bin/zfs-send-receive
+  also carries this lane's dointermediates change (separate regions; both
+  intact — a swap-and-restore red-proof must verify the working file still
+  equals its backup before swapping).
+- Gotchas: a DEBUG-trap loop guard needs `set -o functrace` or it never
+  fires inside functions; the engine re-sources transfer-lib.sh on every
+  `send-receive` call, so a suite must re-install its library stubs from
+  its `source()` override; the agent tool shell's `grep` is a ugrep `-G`
+  (basic-regex) wrapper — `command grep` or `grep -E` for ad-hoc checks.
+- Stall-message law applied: the WARN names pid, running time and command
+  (`transfer_live_receive_label`), and the set-aside INFO carries the
+  operator's next step.
+- Open for the user: interactive runs do not prompt on a live receive
+  (they wait and set aside like non-interactive ones, as the approved plan
+  specified).
+
+## 2026-12-05 (pub3) — Disks tab, Enclosures pane: Name and Max I/O Rate cells edit in place (uncommitted)
+
+User cue: "Disks page -> Enclosures: Make the Name and Max I/O Rate cells
+editable." Decisions: a refused rate opens the standard error dialog; a
+click outside the table discards (GTK's rule, as the other editable
+tables); the table's Copy menu was fixed in the same change.
+
+- Product (`python/disks_page.py`): both renderers are editable off a
+  compute host. `editing-started` loads the SAVED value (the cells show
+  display text), a placeholder naming the generated name or `unlimited`,
+  the dialog's field tip as tooltip, and `handle_editing_key_press` for
+  Tab / Shift+Tab. `edited` saves a changed value through
+  `save_enclosures_config`, logs (`VERB: enclosure <kind location> named
+  '<name>'`, `... name cleared`, or the existing rate line), writes the
+  cell in place, and queues `refresh_disks_page` from an idle; a refused
+  rate saves nothing and raises `show_error` from an idle.
+  `_repopulate_enclosures` defers while an edit is open
+  (`app._disks_enclosure_editing` plus a pending flag) and restores the
+  selection AND the keyboard cursor's column.
+- Copy fix: `enable_treeview_copy` / `append_treeview_copy_items` take an
+  `offset` (leading unrendered store columns); the Enclosures table
+  passes 1.
+- GTK 3.24 laws behind it (probed on a private Xvfb, 3.24.41; the
+  cell-editing source is identical in 3.24.38 / 3.24.49, the versions on
+  tweety / stewie):
+  - A press starts editing only on the keyboard-cursor row with no
+    modifier held; any other press just moves the cursor/selection. Enter
+    on the focused view starts editing too; F2 does nothing; Ctrl-click
+    never edits.
+  - Enter, Up/Down, Tab (through the app helper) and a press inside the
+    tree view COMMIT; Escape, focus-out, any row deletion, or a
+    row-changed on the cursor row CANCEL. `edited` fires on every commit,
+    changed or not, and GTK never writes the store itself.
+  - Never clear+refill the store inside `edited` while a click is
+    committing: GTK is still in its button-press handler, finds the rows
+    gone, and the clicked row is NOT selected. Write the cell in place
+    and rebuild only from an idle. Deferring the cell write itself to an
+    idle is harmful too (it lands under the next editor and cancels it).
+  - After a rebuild use `set_cursor(path, focused_column, False)`, not
+    only `select_path`, or the next click needs two presses again.
+- Tests: unit coverage in test_disks_page and test_gui_helpers; the real
+  behavior is locked by `tests/python/enclosure_edit_realized_check.py`
+  (wrapper `test_enclosure_edit_realized.py`: child process, private
+  Xvfb, GTK criticals fatal; events are `Gdk.EventButton.new().put()` on
+  the bin window, clicks spaced past the double-click time).
+- Not done here: the dev host has no enclosures, so the visible result is
+  judged on the user's desktop after deploy (stewie lists four). No j28
+  needed: no window is created or stacked, and the error dialog is the
+  existing `show_error` path.
+- Found on the way (filed in PREEXISTING.md): Copy row copies hidden
+  TRAILING columns on the Dashboard Tasks table and the Disk Inventory;
+  `n_cols = min(n_cols, 7)` is a hand-written cut for the Datasets tree.
+
+## 2026-12-06 (pub3) — Mount-order governance: unmounted parents (uncommitted)
+
+User cue: "Datasets page: NVME1 shows as unmounted, but NVME1/proxmox
+and NVME1/zfsutilities show as mounted. The Dashboard page shows nothing
+about mount order problems."
+
+- Production facts (stewie, read-only): `NVME1` is `canmount=noauto`
+  (local), `mounted=no`, its own data 24K; both children `canmount=on`,
+  mounted, reachable — each a real mountpoint over a directory of the
+  boot disk. The other pool roots are `canmount=on` and mounted. No
+  unreachable mount anywhere. `fivebays` carried the same `noauto` root
+  until Repair Mount Order set it to `on` (2026-11-08 session log).
+- The Dashboard's only test was "mounted but unreachable", so this state
+  — the precondition of a shadowed mount — went unreported. Now a second
+  finding kind, `unmounted_parent`: a dataset ZFS can mount, not mounted,
+  with a reachable mounted dataset beneath its mountpoint
+  (`zfs_repository.find_unmounted_parents`; one listing serves both
+  detectors through `find_mount_order_problems`).
+- Rules: a child that is itself unreachable does not count (an orphan's
+  recovery is remounting the parent); `canmount=off` never counts; a
+  dataset mounted at `/` never counts (the PVE root-pool shape — mounting
+  over `/` must stay out of the repair).
+- Repair plan: the parent's mounted children (and their name ancestors)
+  join the affected set; unmount/remount order follows MOUNTPOINT depth,
+  not name depth; the parent's own `noauto` is a property fix. Execute:
+  members that are reachable and cover nothing hidden unmount first, so
+  exposing a hidden orphan cannot cover a reachable sibling. Red-proof
+  with the old ordering put back: the mixed-state run ends incomplete on
+  a FATAL, so it needed two runs. A reachable cover keeps its place
+  behind its hidden members — "reachable first" alone would detach the
+  pool root before its shadowed children.
+- Guards: Mount (and the snapshot-parent offer) refuses a target, or an
+  ancestor it would mount, that has reachable mounted children beneath
+  it. Rewrite Data refuses the same in the dialog path and again inside
+  the generated script right before `zfs mount`: the dialog can sit open
+  while a background run mounts a state dataset, and the script's
+  recursive `zfs unmount` would take the children down. The destination
+  gate points at Repair Mount Order for a MOUNTABLE unmounted dataset;
+  `canmount=off` keeps the plain refusal (PREEXISTING.md).
+- Tests: detector, plan, execution (gap, mixed), unmount order, Mount
+  guard, rewrite guard (the generated script executed against a stub
+  `zfs`), banner wording per kind, Dashboard warnings; the realized banner
+  check covers the new kind under a private Xvfb. Lint clean. No ITF run
+  and no j28 (no windowing change) — by the approved plan.
+- Gotchas: the cover-lift test patches `_mount_hidden` to a constant, so
+  an ordering that separates reachable from hidden is invisible there —
+  the mixed-state test supplies a live `mounted` state instead. A test
+  NAME carrying "container" breaks the container word law too — renamed.
+  `describe_mounted_children` needed its own three-child case: the first
+  version repeated the last name ("a, b, c and c are").
+- Found on the way (filed in PREEXISTING.md): the destination gate
+  refuses a destination under a `canmount=off` dataset with advice that
+  cannot be followed; `tests/python/e2e_support.py` has one ruff-format
+  hunk in this lane's uncommitted changes.
+- Open for the user: after deploy, Repair Mount Order on stewie makes
+  NVME1 `canmount=on` and mounted, with its children on top; the alternative
+  is `zfs set canmount=off NVME1` to keep it never mounted (the warning
+  clears, NVME1 stays teal, Mount stays disabled for it).
 

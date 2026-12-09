@@ -155,6 +155,10 @@ TESTS_RUN=0
 # no function prints "command not found" and otherwise drops one test
 # silently from a passing suite.
 _TEST_STARTED=()
+# Each test started so far, as "<function or label>|<tests finished when it
+# started>". test_summary reads the tallies between one start and the next:
+# a test that added to none of them was abandoned before its end (see there).
+_TEST_OPENED=()
 TESTS_PASSED=0
 TESTS_FAILED=0
 TESTS_SKIPPED=0
@@ -174,6 +178,8 @@ test_start() {
     _CURRENT_TEST_NAME="$1"
     # Keyed by the calling test function's name, not the label.
     [[ -n "${FUNCNAME[1]:-}" ]] && _TEST_STARTED+=("${FUNCNAME[1]}")
+    local _test_finished=$(( TESTS_PASSED + TESTS_FAILED + TESTS_SKIPPED + TESTS_UPDATED ))
+    _TEST_OPENED+=("${FUNCNAME[1]:-$1}|$_test_finished")
     _CURRENT_TEST_COUNTED=0
     _CURRENT_TEST_FAILED=0
     _CURRENT_TEST_GOLDEN_UPDATED=""
@@ -549,6 +555,36 @@ mock_zfs_hold_fail() {
     # Force `zfs hold <tag> <snapshot>` to fail regardless of state, so
     # callers' genuine-failure branches can be exercised deterministically.
     _mock_zfs_hold_fail["$1 $2"]="Y"
+}
+
+# Make the shared zfs mock refuse the next resumed `zfs receive` on
+# <dataset>: it prints <text> to stderr and exits 1, as real ZFS does when
+# it refuses to START a resume (default text: the EBUSY of the resume begin
+# check while a receive is still running on the dataset — the wording seen
+# in production on 2026-12-04). One call stages one refusal; the dataset is
+# left as it was. `zfs receive -A` is never refused. State-dir file, not an
+# array: the mock runs in a pipeline subshell.
+mock_zfs_refuse_resume() {
+    local dataset="$1"
+    local text="${2:-}"
+    if [[ -z "$text" ]]; then
+        text="cannot receive resume stream: destination ${dataset} contains"
+        text+=' partially-complete state from "zfs receive -s".'
+    fi
+    [[ -n "${_mock_zfs_state_dir:-}" ]] || return 1
+    printf '%s\t%s\n' "$dataset" "$text" >> "$_mock_zfs_state_dir/refused-resumes"
+}
+
+# Make the shared zfs mock fail the next `zfs receive -A` on <dataset>: it
+# prints <text> to stderr and exits 1, and the dataset keeps its token, as
+# when real ZFS cannot discard a partial receive (default text: a busy
+# dataset). One call stages one failure. State-dir file, not an array: the
+# mock runs in a pipeline subshell.
+mock_zfs_fail_abort() {
+    local dataset="$1"
+    local text="${2:-cannot receive: dataset is busy}"
+    [[ -n "${_mock_zfs_state_dir:-}" ]] || return 1
+    printf '%s\t%s\n' "$dataset" "$text" >> "$_mock_zfs_state_dir/failed-aborts"
 }
 
 mock_zpool_list() {
@@ -934,12 +970,48 @@ zfs() {
             # reblocked at all. Accepting it here once masked a production
             # archive FATAL for the entire life of the old code.
             local _recv_arg
+            local _mrr_abort=0
             for _recv_arg in "$@"; do
                 if [[ "$_recv_arg" == volblocksize=* ]]; then
                     echo "cannot receive: invalid property 'volblocksize'" >&2
                     return 1
                 fi
+                [[ "$_recv_arg" == "-A" ]] && _mrr_abort=1
             done
+            # A staged refusal (mock_zfs_refuse_resume): real ZFS can refuse
+            # to START a resume. Print the staged text, consume its line,
+            # and leave the dataset untouched. The in-shell file test keeps
+            # the common path fork-free.
+            local _mrr_file="${_mock_zfs_state_dir:-}/refused-resumes"
+            if [[ $_mrr_abort -eq 0 && -n "${_mock_zfs_state_dir:-}" && -f "$_mrr_file" ]]; then
+                local _mrr_ds="${args[-1]}" _mrr_text="" _mrr_tmp
+                _mrr_text=$(awk -F'\t' -v ds="$_mrr_ds" \
+                    '$1 == ds { print $2; exit }' "$_mrr_file" || true)
+                if [[ -n "$_mrr_text" ]]; then
+                    _mrr_tmp="${_mrr_file}.tmp.${BASHPID}"
+                    awk -F'\t' -v ds="$_mrr_ds" \
+                        '!done && $1 == ds { done = 1; next } { print }' \
+                        "$_mrr_file" > "$_mrr_tmp" && mv "$_mrr_tmp" "$_mrr_file"
+                    echo "$_mrr_text" >&2
+                    return 1
+                fi
+            fi
+            # A staged failed discard (mock_zfs_fail_abort): `zfs receive -A`
+            # refuses and the dataset keeps its token. Consumes its line.
+            local _mfa_file="${_mock_zfs_state_dir:-}/failed-aborts"
+            if [[ $_mrr_abort -eq 1 && -n "${_mock_zfs_state_dir:-}" && -f "$_mfa_file" ]]; then
+                local _mfa_text="" _mfa_tmp
+                _mfa_text=$(awk -F'\t' -v ds="${args[-1]}" \
+                    '$1 == ds { print $2; exit }' "$_mfa_file" || true)
+                if [[ -n "$_mfa_text" ]]; then
+                    _mfa_tmp="${_mfa_file}.tmp.${BASHPID}"
+                    awk -F'\t' -v ds="${args[-1]}" \
+                        '!done && $1 == ds { done = 1; next } { print }' \
+                        "$_mfa_file" > "$_mfa_tmp" && mv "$_mfa_tmp" "$_mfa_file"
+                    echo "$_mfa_text" >&2
+                    return 1
+                fi
+            fi
             # A successful receive creates the target dataset.
             _mock_zfs_datasets["${args[-1]}"]=1
             # Completing (or aborting with -A) a receive clears resumable
@@ -1173,14 +1245,6 @@ printrunningvms() { true; }
 # =============================================================================
 
 test_summary() {
-    echo ""
-    echo "  Total:   $TESTS_RUN"
-    echo -e "  Passed:  ${GREEN}$TESTS_PASSED${NC}"
-    [[ $TESTS_FAILED -gt 0 ]] && echo -e "  Failed:  ${RED}$TESTS_FAILED${NC}" \
-        || echo "  Failed:  0"
-    [[ $TESTS_SKIPPED -gt 0 ]] && echo -e "  Skipped: ${YELLOW}$TESTS_SKIPPED${NC}" || true
-    [[ $TESTS_UPDATED -gt 0 ]] && echo "  Updated: $TESTS_UPDATED" || true
-    echo ""
     # Every test_* function the suite defines must have run. The test_*
     # helpers this library defines are not suite tests.
     local -A _test_seen=()
@@ -1200,9 +1264,46 @@ test_summary() {
             _test_unrun+=("$_test_name")
         fi
     done
+    # Every started test ends in exactly one tally: test_pass, test_fail,
+    # test_skip or a golden update. A test function abandoned in between —
+    # an arithmetic or parameter-expansion error, a stray return, an exit
+    # path in a helper — lands in none of them and used to drop out of a
+    # passing suite unnoticed: Total counted it, nothing else did. The
+    # tallies gained between one start and the next belong to the test
+    # started first, so an empty interval names it; the shortfall in the
+    # total decides (a nested inner test counts for its outer test).
+    local -a _test_unfinished=()
+    local _test_index _test_then _test_now _test_short
+    local _test_last=$(( ${#_TEST_OPENED[@]} - 1 ))
+    for _test_index in "${!_TEST_OPENED[@]}"; do
+        _test_then="${_TEST_OPENED[_test_index]##*|}"
+        if [[ $_test_index -lt $_test_last ]]; then
+            _test_now="${_TEST_OPENED[_test_index + 1]##*|}"
+        else
+            _test_now=$(( TESTS_PASSED + TESTS_FAILED + TESTS_SKIPPED + TESTS_UPDATED ))
+        fi
+        if [[ "$_test_then" == "$_test_now" ]]; then
+            _test_unfinished+=("${_TEST_OPENED[_test_index]%|*}")
+        fi
+    done
+    _test_short=$(( TESTS_RUN - TESTS_PASSED - TESTS_FAILED - TESTS_SKIPPED - TESTS_UPDATED ))
+    # A negative shortfall (a tally without a start) fails nothing here.
+    [[ $_test_short -gt 0 ]] || _test_short=0
+    TESTS_FAILED=$((TESTS_FAILED + ${#_test_unrun[@]} + _test_short))
+    echo ""
+    echo "  Total:   $TESTS_RUN"
+    echo -e "  Passed:  ${GREEN}$TESTS_PASSED${NC}"
+    [[ $TESTS_FAILED -gt 0 ]] && echo -e "  Failed:  ${RED}$TESTS_FAILED${NC}" \
+        || echo "  Failed:  0"
+    [[ $TESTS_SKIPPED -gt 0 ]] && echo -e "  Skipped: ${YELLOW}$TESTS_SKIPPED${NC}" || true
+    [[ $TESTS_UPDATED -gt 0 ]] && echo "  Updated: $TESTS_UPDATED" || true
+    echo ""
     if [[ ${#_test_unrun[@]} -gt 0 ]]; then
         echo -e "${RED}Defined but never run: ${_test_unrun[*]}${NC}"
-        TESTS_FAILED=$((TESTS_FAILED + ${#_test_unrun[@]}))
+    fi
+    if [[ ${#_test_unfinished[@]} -gt 0 ]]; then
+        echo -e "${RED}Started but never finished: ${_test_unfinished[*]}${NC}"
+        echo "    Each ended without test_pass, test_fail or test_skip."
     fi
     local rc=0
     if [[ $TESTS_FAILED -eq 0 ]]; then

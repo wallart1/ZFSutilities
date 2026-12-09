@@ -216,7 +216,7 @@ The main workhorse. Key parameters (all global variables):
 | `$sourcefs`        | string  | Source dataset                                           |
 | `$destfs`          | string  | Destination pool/dataset                                 |
 | `$doincrementals`  | `Y`/`N` | Attempt incremental transfers                            |
-| `$dointermediates` | `Y`/`N` | Include intermediate snapshots                           |
+| `$dointermediates` | `Y`/`N` | Include intermediate snapshots (full-copy form too)  |
 | `$includes`        | array   | Dataset name substrings to include                       |
 | `$excludes`        | array   | Dataset name substrings to exclude                       |
 | `$autoproceed`     | `Y`/`N` | Suppress interactive prompts                             |
@@ -779,6 +779,14 @@ flowchart TD
     Lock --> Resume{"Resume token on<br/>destination?"}
     Resume -->|Valid| ResumeTransfer["Resume transfer<br/>zfs send -t token"]
     Resume -->|Invalid / stale| AbortToken["Abort token<br/>release locks<br/>re-process same dataset"]
+    ResumeTransfer --> ResumeResult{"Outcome of<br/>the resumed receive"}
+    ResumeResult -->|Completed| Release
+    ResumeResult -->|"Refused: receive<br/>still running"| Wait["Wait for it, bounded<br/>then look at the dataset again"]
+    Wait -->|"Receive ended"| Start
+    Wait -->|"Still running"| SetAside["Set dataset aside<br/>token kept, run continues"]
+    ResumeResult -->|"Refused: token<br/>cannot be resumed"| AbortToken
+    ResumeResult -->|Failed mid-stream| Fatal["FATAL — exit 8<br/>token kept"]
+    SetAside --> Release
     Resume -->|None| Exists{"Destination snapshot<br/>already exists?"}
     Exists -->|Yes| Skip["Skip dataset"]
     Exists -->|No| CommSnap["zfscommsnap<br/>Find common snapshot"]
@@ -792,48 +800,55 @@ flowchart TD
     PromptRollback -->|Yes| Rollback["Rollback destination<br/>to common snapshot"]
     Rollback --> Inc
     Inc --> SizeInc["Estimate size — one stream<br/>zfs send -nP -i/-I commsnap"]
-    Full --> SizeFull["Estimate size — two streams<br/>full of oldest + -I to target"]
+    Full --> FullForm{"dointermediates?"}
+    FullForm -->|"Y (default)"| SizeFull["Estimate size — two streams<br/>full of oldest + -I to target"]
+    FullForm -->|N| SizeSingle["Estimate size — one stream<br/>full of the target snapshot"]
     SizeInc --> Space{"Space check<br/>on destination pool"}
     SizeFull --> Space
+    SizeSingle --> Space
     Space -->|Fail| Skip
     Space -->|Pass| Fork{"Path?"}
     Fork -->|"Incremental"| TransferInc["do_transfer — once<br/>send -i/-I commsnap | pv | receive"]
     Fork -->|"Full copy"| VMs{"Running VMs on<br/>destination?"}
     VMs -->|Yes + declined| Skip
     VMs -->|No / proceed| Prep["Prepare destination<br/>destroy dataset or delete snaps"]
-    Prep --> TransferFull1["do_transfer #1 — full stream<br/>of oldest source snapshot"]
+    Prep --> FullFormAtTransfer{"dointermediates?"}
+    FullFormAtTransfer -->|"Y (default)"| TransferFull1["do_transfer #1 — full stream<br/>of oldest source snapshot"]
     TransferFull1 --> TransferFull2["do_transfer #2 — send -I oldest<br/>oldest → target snapshot"]
+    FullFormAtTransfer -->|N| TransferSingle["do_transfer — once<br/>full stream of the target snapshot"]
     TransferInc --> Verify{"verify_after_transfer?"}
     TransferFull2 --> Verify
+    TransferSingle --> Verify
     Verify -->|Yes| GUID["Compare snapshot GUIDs<br/>source vs destination"]
     Verify -->|No| Rebuild["iSCSI rebuild<br/>(two-node only)"]
     GUID --> Rebuild
     Rebuild --> Release["Release locks"]
     Skip --> Release
-    ResumeTransfer --> Release
     AbortToken --> Start
+    AbortToken -->|"Discard failed"| Fatal
     Release --> Next([Next dataset])
 ```
 
 Key branches:
 
-- **Resume token** — If a previous receive was interrupted, ZFS leaves a `receive_resume_token` on the destination. When `$autoresume='Y'`, the script validates the token with `zfs send -nP -t`, extracts the remaining byte count, and resumes mid-stream. If the token is stale, it is aborted (`zfs receive -A`), locks are released, the loop counter is decremented (`((i--))`), and the same dataset is re-evaluated from the top on the next iteration.
+- **Resume token** — If a previous receive was interrupted, ZFS leaves a `receive_resume_token` on the destination. When `$autoresume='Y'`, the script validates the token with `zfs send -nP -t`, extracts the remaining byte count, and resumes mid-stream. If the token is stale, it is aborted (`zfs receive -A`), locks are released, the loop counter is decremented (`((i--))`), and the same dataset is re-evaluated from the top on the next iteration. A dry run discards nothing: the stale token is reported once, and the run moves on to the next dataset.
+- **Refused resume** — ZFS refuses to start a resumed receive, with one specific error, while another receive still owns the destination. The engine names that receive (its pid, running time, and command line, when the process is visible), waits for it up to `$resume_live_receive_wait_seconds` (default 120), and then looks at the dataset again — at most twice per dataset per run. If the receive keeps running, the dataset is set aside with its token: the rest of the run continues, and a later run resumes. If ZFS refuses because the saved partial state is stale or corrupt, the token is aborted and the dataset re-processed. A discard that fails is fatal too (exit 8), because a second look at the dataset would be refused the same way. Any other failure of a resumed transfer is fatal (exit 8); the token is kept, so a re-run resumes.
 - **Common snapshot missing (rc=4)** — No shared snapshot exists between source and destination. The user is prompted for a full copy. If accepted, `$doincrementals` is set to `'N'`; if declined, the dataset is skipped.
 - **Destination newer (rc=16)** — The destination has snapshots newer than the common one. The user is prompted to roll back; if accepted, intervening snapshots are destroyed and the common snapshot is rolled back to. After rollback, the transfer continues on the **incremental** path (`$doincrementals='Y'`).
 - **Space check** — Before any transfer, `check_space_available` compares the dry-run size against destination pool free space plus a 10 % margin (minimum 1 GB). If space is insufficient, the user may skip or proceed anyway.
 - **Running VMs** — Guards destination preparation, so it runs wherever preparation runs (see the next bullet) and only when the destination dataset exists. On Proxmox hosts, `zfscheckrunningvms` scans the destination dataset for running VMs; if any are found, the user must confirm before proceeding.
-- **Full-copy preparation** — Runs on the full-copy path (`$doincrementals='N'`), and also when `$force='Y'` overrides an incremental copy. Depending on `$force` / `$allow_destructive`, the destination is either destroyed entirely (`zfs destroy -r`) or only its snapshots are removed (`zfs destroy -d`). The same preparation covers both steps of the two-step full transfer.
-- **Transfer** — The incremental path executes `do_transfer` once with `-i` or `-I <commsnap>`. The full-copy path executes `do_transfer` twice: first a full stream of the oldest source snapshot, then an incremental stream (`-I <oldest>`) from that oldest snapshot to the intended target snapshot. This preserves intermediate snapshots on the destination.
+- **Full-copy preparation** — Runs on the full-copy path (`$doincrementals='N'`), and also when `$force='Y'` overrides an incremental copy. Depending on `$force` / `$allow_destructive`, the destination is either destroyed entirely (`zfs destroy -r`) or only its snapshots are removed (`zfs destroy -d`). The same preparation covers the whole full transfer, whichever form it takes.
+- **Transfer** — The incremental path executes `do_transfer` once with `-i` or `-I <commsnap>`. The full-copy path takes one of two forms, chosen by `$dointermediates`. `'Y'` (the default) executes `do_transfer` twice: first a full stream of the oldest source snapshot, then an incremental stream (`-I <oldest>`) from that oldest snapshot to the intended target snapshot. This preserves every intermediate snapshot on the destination. `'N'` executes `do_transfer` once, as a full stream of the target snapshot alone.
 - **Verification** — When `$verify_after_transfer='Y'`, `verify_transfer` compares the GUID of the received snapshot against the source. A mismatch is fatal.
 
 ### Restore Flow
 
-A full restore is always a **two-step** operation. [`zfsrestore`](../commands-and-modules/commands.md#zfsrestore) makes a single call to [`zfs-send-receive`](../commands-and-modules/modules.md#zfs-send-receive), which performs both steps internally:
+A full restore is always a **two-step** operation. [`zfsrestore`](../commands-and-modules/commands.md#zfsrestore) sets `dointermediates='Y'` and makes a single call to [`zfs-send-receive`](../commands-and-modules/modules.md#zfs-send-receive), which performs both steps internally:
 
 ```mermaid
 flowchart LR
     A["zfsrestore"] --> B["Full copy request"]
-    B --> C["Oldest snapshot<br/>force='Y'<br/>releaseholds='Y'<br/>doincrementals='N'<br/>commsnap_mostrecent='OLDEST'"]
+    B --> C["Oldest snapshot<br/>force='Y'<br/>releaseholds='Y'<br/>doincrementals='N'<br/>dointermediates='Y'<br/>commsnap_mostrecent='OLDEST'"]
     C --> D["send-receive<br/>full + incremental internally"]
 ```
 
@@ -995,6 +1010,8 @@ Interrupting a large `zfs receive` leaves a resume token on the destination. The
 2. Validates it with `zfs send -nP -t <token>`.
 3. If valid, resumes mid-stream. The remaining byte count is shown to the user.
 4. If stale, aborts the token (`zfs receive -A`) and restarts the dataset loop.
+
+A resume can be refused because another receive still owns the destination. The token property is present the whole time that receive runs, so the property alone cannot tell a running receive from an interrupted one; ZFS reports the case with one specific error. The engine then waits for the running receive, for at most `$resume_live_receive_wait_seconds` (default 120 seconds), and looks at the dataset again when the receive ends. If the receive is still running after the wait, [`zfs-send-receive`](../commands-and-modules/modules.md#zfs-send-receive) sets the dataset aside and finishes the rest of the run; the token stays, and the next run resumes. [`zfs-migrate-send`](../commands-and-modules/commands.md#zfs-migrate-send) has one dataset to move, so it exits 8 instead and keeps the token. A discard (`zfs receive -A`) cannot shortcut the wait: ZFS refuses it while the receive is live.
 
 Resumable receives are enabled when `$receive_s_option='s'` and the transfer size exceeds `$resumablethreshold` (default 50 GB).
 

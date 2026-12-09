@@ -36,9 +36,14 @@ from zfs_repository import (
     build_pool_set_command,
     build_release_holds_command,
     build_replace_command,
+    describe_mounted_children,
+    find_mount_order_problems,
+    find_unmounted_parents,
     find_unreachable_mounts,
     is_dataset_encrypted,
+    lies_beneath,
     mount_order_property_fixes,
+    mounted_beneath,
     mountpoint_unreachable,
     mounts_stacked_on,
     parse_rate_limit,
@@ -2061,6 +2066,63 @@ class TestValidateDestMountChain(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("is not mounted", message)
 
+    def test_unmounted_dataset_with_mounted_children_points_at_repair(self):
+        # The stewie shape: mounting the pool root here is what would cover
+        # the child, so the message must not ask for it.
+        with mock_subprocess() as m, _real_mountpoints("/tank/proxmox"):
+            self._fake_mount_rows(
+                m,
+                [("tank", "/tank", "no"), ("tank/proxmox", "/tank/proxmox", "yes")],
+            )
+            _canmount(m, "noauto")
+            ok, message, mount_base = validate_dest_mount_chain("/tank/proxmox/backup")
+        self.assertFalse(ok)
+        self.assertIsNone(mount_base)
+        self.assertEqual(
+            message,
+            "dataset tank is not mounted while tank/proxmox is mounted beneath /tank — "
+            "mounting it would cover it; use Repair Mount Order on the Dashboard "
+            "before writing to /tank/proxmox/backup",
+        )
+
+    def test_never_mounted_dataset_with_mounted_children_keeps_the_plain_refusal(self):
+        # canmount=off: ZFS can never mount it and the Dashboard does not
+        # report it, so a Repair Mount Order pointer would lead nowhere.
+        rows = [("tank", "/tank", "yes"), ("tank/media", "/tank/media", "no")]
+        rows += [("tank/media/x", "/tank/media/x", "yes")]
+        with mock_subprocess() as m, _real_mountpoints("/tank", "/tank/media/x"):
+            self._fake_mount_rows(m, rows)
+            _canmount(m, lambda dataset: "off" if dataset == "tank/media" else "on")
+            ok, message, _ = validate_dest_mount_chain("/tank/media/x/backup")
+        self.assertFalse(ok)
+        self.assertEqual(
+            message,
+            "dataset tank/media covers /tank/media but is not mounted; "
+            "mount it before writing to /tank/media/x/backup",
+        )
+
+    def test_unreadable_canmount_with_mounted_children_never_asks_for_the_mount(self):
+        # A canmount that could not be read leaves it unknown whether ZFS can
+        # mount the dataset. The children are mounted, so the message must
+        # not tell the operator to mount it.
+        rows = [("tank", "/tank", "yes"), ("tank/media", "/tank/media", "no")]
+        rows += [("tank/media/x", "/tank/media/x", "yes")]
+        with mock_subprocess() as m, _real_mountpoints("/tank", "/tank/media/x"):
+            self._fake_mount_rows(m, rows)
+            _canmount(m, lambda dataset: "" if dataset == "tank/media" else "on")
+            ok, message, mount_base = validate_dest_mount_chain("/tank/media/x/backup")
+        self.assertFalse(ok)
+        self.assertIsNone(mount_base)
+        self.assertEqual(
+            message,
+            "dataset tank/media is not mounted while tank/media/x is mounted beneath "
+            "/tank/media — mounting it would cover it; its canmount could not be read; "
+            "check it with zfs get canmount tank/media before writing to "
+            "/tank/media/x/backup",
+        )
+        self.assertNotIn("mount it before writing", message)
+        self.assertNotIn("Repair Mount Order", message)
+
     def test_zfs_list_failure_refuses(self):
         with mock_subprocess() as m:
             self._fake_mount_rows(m, [], rc=1, stderr="permission denied")
@@ -2226,6 +2288,302 @@ class TestFindUnreachableMounts(unittest.TestCase):
             found = find_unreachable_mounts()
         self.assertEqual(found, [])
 
+    def test_rows_name_their_kind(self):
+        with mock_subprocess() as m:
+            self._rows(m, [("tank/a", "/tank/a", "yes")])
+            with patch("os.path.ismount", return_value=False):
+                found = find_unreachable_mounts()
+        self.assertEqual([row["kind"] for row in found], ["unreachable"])
+
+
+_MOUNT_STATE_LIST = r"zfs list -H -o name,mountpoint,mounted"
+
+
+def _mount_state_rows(m, rows):
+    """Answer the filesystem mount-state listing with *rows*."""
+    stdout = "\n".join(f"{name}\t{mp}\t{mounted}" for name, mp, mounted in rows)
+    m.set_command_handler(
+        _MOUNT_STATE_LIST,
+        lambda cmd, **kwargs: m._completed(stdout),
+    )
+
+
+def _canmount(m, value):
+    """Answer every canmount read with *value*, or a callable of the dataset."""
+    resolve = value if callable(value) else lambda dataset: value
+    m.set_command_handler(
+        r"zfs get -H -o value canmount",
+        lambda cmd, **kwargs: m._completed(resolve(cmd[-1])),
+    )
+
+
+def _real_mountpoints(*paths):
+    """Patch the path tests so exactly *paths* exist and are mountpoints."""
+
+    def is_real(path):
+        return path in paths
+
+    return patch.multiple("os.path", isdir=is_real, ismount=is_real)
+
+
+class TestFindUnmountedParents(unittest.TestCase):
+    """The detector reports datasets left unmounted while children are mounted beneath them."""
+
+    # The stewie shape (2026-12-06): the pool root is canmount=noauto and not
+    # mounted; both children are canmount=on, mounted, and reachable.
+    STEWIE = (
+        ("NVME1", "/NVME1", "no"),
+        ("NVME1/proxmox", "/NVME1/proxmox", "yes"),
+        ("NVME1/zfsutilities", "/NVME1/zfsutilities", "yes"),
+    )
+
+    def test_reports_pool_root_left_unmounted_under_mounted_children(self):
+        with (
+            mock_subprocess() as m,
+            _real_mountpoints("/NVME1/proxmox", "/NVME1/zfsutilities"),
+        ):
+            _mount_state_rows(m, self.STEWIE)
+            _canmount(m, "noauto")
+            found = find_unmounted_parents()
+        self.assertEqual(
+            found,
+            [
+                {
+                    "name": "NVME1",
+                    "mountpoint": "/NVME1",
+                    "kind": "unmounted_parent",
+                    "children": [
+                        {"name": "NVME1/proxmox", "mountpoint": "/NVME1/proxmox"},
+                        {"name": "NVME1/zfsutilities", "mountpoint": "/NVME1/zfsutilities"},
+                    ],
+                }
+            ],
+        )
+
+    def test_never_mounted_dataset_is_not_a_finding(self):
+        with (
+            mock_subprocess() as m,
+            _real_mountpoints("/NVME1/proxmox", "/NVME1/zfsutilities"),
+        ):
+            _mount_state_rows(m, self.STEWIE)
+            _canmount(m, "off")
+            found = find_unmounted_parents()
+        self.assertEqual(found, [])
+
+    def test_unreadable_canmount_is_not_a_finding(self):
+        with (
+            mock_subprocess() as m,
+            _real_mountpoints("/NVME1/proxmox", "/NVME1/zfsutilities"),
+        ):
+            _mount_state_rows(m, self.STEWIE)
+            m.set_command_handler(
+                r"zfs get -H -o value canmount",
+                lambda cmd, **kwargs: m._completed("", stderr="permission denied", rc=1),
+            )
+            found = find_unmounted_parents()
+        self.assertEqual(found, [])
+
+    def test_unmounted_dataset_without_mounted_children_is_not_a_finding(self):
+        # The fivebays shape: a dataset canmount=on and simply unmounted, its
+        # children unmounted with it. Boot mounts it in order; nothing is at risk.
+        rows = [("fivebays/NVME1", "/fivebays/NVME1", "no")]
+        rows += [(f"fivebays/NVME1/{name}", f"/fivebays/NVME1/{name}", "no") for name in ("a", "b")]
+        with mock_subprocess() as m:
+            _mount_state_rows(m, rows)
+            found = find_unmounted_parents()
+        self.assertEqual(found, [])
+        # canmount is read only for a dataset that has mounted children.
+        self.assertFalse(any("canmount" in " ".join(cmd) for cmd, _kwargs in m.calls))
+
+    def test_unreachable_child_alone_is_not_a_finding(self):
+        # Mounted per ZFS but not a mountpoint: an orphan, already reported by
+        # find_unreachable_mounts. Remounting the parent is its recovery. The
+        # parent is mountable, so only its children's reachability keeps the
+        # finding away — and no path is a mountpoint here, whatever the host
+        # has mounted.
+        with mock_subprocess() as m, _real_mountpoints():
+            _mount_state_rows(m, self.STEWIE)
+            _canmount(m, "noauto")
+            found = find_unmounted_parents()
+        self.assertEqual(found, [])
+
+    def test_nested_parents_are_each_reported(self):
+        rows = [
+            ("tank/a", "/tank/a", "no"),
+            ("tank/a/b", "/tank/a/b", "no"),
+            ("tank/a/b/c", "/tank/a/b/c", "yes"),
+        ]
+        with mock_subprocess() as m, _real_mountpoints("/tank/a/b/c"):
+            _mount_state_rows(m, rows)
+            _canmount(m, "noauto")
+            found = find_unmounted_parents()
+        self.assertEqual([row["name"] for row in found], ["tank/a", "tank/a/b"])
+        self.assertTrue(all(row["children"][0]["name"] == "tank/a/b/c" for row in found))
+
+    def test_dataset_mounted_at_root_is_never_a_finding(self):
+        # rpool/ROOT on a ZFS-root host: canmount=noauto, mountpoint=/,
+        # unmounted by design. Every mount sits beneath / in name only.
+        rows = [("rpool/ROOT", "/", "no"), ("rpool/data", "/rpool/data", "yes")]
+        with mock_subprocess() as m, _real_mountpoints("/rpool/data"):
+            _mount_state_rows(m, rows)
+            found = find_unmounted_parents()
+        self.assertEqual(found, [])
+        self.assertFalse(any("canmount" in " ".join(cmd) for cmd, _kwargs in m.calls))
+
+    def test_query_failure_returns_empty(self):
+        with mock_subprocess() as m:
+            m.set_command_handler(
+                _MOUNT_STATE_LIST,
+                lambda cmd, **kwargs: m._completed("", stderr="permission denied", rc=1),
+            )
+            found = find_unmounted_parents()
+        self.assertEqual(found, [])
+
+    def test_reuses_rows_it_is_given(self):
+        with mock_subprocess() as m, _real_mountpoints("/tank/b"):
+            found = find_unmounted_parents(
+                rows=[("tank", "/tank", "no"), ("tank/b", "/tank/b", "yes")]
+            )
+        self.assertEqual([row["name"] for row in found], ["tank"])
+        # Given rows mean no second listing of the mount state.
+        listings = [cmd for cmd, _kwargs in m.calls if cmd[:2] == ["zfs", "list"]]
+        self.assertEqual(listings, [])
+
+
+class TestFindMountOrderProblems(unittest.TestCase):
+    """One listing feeds both detectors; unreachable mounts come first."""
+
+    def test_lists_both_kinds_from_one_listing(self):
+        rows = [
+            ("tank", "/tank", "no"),
+            ("tank/a", "/tank/a", "yes"),  # mounted, not a mountpoint: unreachable
+            ("tank/b", "/tank/b", "yes"),  # mounted and reachable
+        ]
+        with mock_subprocess() as m, _real_mountpoints("/tank/b"):
+            _mount_state_rows(m, rows)
+            _canmount(m, "noauto")
+            found = find_mount_order_problems()
+        self.assertEqual(
+            [(row["name"], row["kind"]) for row in found],
+            [("tank/a", "unreachable"), ("tank", "unmounted_parent")],
+        )
+        self.assertEqual([child["name"] for child in found[1]["children"]], ["tank/b"])
+        listings = [cmd for cmd, _kwargs in m.calls if cmd[:3] == ["zfs", "list", "-H"]]
+        self.assertEqual(len(listings), 1)
+
+    def test_query_failure_returns_empty(self):
+        with mock_subprocess() as m:
+            m.set_command_handler(
+                _MOUNT_STATE_LIST,
+                lambda cmd, **kwargs: m._completed("", stderr="permission denied", rc=1),
+            )
+            found = find_mount_order_problems()
+        self.assertEqual(found, [])
+        # The failed listing is asked for once: neither detector asks again.
+        listings = [cmd for cmd, _kwargs in m.calls if cmd[:3] == ["zfs", "list", "-H"]]
+        self.assertEqual(len(listings), 1)
+
+
+class TestMountedBeneath(unittest.TestCase):
+    """The shared list of mounted filesystems beneath a mountpoint."""
+
+    ROWS = (
+        ("tank", "/tank", "no"),
+        ("tank/proxmox", "/tank/proxmox", "yes"),
+        ("tank/sib", "/tank/sib", "no"),
+        ("tank/zfsutilities", "/tank/zfsutilities", "yes"),
+        ("tank/zfsutilities/x", "/tank/zfsutilities/x", "yes"),
+        ("tankard", "/tankard", "yes"),
+        ("elsewhere", "/elsewhere", "yes"),
+    )
+
+    def test_lists_mounted_children_shallowest_first(self):
+        with mock_subprocess() as m:
+            _mount_state_rows(m, self.ROWS)
+            found = mounted_beneath("/tank")
+        self.assertEqual(
+            found,
+            [
+                ("tank/proxmox", "/tank/proxmox"),
+                ("tank/zfsutilities", "/tank/zfsutilities"),
+                ("tank/zfsutilities/x", "/tank/zfsutilities/x"),
+            ],
+        )
+
+    def test_reachable_only_drops_unreachable_children(self):
+        with mock_subprocess() as m, _real_mountpoints("/tank/proxmox"):
+            _mount_state_rows(m, self.ROWS)
+            found = mounted_beneath("/tank", reachable_only=True)
+        self.assertEqual(found, [("tank/proxmox", "/tank/proxmox")])
+
+    def test_trailing_slash_is_normalized(self):
+        with mock_subprocess() as m:
+            _mount_state_rows(m, self.ROWS)
+            found = mounted_beneath("/tank/")
+        self.assertEqual([name for name, _mp in found][:1], ["tank/proxmox"])
+
+    def test_nothing_beneath_root(self):
+        with mock_subprocess() as m:
+            _mount_state_rows(m, self.ROWS)
+            self.assertEqual(mounted_beneath("/"), [])
+
+    def test_unlistable_state_is_none(self):
+        with mock_subprocess() as m:
+            m.set_command_handler(
+                _MOUNT_STATE_LIST,
+                lambda cmd, **kwargs: m._completed("", stderr="permission denied", rc=1),
+            )
+            self.assertIsNone(mounted_beneath("/tank"))
+
+    def test_rows_are_reused(self):
+        with mock_subprocess() as m:
+            found = mounted_beneath("/tank", rows=self.ROWS)
+        self.assertEqual(len(found), 3)
+        self.assertEqual(m.calls, [])
+
+
+class TestDescribeMountedChildren(unittest.TestCase):
+    """Message text for the children mounted beneath a dataset."""
+
+    def test_one_child_is_it(self):
+        self.assertEqual(describe_mounted_children([("tank/a", "/tank/a")]).subject, "tank/a is")
+        self.assertEqual(describe_mounted_children([("tank/a", "/tank/a")]).pronoun, "it")
+
+    def test_two_children_are_them(self):
+        children = [("tank/a", "/tank/a"), ("tank/b", "/tank/b")]
+        described = describe_mounted_children(children)
+        self.assertEqual(described.subject, "tank/a and tank/b are")
+        self.assertEqual(described.pronoun, "them")
+
+    def test_three_children_are_them(self):
+        children = [("tank/a", "/tank/a"), ("tank/b", "/tank/b"), ("tank/c", "/tank/c")]
+        described = describe_mounted_children(children)
+        self.assertEqual(described.subject, "tank/a, tank/b and tank/c are")
+        self.assertEqual(described.pronoun, "them")
+
+    def test_tail_folds_into_a_count(self):
+        children = [(f"tank/{name}", f"/tank/{name}") for name in "abcde"]
+        described = describe_mounted_children(children)
+        self.assertEqual(described.subject, "tank/a, tank/b, tank/c and 2 more are")
+        self.assertEqual(described.pronoun, "them")
+
+    def test_accepts_finding_rows(self):
+        described = describe_mounted_children([{"name": "tank/a", "mountpoint": "/tank/a"}])
+        self.assertEqual(described.subject, "tank/a is")
+
+
+class TestLiesBeneath(unittest.TestCase):
+    """Strict path containment, with nothing beneath /."""
+
+    def test_strict_prefix_only(self):
+        self.assertTrue(lies_beneath("/tank/a", "/tank"))
+        self.assertFalse(lies_beneath("/tank", "/tank"))
+        self.assertFalse(lies_beneath("/tankard", "/tank"))
+        self.assertFalse(lies_beneath("/tank", "/tank/a"))
+
+    def test_nothing_beneath_root(self):
+        self.assertFalse(lies_beneath("/boot", "/"))
+
 
 class TestMountpointUnreachable(unittest.TestCase):
     """The path test that decides a mounted dataset is shadowed/orphaned."""
@@ -2368,6 +2726,63 @@ class TestMountOrderPropertyFixes(unittest.TestCase):
             fixes = mount_order_property_fixes(erroneous)
         self.assertEqual(len(fixes), 1)
         self.assertEqual(fixes[0]["dataset"], "tank")
+
+    def test_unmounted_parent_itself_is_fixed(self):
+        # The repair mounts the parent, so its own noauto is what would
+        # bring the gap back at the next boot.
+        parent = {
+            "name": "tank",
+            "mountpoint": "/tank",
+            "kind": "unmounted_parent",
+            "children": [{"name": "tank/a", "mountpoint": "/tank/a"}],
+        }
+        with mock_subprocess() as m:
+            self._rows(m, [("tank", "/tank", "no"), ("tank/a", "/tank/a", "yes")])
+            _canmount(m, lambda dataset: "noauto" if dataset == "tank" else "on")
+            fixes = mount_order_property_fixes([parent])
+        self.assertEqual(
+            fixes,
+            [{"dataset": "tank", "property": "canmount", "value": "on", "was": "noauto"}],
+        )
+
+    def test_unmounted_parent_that_auto_mounts_needs_no_fix(self):
+        parent = {
+            "name": "tank",
+            "mountpoint": "/tank",
+            "kind": "unmounted_parent",
+            "children": [{"name": "tank/a", "mountpoint": "/tank/a"}],
+        }
+        with mock_subprocess() as m:
+            self._rows(m, [("tank", "/tank", "no"), ("tank/a", "/tank/a", "yes")])
+            _canmount(m, "on")
+            fixes = mount_order_property_fixes([parent])
+        self.assertEqual(fixes, [])
+
+    def test_nested_unmounted_parents_are_each_fixed(self):
+        outer = {
+            "name": "tank/a",
+            "mountpoint": "/tank/a",
+            "kind": "unmounted_parent",
+            "children": [{"name": "tank/a/b/c", "mountpoint": "/tank/a/b/c"}],
+        }
+        inner = {
+            "name": "tank/a/b",
+            "mountpoint": "/tank/a/b",
+            "kind": "unmounted_parent",
+            "children": [{"name": "tank/a/b/c", "mountpoint": "/tank/a/b/c"}],
+        }
+        with mock_subprocess() as m:
+            self._rows(
+                m,
+                [
+                    ("tank/a", "/tank/a", "no"),
+                    ("tank/a/b", "/tank/a/b", "no"),
+                    ("tank/a/b/c", "/tank/a/b/c", "yes"),
+                ],
+            )
+            _canmount(m, lambda dataset: "on" if dataset == "tank/a/b/c" else "noauto")
+            fixes = mount_order_property_fixes([outer, inner])
+        self.assertEqual([fix["dataset"] for fix in fixes], ["tank/a", "tank/a/b"])
 
 
 class TestRunDecodesRawBytes(unittest.TestCase):

@@ -3816,10 +3816,13 @@ class UIStateManager:
             self._do_save()
 
 
-def append_treeview_copy_items(menu, treeview, path_info, app=None, datasets_view=None):
+def append_treeview_copy_items(menu, treeview, path_info, app=None, datasets_view=None, offset=0):
     """Append Copy / Copy full name / Copy row items to *menu*.
 
     *path_info* is the tuple returned by ``treeview.get_path_at_pos``.
+    *offset* is the number of leading store columns the view does not
+    render (a hidden identity key), so the copied cell and row hold what
+    the table shows — the same convention as ``attach_cell_tooltips``.
     If *datasets_view* is provided and matches *treeview*, additional
     "Copy full name" items are offered for dataset/snapshot rows.
     """
@@ -3837,7 +3840,7 @@ def append_treeview_copy_items(menu, treeview, path_info, app=None, datasets_vie
     model = treeview.get_model()
     tree_iter = model.get_iter(path)
 
-    col_idx = treeview.get_columns().index(column)
+    col_idx = treeview.get_columns().index(column) + offset
     cell_value = model.get_value(tree_iter, col_idx)
     item_cell = Gtk.MenuItem(label=f"Copy: {cell_value}")
     item_cell.connect("activate", lambda _w, t=cell_value: _copy_cb(t))
@@ -3862,18 +3865,20 @@ def append_treeview_copy_items(menu, treeview, path_info, app=None, datasets_vie
     n_cols = model.get_n_columns()
     if treeview is datasets_view:
         n_cols = min(n_cols, 7)
-    row_values = [model.get_value(tree_iter, i) for i in range(n_cols)]
+    row_values = [model.get_value(tree_iter, i) for i in range(offset, n_cols)]
     row_text = "\t".join(str(v) for v in row_values)
     item_row = Gtk.MenuItem(label="Copy row")
     item_row.connect("activate", lambda _w, t=row_text: _copy_cb(t))
     menu.append(item_row)
 
 
-def enable_treeview_copy(treeview, app=None, datasets_view=None):
+def enable_treeview_copy(treeview, app=None, datasets_view=None, offset=0):
     """Add right-click Copy menu to a TreeView.
 
     If *datasets_view* is provided and matches *treeview*, additional
     "Copy full name" items are offered for dataset/snapshot rows.
+    *offset* is the number of leading unrendered store columns (see
+    ``append_treeview_copy_items``).
     """
 
     def _on_button_press(tv, event):
@@ -3885,7 +3890,9 @@ def enable_treeview_copy(treeview, app=None, datasets_view=None):
         path, column = path_info[0], path_info[1]
         tv.set_cursor(path, column, False)
         menu = Gtk.Menu()
-        append_treeview_copy_items(menu, tv, path_info, app=app, datasets_view=datasets_view)
+        append_treeview_copy_items(
+            menu, tv, path_info, app=app, datasets_view=datasets_view, offset=offset
+        )
         menu.show_all()
         menu.popup_at_pointer(event)
         return True

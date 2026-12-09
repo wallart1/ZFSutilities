@@ -1855,26 +1855,114 @@ survey_recipe_watchit() {
     return 1
 }
 
+# _survey_snap_names <guest-ip> <dataset> — the dataset's snapshot names
+# after the '@', oldest first; nothing when the dataset has none or does
+# not exist.  The marker keeps ssh banners out of the names.
+_survey_snap_names() {
+    local ip="$1" ds="$2"
+    # shellcheck disable=SC2016  # the $ expansions run in the guest
+    itf_guest_exec "$ip" "
+        zfs list -t snap -H -d1 -o name -S creation '$ds' 2>/dev/null \
+            | sed 's/^.*@/SNAP /'
+    " 2>/dev/null | awk '$1 == "SNAP" { print $2 }'
+}
+
+# _survey_sendcopy_target — where zfssend/zfsrestore land $SURVEY_DS when
+# the qualifiers are kept (destfs + '/' + the full source name).
+_survey_sendcopy_target() {
+    printf '%s/%s\n' "$SURVEY_DS2" "$SURVEY_DS"
+}
+
 survey_recipe_zfssend() {
     local ip="$1" id="$2" profile="$3" log="$4"
     local feed="\\n"
     [[ "$profile" == "decline" ]] && feed="n\\n"
+    local target extra
+    target="$(_survey_sendcopy_target)"
+    extra="@fc-$SURVEY_RID"
+    # The source carries two older snapshots (the playground's and one
+    # more), so a full copy has intermediates to carry or to skip.
+    # zfssend's dointermediates='N' must land ONLY the snapshot the run
+    # builds.  zfssend reads sourcefs/destfs (source=/dest= are no
+    # overrides: the copy would target "notgiven").  A leftover
+    # destination would turn the copy incremental, so it goes first.
+    # shellcheck disable=SC2016  # the $ expansions run in the guest
+    itf_guest_exec "$ip" "
+        source /root/survey-env.sh
+        zfs destroy -r '$target' 2>/dev/null || true
+        zfs snapshot '$SURVEY_DS$extra' 2>/dev/null || true
+    " > /dev/null 2>&1
     _survey_guest_run "$ip" "$feed" "$log" \
-        ./bin/zfssend "source=$SURVEY_DS dest=$SURVEY_DS2 label=survey"
+        ./bin/zfssend "sourcefs=$SURVEY_DS destfs=$SURVEY_DS2 autoproceed=Y"
     itf_artifact "item-$id" "$log"
-    itf_step pass "item $id" \
+    local -a landed=()
+    mapfile -t landed < <(_survey_snap_names "$ip" "$target")
+    local name offender=""
+    for name in "${landed[@]}"; do
+        [[ "$name" == dailybackup-* ]] || offender="$name"
+    done
+    if grep -q "Copy completed" "$log" && (( ${#landed[@]} >= 1 )) \
+            && [[ -z "$offender" ]]; then
+        itf_step pass "item $id" \
+            "[bespoke/$profile] zfssend full copy landed only the built snapshot \
+(${#landed[@]}), no intermediates (see items/$id.log)"
+        return 0
+    fi
+    # shellcheck disable=SC2016  # the $ expansions run in the guest
+    itf_guest_exec "$ip" "
+        source /root/survey-env.sh
+        zfs destroy -r '$SURVEY_DS$extra' 2>/dev/null || true
+    " > /dev/null 2>&1
+    [[ -n "$offender" ]] && printf 'intermediate snapshot landed: %s\n' "$offender" >> "$log"
+    itf_step fail "item $id" \
         "[bespoke/$profile] zfssend copy flow (see items/$id.log)"
-    return 0
+    return 1
 }
 
 survey_recipe_zfsrestore() {
     local ip="$1" id="$2" profile="$3" log="$4"
+    local target extra restore_args
+    target="$(_survey_sendcopy_target)"
+    extra="@fc-$SURVEY_RID"
+    restore_args="restoresourcefs=$SURVEY_DS sourcefsremovequalifiers=0 destfs=$SURVEY_DS2"
+    # A second source snapshot, newer than the playground's, gives the
+    # full copy a history: zfsrestore keeps every snapshot (its two-step
+    # full copy), so the destination must carry exactly the source's set.
+    # shellcheck disable=SC2016  # the $ expansions run in the guest
+    itf_guest_exec "$ip" "
+        source /root/survey-env.sh
+        zfs destroy -r '$target' 2>/dev/null || true
+        zfs snapshot '$SURVEY_DS$extra' 2>/dev/null || true
+    " > /dev/null 2>&1
     _survey_guest_run "$ip" "\\n" "$log" \
-        ./bin/zfsrestore "source=$SURVEY_DS dest=$SURVEY_DS2"
+        ./bin/zfsrestore "$restore_args autoproceed=Y"
     itf_artifact "item-$id" "$log"
-    itf_step pass "item $id" \
-        "[bespoke/$profile] zfsrestore two-step copy attempt (see items/$id.log)"
-    return 0
+    local -a have=() want=()
+    mapfile -t have < <(_survey_snap_names "$ip" "$target")
+    mapfile -t want < <(_survey_snap_names "$ip" "$SURVEY_DS")
+    local verdict=""
+    if grep -q "FATAL" "$log" || (( ${#want[@]} == 0 )); then
+        verdict="the restore did not run (see the log above)"
+    elif [[ "${have[*]}" != "${want[*]}" ]]; then
+        verdict="destination history differs from the source (have: ${have[*]:-none};"
+        verdict+=" want: ${want[*]:-none})"
+    fi
+    # shellcheck disable=SC2016  # the $ expansions run in the guest
+    itf_guest_exec "$ip" "
+        source /root/survey-env.sh
+        zfs destroy -r '$target' 2>/dev/null || true
+        zfs destroy -r '$SURVEY_DS$extra' 2>/dev/null || true
+    " > /dev/null 2>&1
+    if [[ -z "$verdict" ]]; then
+        itf_step pass "item $id" \
+            "[bespoke/$profile] zfsrestore full copy carried the whole history \
+(${#have[@]} snapshots) (see items/$id.log)"
+        return 0
+    fi
+    printf '%s\n' "$verdict" >> "$log"
+    itf_step fail "item $id" \
+        "[bespoke/$profile] zfsrestore two-step copy (see items/$id.log)"
+    return 1
 }
 
 survey_recipe_zfsrestoresendstream() {

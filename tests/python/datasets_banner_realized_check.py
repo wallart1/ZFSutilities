@@ -5,10 +5,10 @@ Run directly (``python3 datasets_banner_realized_check.py``) or via
 tests/python/test_datasets_banner_realized.py.  Builds the real Datasets
 page (GTK 3) inside a realized window and drives the banner contract end
 to end: the label stays hidden through ``show_all`` (no-show-all), the
-clean state keeps it hidden, findings from the same unreachable-mount
-detector the Dashboard uses make it visible with the count and the
-Dashboard pointer, and a later clean check hides it again — the
-repair-done path.
+clean state keeps it hidden, findings from the same mount-order detector
+the Dashboard uses make it visible with the count and the Dashboard
+pointer — for unreachable mounts and for unmounted parents alike — and a
+later clean check hides it again — the repair-done path.
 
 It runs as a child process on purpose: binding the GUI layer to real GTK
 inside the pytest process would poison the mock-bound module caches the
@@ -40,8 +40,22 @@ for path in (PYTHON_SRC, TESTS_SRC):
 from alignment_realized_check import _ensure_display, _release_display
 
 _FINDINGS = [
-    {"name": "tank/vm-100", "mountpoint": "/tank/vm-100"},
-    {"name": "tank/vm-101", "mountpoint": "/tank/vm-101"},
+    {"name": "tank/vm-100", "mountpoint": "/tank/vm-100", "kind": "unreachable"},
+    {"name": "tank/vm-101", "mountpoint": "/tank/vm-101", "kind": "unreachable"},
+]
+
+# The stewie shape (2026-12-06): a pool root canmount=noauto and unmounted,
+# its children mounted beneath it.
+_PARENT_FINDINGS = [
+    {
+        "name": "tank",
+        "mountpoint": "/tank",
+        "kind": "unmounted_parent",
+        "children": [
+            {"name": "tank/vm-100", "mountpoint": "/tank/vm-100"},
+            {"name": "tank/vm-101", "mountpoint": "/tank/vm-101"},
+        ],
+    }
 ]
 
 
@@ -76,11 +90,11 @@ def _run_checks():
         # every bulk show, so only the detector decides.
         assert not banner.get_visible(), "banner visible after show_all"
 
-        with patch.object(dsp, "find_unreachable_mounts", return_value=[]):
+        with patch.object(dsp, "find_mount_order_problems", return_value=[]):
             dsp._update_ds_mount_order_warning(app)
         assert not banner.get_visible(), "banner visible with no findings"
 
-        with patch.object(dsp, "find_unreachable_mounts", return_value=_FINDINGS):
+        with patch.object(dsp, "find_mount_order_problems", return_value=_FINDINGS):
             dsp._update_ds_mount_order_warning(app)
         assert banner.get_visible(), "banner hidden with findings"
         _pump(Gtk)
@@ -90,8 +104,20 @@ def _run_checks():
         assert "Repair Mount Order" in markup, f"repair pointer missing: {markup!r}"
         print("PASS banner: hidden when clean, visible with findings and Dashboard pointer")
 
+        # An unmounted parent alone shows the banner with its own statement.
+        with patch.object(dsp, "find_mount_order_problems", return_value=_PARENT_FINDINGS):
+            dsp._update_ds_mount_order_warning(app)
+        assert banner.get_visible(), "banner hidden with an unmounted parent"
+        _pump(Gtk)
+        markup = banner.get_text()
+        assert "1 dataset is not mounted while its children are" in markup, (
+            f"unmounted-parent statement missing from banner text: {markup!r}"
+        )
+        assert "Dashboard" in markup, f"Dashboard pointer missing: {markup!r}"
+        print("PASS banner: visible for an unmounted parent with its own statement")
+
         # The repair-done path: the next refresh hides the banner again.
-        with patch.object(dsp, "find_unreachable_mounts", return_value=[]):
+        with patch.object(dsp, "find_mount_order_problems", return_value=[]):
             dsp._update_ds_mount_order_warning(app)
         assert not banner.get_visible(), "banner stayed visible after findings cleared"
         print("PASS banner: hides again once the detector is clean")

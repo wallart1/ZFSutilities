@@ -3,6 +3,11 @@
 # $1    The hold tag to add
 # $2    The subtree to work with
 # $3    Any string that will be used for finding the specific snapshot name.
+# $4    Optional: the subtree's counterpart on the other pool. Given, a
+#       matching snapshot is held only when the same snapshot exists there —
+#       a hold is a receipt that the counterpart has the snapshot, and must
+#       never claim a copy a run skipped or set aside (a nested dataset is
+#       matched by its parent's subtree call as well as by its own).
 #
 # A hold can stall for as long as a transfer or a scan keeps the pool busy.
 # Past ZFSHOLD_RESOLVE_AFTER_SECONDS a stalled hold is handled the way the
@@ -24,6 +29,10 @@ source_helper rootcheck
 source_helper zfslockmanager
 
 rootcheck
+
+# Counterpart lookups, cached for the shell's lifetime: every ancestor's
+# recursive call matches a nested snapshot again.
+declare -gA _zfshold_counterpart=()
 
 # Seconds one hold may take before it is handled like a lock conflict.
 ZFSHOLD_RESOLVE_AFTER_SECONDS="${ZFSHOLD_RESOLVE_AFTER_SECONDS:-60}"
@@ -283,9 +292,29 @@ function zfshold {
     # other failure is real and fails the call. The snapshot enumeration
     # runs in a process substitution so an empty match just runs zero
     # iterations (the historical rc-0 behavior).
-    local _snap _failed=0 _zfshold_rc
+    local _snap _failed=0 _zfshold_rc _root="${2%/}" _counterpart_root="${4:-}"
+    local _snap_ds _counterpart
     while IFS= read -r _snap; do
         [[ -z "$_snap" ]] && continue
+        if [[ -n "$_counterpart_root" ]]; then
+            # The same snapshot under the counterpart subtree: the matched
+            # dataset's path below this subtree, appended to that root.
+            _snap_ds="${_snap%@*}"
+            _counterpart="${_counterpart_root%/}${_snap_ds#"$_root"}@${_snap##*@}"
+            if [[ -z "${_zfshold_counterpart[$_counterpart]+x}" ]]; then
+                if zfs list -t snapshot "$_counterpart" > /dev/null 2>&1; then
+                    _zfshold_counterpart["$_counterpart"]="y"
+                else
+                    _zfshold_counterpart["$_counterpart"]="n"
+                fi
+            fi
+            if [[ "${_zfshold_counterpart[$_counterpart]}" != "y" ]]; then
+                log_verb "No hold $1 on $_snap:" "$_counterpart does not exist."
+                continue
+            fi
+        fi
+        # rc 1 with the abort flag set: a prompt or headless wait gave up on
+        # this hold, and the whole call ends. rc 2: this hold is skipped.
         _zfshold_rc=0
         _zfshold_one "$1" "$_snap" || _zfshold_rc=$?
         if (( _zfshold_rc == 1 )) && (( _zfshold_abort )); then
