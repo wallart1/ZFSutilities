@@ -1726,7 +1726,7 @@ class TestExportRegressionGuards(unittest.TestCase):
         self.assertNotIn("following blockers remain", body_fallback)
 
     def test_already_exported_pool_during_unmount_logs_info_without_modal(self):
-        """When a pool is exported externally mid-preparation, log INFO and show no blocker modal."""
+        """A pool exported externally mid-preparation logs INFO and shows no modal."""
         pa = _import_pool_actions()
         app = self._make_app(pa, ["z40tb"])
         repo = app.ctx.zfs_repository

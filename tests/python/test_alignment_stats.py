@@ -33,38 +33,66 @@ SINGLE_NODE_CONFIG = {
 # Captured verbatim (whitespace-trimmed) from stewie's zfs 2.4.4
 # `zpool iostat -r NVME1`: since-boot request-size histogram.
 IOSTAT_R_NVME1 = """
-NVME1         sync_read    sync_write    async_read    async_write      scrub         trim         rebuild
-req_size      ind    agg    ind    agg    ind    agg    ind    agg    ind    agg    ind    agg    ind    agg
-----------  -----  -----  -----  -----  -----  -----  -----  -----  -----  -----  -----  -----  -----  -----
-512         1.68M      0  4.84K      0  13.9K      0  2.04M      0      1      0      0      0      0      0
-1K           261K      0   630K      3  77.5K     81  3.24M   153K      4      0      0      0      0      0
-2K           566K     11   306K     43   107K  1.42K  4.36M  1.16M      4      3      0      0      0      0
-4K           730K    318   549K  3.03K   138K  29.7K  1.15M  1.67M      0      1      0      0      0      0
-8K          13.5M    846  2.52M  20.4K   744K  55.2K  4.07M  1.76M      1      3      0      0      0      0
-16K         25.6M  4.99K   434K   172K   915K  78.7K  2.42M  1.83M      0      5      0      0      0      0
-32K          167K  5.63K   353K  68.3K   29.3K   223K  11.1M  2.33M      0      6  1.15M      0      0      0
-64K         3.13K    659   129K  11.7K      0   197K   132K  1.07M      0      0   231K      0      0      0
-128K            0     10   120K    126      0  10.5K  8.28K  4.96K      0      0  13.4K      0      0      0
-256K            0      0      0      0      0      0      0      0      0      0    625      0      0      0
-512K            0      0      0      0      0      0      0      0      0      0     29      0      0      0
-1M              0      0      0      0      0      0      0      0      0      0      2      0      0      0
-2M              0      0      0      0      0      0      0      0      0      0      0      0      0      0
-4M              0      0      0      0      0      0      0      0      0      0      0      0      0      0
-8M              0      0      0      0      0      0      0      0      0      0      0      0      0      0
-16M             0      0      0      0      0      0      0      0      0      0     32      0      0      0
-----------------------------------------------------------------------------------------------------------------
+NVME1         sync_read    sync_write    async_read    async_write      scrub         trim         \
+rebuild
+req_size      ind    agg    ind    agg    ind    agg    ind    agg    ind    agg    ind    agg    \
+ind    agg
+----------  -----  -----  -----  -----  -----  -----  -----  -----  -----  -----  -----  -----  \
+-----  -----
+512         1.68M      0  4.84K      0  13.9K      0  2.04M      0      1      0      0      0     \
+ 0      0
+1K           261K      0   630K      3  77.5K     81  3.24M   153K      4      0      0      0     \
+ 0      0
+2K           566K     11   306K     43   107K  1.42K  4.36M  1.16M      4      3      0      0     \
+ 0      0
+4K           730K    318   549K  3.03K   138K  29.7K  1.15M  1.67M      0      1      0      0     \
+ 0      0
+8K          13.5M    846  2.52M  20.4K   744K  55.2K  4.07M  1.76M      1      3      0      0     \
+ 0      0
+16K         25.6M  4.99K   434K   172K   915K  78.7K  2.42M  1.83M      0      5      0      0     \
+ 0      0
+32K          167K  5.63K   353K  68.3K   29.3K   223K  11.1M  2.33M      0      6  1.15M      0    \
+  0      0
+64K         3.13K    659   129K  11.7K      0   197K   132K  1.07M      0      0   231K      0     \
+ 0      0
+128K            0     10   120K    126      0  10.5K  8.28K  4.96K      0      0  13.4K      0     \
+ 0      0
+256K            0      0      0      0      0      0      0      0      0      0    625      0     \
+ 0      0
+512K            0      0      0      0      0      0      0      0      0      0     29      0     \
+ 0      0
+1M              0      0      0      0      0      0      0      0      0      0      2      0     \
+ 0      0
+2M              0      0      0      0      0      0      0      0      0      0      0      0     \
+ 0      0
+4M              0      0      0      0      0      0      0      0      0      0      0      0     \
+ 0      0
+8M              0      0      0      0      0      0      0      0      0      0      0      0     \
+ 0      0
+16M             0      0      0      0      0      0      0      0      0      0     32      0     \
+ 0      0
+------------------------------------------------------------------------------------------------\
+----------------
 """
 
 # A second, idle pool block — the parser must handle concatenated blocks.
 IOSTAT_R_IDLE_BLOCK = """
-fivebays      sync_read    sync_write    async_read    async_write      scrub         trim         rebuild
-req_size      ind    agg    ind    agg    ind    agg    ind    agg    ind    agg    ind    agg    ind    agg
-----------  -----  -----  -----  -----  -----  -----  -----  -----  -----  -----  -----  -----  -----  -----
-512             0      0      0      0      0      0      0      0      0      0      0      0      0      0
-1K              0      0      0      0      0      0      0      0      0      0      0      0      0      0
-2K              0      0      0      0      0      0      0      0      0      0      0      0      0      0
-4K              2      0      5      0      1      0      3      0      0      0      0      0      0      0
-----------------------------------------------------------------------------------------------------------------
+fivebays      sync_read    sync_write    async_read    async_write      scrub         trim         \
+rebuild
+req_size      ind    agg    ind    agg    ind    agg    ind    agg    ind    agg    ind    agg    \
+ind    agg
+----------  -----  -----  -----  -----  -----  -----  -----  -----  -----  -----  -----  -----  \
+-----  -----
+512             0      0      0      0      0      0      0      0      0      0      0      0     \
+ 0      0
+1K              0      0      0      0      0      0      0      0      0      0      0      0     \
+ 0      0
+2K              0      0      0      0      0      0      0      0      0      0      0      0     \
+ 0      0
+4K              2      0      5      0      1      0      3      0      0      0      0      0     \
+ 0      0
+------------------------------------------------------------------------------------------------\
+----------------
 """
 
 # Captured verbatim (whitespace-trimmed) from stewie's zfs 2.4.4
@@ -121,7 +149,8 @@ PVE_CONF = """# comment line
 boot: order=scsi0
 ide2: local:iso/debian-13-netinst.iso,media=cdrom
 scsi0: local-lvm:vm-201-disk-0,size=32G
-scsi1: /dev/disk/by-path/ip-10.0.0.5:3260-iscsi-iqn.example-lun-0,format=raw,discard=on,iothread=1,size=10G
+scsi1: /dev/disk/by-path/ip-10.0.0.5:3260-iscsi-iqn.example-lun-0,format=raw,discard=on,\
+iothread=1,size=10G
 virtio0: NVME1:vm-205-disk-1,format=raw,discard=on,iothread=1,secs=4096,size=8G
 unused0: local-lvm:vm-201-disk-2
 """

@@ -916,7 +916,8 @@ test_noentry_vm_refs_block_map_refresh() {
     live_healthy
     register_pools_with_map
     # threeamigos:0 resolves against the map; threeamigos:7 has no map entry.
-    _mock_vm_records=$(printf 'VM|threeamigos:0|101|testvm|scsi0\nVM|threeamigos:7|101|testvm|scsi3')
+    _mock_vm_records=$(printf 'VM|threeamigos:0|101|testvm|scsi0\n'\
+'VM|threeamigos:7|101|testvm|scsi3')
     assume_yes=true
     test_start "VM refs without a map entry block the pool map refresh"
 
@@ -1265,7 +1266,8 @@ test_concurrent_mutator_refused() {
     # an active lock, exactly like a real concurrent restore-luns.
     bash -c 'exec -a iscsi-restore-luns sleep 300' & local holder_pid=$!
     mkdir -p "${_lock_dir}/.locks"
-    printf '{"dataset":"iscsi-lio","type":"w","pid":%s,"script":"iscsi-restore-luns","acquired":"2026-10-30T12:00:00+00:00","description":"restore"}\n' \
+    printf '{"dataset":"iscsi-lio","type":"w","pid":%s,"script":"iscsi-restore-luns",'\
+'"acquired":"2026-10-30T12:00:00+00:00","description":"restore"}\n' \
         "$holder_pid" > "${_lock_dir}/.locks/iscsi-lio.lock"
     test_start "Concurrent LIO mutator: refusal names the holder, zero mutations"
 

@@ -194,7 +194,8 @@ RUNNEREOF
     acls_main=$(cat "$state/acls-grants/iqn.2026-02.local.stewie:threeamigos"/* \
         2>/dev/null || true)
     rm -rf "$tmpdir"
-    printf 'CALLS:[%s]\nBACKSTORES:[%s]\nLUNS-MAIN:[%s]\nLUNS-ORPHAN:[%s]\nLUNS-NVME:[%s]\nACLS-MAIN:[%s]\nLOG:[%s]\n' \
+    printf 'CALLS:[%s]\nBACKSTORES:[%s]\nLUNS-MAIN:[%s]\nLUNS-ORPHAN:[%s]\nLUNS-NVME:[%s]\n'\
+'ACLS-MAIN:[%s]\nLOG:[%s]\n' \
         "$calls" "$backstores" "$luns_main" "$luns_orphan" "$luns_nvme" "$acls_main" "$log"
     return "$rc"
 }

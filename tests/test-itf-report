@@ -228,7 +228,8 @@ test_step_start_writes_start_line() {
     # Redirect (not command substitution) so the counter assertion below sees
     # increments from THIS shell, not a subshell copy.
     itf_step_start "guest install watch" "serial console" > "$tmp_dir/start.out" 2>&1
-    assert_contains "$(cat "$ITF_RUN_DIR/report.md")" "**START** guest install watch — serial console"
+    assert_contains "$(cat "$ITF_RUN_DIR/report.md")" \
+        "**START** guest install watch — serial console"
     assert_contains "$(cat "$tmp_dir/start.out")" "[start] guest install watch"
     # A START is not a step: no steps.tsv row, no counter movement.
     assert_equals "$tsv_rows_before" "$(wc -l < "$ITF_RUN_DIR/steps.tsv")"

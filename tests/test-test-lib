@@ -96,7 +96,8 @@ test_failed_suite_retains_log_but_removes_state_dir() {
 test_mock_log_line_starts_with_a_four_digit_year() {
     test_start "the mock log_msg stamps each line with a real date"
     log_msg "INFO: timestamp probe"
-    if grep -qE '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}  ' "$(get_test_log_file)"; then
+    if grep -qE '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}  ' \
+            "$(get_test_log_file)"; then
         test_pass
     else
         test_fail "no stamped line in the test log"

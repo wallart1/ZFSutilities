@@ -206,7 +206,8 @@ class TestPrivateXvfbStarter(unittest.TestCase):
             for claim in claims:
                 self.assertTrue(
                     claim["owns_lock"],
-                    f"display {claim['display']} is not locked by the starter's own server: {claim}",
+                    f"display {claim['display']} is not locked by the starter's own server: "
+                    f"{claim}",
                 )
             # Release every child at once: each terminates its own server
             # and then reports whether it was alive just before.

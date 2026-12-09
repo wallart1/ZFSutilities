@@ -372,7 +372,9 @@ EOF
         test_fail "Expected rc=0, got rc=$rc output: $output"
         return
     fi
-    if [[ "$apply_calls" != *"apply_file $tmpdir/source/threeamigos/proxmox/vm-205-disk-0.props -> threeamigos/proxmox/vm-205-disk-0"* ]]; then
+    props_apply="apply_file $tmpdir/source/threeamigos/proxmox/vm-205-disk-0.props"
+    props_apply+=" -> threeamigos/proxmox/vm-205-disk-0"
+    if [[ "$apply_calls" != *"$props_apply"* ]]; then
         test_fail "props sibling not applied to its dataset: '$apply_calls'"
         return
     fi

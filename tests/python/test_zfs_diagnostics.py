@@ -144,7 +144,8 @@ class TestDiagnoseDatasetBusy(unittest.TestCase):
             "      | o- iqn.2025-01.local:compute ..................... [Mapped LUNs: 1]\n"
             "      |   o- mapped_lun0 ...................... [lun3 block/custom-lun (rw)]\n"
             "      o- luns .................................................... [LUNs: 1]\n"
-            "        o- lun3 ........ [block/custom-lun (/dev/zvol/tank/custom-lun) (default_tg_pt_gp)]\n"
+            "        o- lun3 ........ [block/custom-lun (/dev/zvol/tank/custom-lun) "
+            "(default_tg_pt_gp)]\n"
         )
         with mock_subprocess() as ms:
             self._mock_props = {
@@ -246,7 +247,7 @@ class TestDiagnoseDatasetBusy(unittest.TestCase):
         repo.get_recursive_snapshot_clones.assert_not_called()
 
     def test_build_export_scan_cache_batches_targetcli_once_for_many_backup_zvols(self):
-        """Scanning a backup pool with many zvols invokes targetcli only once and finds zero blockers."""
+        """A backup pool with many zvols invokes targetcli once and finds no blockers."""
         from unittest.mock import MagicMock
 
         rows = [

@@ -131,6 +131,13 @@
   table's internal columns, which no visible column shows. The copied
   text is now plain and ends with the row's last visible cell.
 
+- **The cache-warm helper scripts lint clean.** `identify-hot-vms.sh`
+  printed its suggested `HOT_VMS` setting on one line; it now prints it
+  as the multi-line block it shows in the script. `cache-status.sh`
+  passes its line count to `tail` as one argument, and the scripts no
+  longer declare and assign a variable in one step where that could hide
+  a failed command's status.
+
 - **An ancestor that never mounts no longer stops a destination.** The
   check of a destination's mount chain counted every dataset above the
   destination that was not mounted, including ones set never to mount
@@ -374,6 +381,10 @@
 - A realized-window check for the treeview **Copy** menu drives the
   copy on real GTK: formatted text is copied plain, and the table's
   internal columns stay out of the copied row.
+- Lines over 100 characters in files outside this release's changes are
+  wrapped; the text each one produces is unchanged, the captured
+  command output in the fixtures included. `test-backup-settings` no
+  longer prints a `find` error for a pool that took no backup.
 
 ### Documentation
 

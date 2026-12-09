@@ -175,7 +175,8 @@ RUNNEREOF
         # concurrent mutator; stderr is captured this run for the WARN.
         bash -c "exec -a ${holder_script} sleep 300" & holder_pid=$!
         mkdir -p "$tmpdir/locks/.locks"
-        printf '{"dataset":"iscsi-lio","type":"w","pid":%s,"script":"%s","acquired":"2026-10-30T12:00:00+00:00","description":"concurrent"}\n' \
+        printf '{"dataset":"iscsi-lio","type":"w","pid":%s,"script":"%s",'\
+'"acquired":"2026-10-30T12:00:00+00:00","description":"concurrent"}\n' \
             "$holder_pid" "$holder_script" > "$tmpdir/locks/.locks/iscsi-lio.lock"
         bash "$tmpdir/runner" > "$tmpdir/out.log" 2>&1
     else

@@ -296,7 +296,8 @@ itf_template_os_upgrade() {
             [[ "vmlinuz-$(uname -r)" == "$(basename "$newest")" ]]
             dpkg-query -W -f="\${Version}" cinnamon > /dev/null
             systemctl is-active --quiet lightdm
-            echo "gate-ok kernel=$(uname -r) cinnamon=$(dpkg-query -W -f="\${Version}" cinnamon) lightdm=active"
+            echo "gate-ok kernel=$(uname -r)" \
+                 "cinnamon=$(dpkg-query -W -f="\${Version}" cinnamon) lightdm=active"
         '
     else
         gate_script='

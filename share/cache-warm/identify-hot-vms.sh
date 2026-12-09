@@ -67,10 +67,12 @@ echo "  - Batch processing (bursty, not constant)"
 echo ""
 echo "Suggested HOT_VMS configuration (customize for your setup):"
 echo ""
-echo HOT_VMS=( \
+cat <<'EOF'
+HOT_VMS=(
       "vm-201-disk-2" \
       "vm-202-disk-5" \
 )
+EOF
 
 # List VMs as examples (commented out)
 zfs list -r -t volume -o name "$VM_DATASET" 2>/dev/null | grep -v "^NAME$" | while read zvol; do

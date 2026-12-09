@@ -1182,7 +1182,8 @@ test_shipped_rtslib_dropins_match_dropin_design() {
         # PENDING journal line (keys-pending drift) and keeps FAILED for
         # every other drift — losing either branch skews the verdict.
         failed=1
-        echo "    the verification ExecStartPost must map rc 3 to the PENDING verdict and keep FAILED for other drift"
+        echo "    the verification ExecStartPost must map rc 3 to the PENDING verdict" \
+            "and keep FAILED for other drift"
     fi
 
     if [[ "$failed" -eq 0 ]]; then

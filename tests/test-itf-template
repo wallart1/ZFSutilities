@@ -597,7 +597,8 @@ test_build_profiles_thread_base_and_stages() {
         test_pass
     fi
     assert_contains "$_itf_exec_calls" \
-        'testbase :: qm set 8003 --description itf-stamp\|\ profile=compute\ pve-iso=itf-pve-9.2-1.iso'
+        'testbase :: qm set 8003 --description itf-stamp\|\ profile=compute\ '\
+'pve-iso=itf-pve-9.2-1.iso'
     # Ubuntu profile: distro-flagged OS stage, no product install, and
     # the ubuntu-iso stamp with the guest's ZFS version.
     ITF_UBUNTU_ISO_NAME=itf-ubuntu-24.04.iso
@@ -615,7 +616,8 @@ test_build_profiles_thread_base_and_stages() {
         test_pass
     fi
     assert_contains "$_itf_exec_calls" \
-        'testbase :: qm set 8002 --description itf-stamp\|\ profile=ubuntu\ ubuntu-iso=itf-ubuntu-24.04.iso'
+        'testbase :: qm set 8002 --description itf-stamp\|\ profile=ubuntu\ '\
+'ubuntu-iso=itf-ubuntu-24.04.iso'
     # Mint profile: distro-flagged OS stage, no product install, and the
     # mint-iso stamp with the guest's Cinnamon version.
     ITF_MINT_ISO_NAME=itf-mint-22.3-cinnamon-64bit.iso
@@ -633,7 +635,8 @@ test_build_profiles_thread_base_and_stages() {
         test_pass
     fi
     assert_contains "$_itf_exec_calls" \
-        'testbase :: qm set 8002 --description itf-stamp\|\ profile=mint\ mint-iso=itf-mint-22.3-cinnamon-64bit.iso'
+        'testbase :: qm set 8002 --description itf-stamp\|\ profile=mint\ '\
+'mint-iso=itf-mint-22.3-cinnamon-64bit.iso'
     unset -f source
     itf_report_finish > /dev/null 2>&1 || true
 }

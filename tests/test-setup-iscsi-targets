@@ -83,7 +83,8 @@ EOF
             mock_portals="192.168.100.1:3260"
             mock_acls="  o- ${INIT1} .......... [Mapped LUNs: 1]"
             mkdir -p "$tmpdir/statemap"
-            printf '{"version":1,"generated":"2026-10-28T10:00:00+00:00","host":"stewie","pools":{"threeamigos":"999888777666555444"}}\n' \
+            printf '{"version":1,"generated":"2026-10-28T10:00:00+00:00","host":"stewie",'\
+'"pools":{"threeamigos":"999888777666555444"}}\n' \
                 > "$tmpdir/statemap/iscsi-state.json"
             ;;
         postrestore)
@@ -603,7 +604,9 @@ test_identity_finding_prints_own_block() {
     local ok=true
     [[ "$_run_rc" -eq 0 ]] || ok=false
     out_has "Pool-identity finding" || ok=false
-    out_has "pool threeamigos renamed or replaced — map recorded GUID 999888777666555444, live GUID 4338716537971988948" || ok=false
+    local finding="pool threeamigos renamed or replaced — map recorded GUID 999888777666555444,"
+    finding+=" live GUID 4338716537971988948"
+    out_has "$finding" || ok=false
     out_has "Identities are never repaired automatically" || ok=false
     # An identity-only finding never triggers the reconcile machinery:
     # reconcile rebuilds LUNs, it cannot resolve a renamed pool.

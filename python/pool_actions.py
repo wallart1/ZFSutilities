@@ -146,7 +146,10 @@ class _BoundedExport:
             self._done_event.set()
 
     def wait(self, timeout_s):
-        """Wait up to *timeout_s* while pumping GTK events; return ``(finished, success, stderr)``."""
+        """Wait up to *timeout_s* while pumping GTK events.
+
+        Returns ``(finished, success, stderr)``.
+        """
         deadline = _monotonic() + max(0.0, float(timeout_s))
         while not self._done_event.is_set():
             remaining = deadline - _monotonic()

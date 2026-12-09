@@ -198,7 +198,8 @@ fi
 # a suite itself; exclude it from the default enumeration (it can still be
 # named explicitly).
 if [[ -z "$have_test_arg" ]]; then
-    readarray -t bash_tests < <(find tests -maxdepth 1 -type f -name 'test-*' ! -name 'test-lib.sh' | sort)
+    readarray -t bash_tests < <(find tests -maxdepth 1 -type f -name 'test-*' \
+        ! -name 'test-lib.sh' | sort)
     python_tests=("all")
 fi
 
@@ -495,7 +496,8 @@ for tf in "${bash_tests[@]}"; do
     suite_name="$(basename "$tf")"
     if is_skipped_soak "$suite_name"; then
         if [[ -z "$quiet_mode$failures_only_mode" || -n "$count_mode" ]]; then
-            echo -e "${YELLOW}  SKIPPED (soak suite — run with --with-soak or name it explicitly)${NC} ($suite_name)"
+            skip_note="  SKIPPED (soak suite — run with --with-soak or name it explicitly)"
+            echo -e "${YELLOW}${skip_note}${NC} ($suite_name)"
         fi
         continue
     fi
@@ -514,7 +516,8 @@ for tf in "${bash_tests[@]}"; do
     # did not reach test_summary has no count to report — that is a real
     # failure, surfaced as such.
     if [[ -n "$count_mode" ]]; then
-        total_line=$(grep -E "^\s*Total:" "$state_dir/$suite_name.out" | tail -n 1 | sed 's/\x1b\[[0-9;]*m//g' || true)
+        total_line=$(grep -E "^\s*Total:" "$state_dir/$suite_name.out" | tail -n 1 \
+            | sed 's/\x1b\[[0-9;]*m//g' || true)
         if [[ "$total_line" =~ Total:[[:space:]]+([0-9]+) ]]; then
             total_counted=$((total_counted + BASH_REMATCH[1]))
             echo "  $suite_name: ${BASH_REMATCH[1]}"
@@ -546,8 +549,10 @@ for tf in "${bash_tests[@]}"; do
     #
     # Extract the Passed: and Failed: values independently so the order and
     # any ANSI color codes do not matter.
-    passed_line=$(grep -E "^\s*Passed:" "$state_dir/$suite_name.out" | tail -n 1 | sed 's/\x1b\[[0-9;]*m//g' || true)
-    failed_line=$(grep -E "^\s*Failed:" "$state_dir/$suite_name.out" | tail -n 1 | sed 's/\x1b\[[0-9;]*m//g' || true)
+    passed_line=$(grep -E "^\s*Passed:" "$state_dir/$suite_name.out" | tail -n 1 \
+        | sed 's/\x1b\[[0-9;]*m//g' || true)
+    failed_line=$(grep -E "^\s*Failed:" "$state_dir/$suite_name.out" | tail -n 1 \
+        | sed 's/\x1b\[[0-9;]*m//g' || true)
 
     if [[ "$passed_line" =~ Passed:[[:space:]]+([0-9]+) ]]; then
         suite_passed="${BASH_REMATCH[1]}"
@@ -695,7 +700,8 @@ if [[ ${#python_tests[@]} -gt 0 ]]; then
         # summary line at the end; grep the last match and extract each count
         # independently so the aggregate totals remain valid when a category is
         # absent.
-        py_summary_line=$(grep -E "[0-9]+ (passed|failed|error|skipped)" "$py_tmpout" | tail -n 1 || true)
+        py_summary_line=$(grep -E "[0-9]+ (passed|failed|error|skipped)" "$py_tmpout" \
+            | tail -n 1 || true)
         py_passed=0
         py_failed=0
         py_skipped=0

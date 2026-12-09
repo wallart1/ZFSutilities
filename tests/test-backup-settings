@@ -351,9 +351,11 @@ pool_backup_root() {
     printf '%s/settings-backups\n' "${_mock_zfs_mountpoint[${pool}/zfsutilities]}"
 }
 
-# Echo the single backup timestamp the last run wrote on <pool>.
+# Echo the single backup timestamp the last run wrote on <pool>. A pool
+# that took no backup has no backups directory, so there is none.
 latest_backup_ts() {
     local pool="$1"
+    [[ -d "$(pool_backup_root "$pool")" ]] || return 0
     find "$(pool_backup_root "$pool")" -mindepth 1 -maxdepth 1 -type d \
         -printf '%f\n' | sort | tail -1
 }

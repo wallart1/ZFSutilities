@@ -257,7 +257,10 @@ _TEST_OPTIONS = (
         "long",
         "Slow — extended self-test",
         "Reads the whole disk surface — adds I/O load but is safe on pooled disks.",
-        "Extended self-test: reads the whole disk surface — hours, adds I/O load but is safe on pooled disks",
+        (
+            "Extended self-test: reads the whole disk surface — hours, adds I/O load but is "
+            "safe on pooled disks"
+        ),
     ),
     (
         "conveyance",

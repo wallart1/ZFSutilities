@@ -123,8 +123,10 @@ mode_dailybackup() {
     # just built at the walked clock.  The trailing read -rp gets its
     # newline on stdin.
     cd "$tree"
-    printf '\n' | ./bin/zfsdailybackup \
-        "pull_rocky='N';pull_tweety='N';pull_stewie='N';backup_threeamigos_proxmox='N';backup_NVME1='N';prune='N';sourcefs='${src}';destfs='${dest}';send-receive"
+    local answers="pull_rocky='N';pull_tweety='N';pull_stewie='N';"
+    answers+="backup_threeamigos_proxmox='N';backup_NVME1='N';prune='N';"
+    answers+="sourcefs='${src}';destfs='${dest}';send-receive"
+    printf '\n' | ./bin/zfsdailybackup "$answers"
 }
 
 case "$cmd" in

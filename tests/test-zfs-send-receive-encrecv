@@ -185,7 +185,8 @@ test_step1_receive_carries_encryption_options() {
     local log
     log=$(get_stderr_log)
     if ! grep -q \
-        'VERB: zfs receive -o encryption=on -o keyformat=raw -o keylocation=file:///keys/k1 -uvFs pool/dest/data' \
+        'VERB: zfs receive -o encryption=on -o keyformat=raw -o keylocation=file:///keys/k1 '\
+'-uvFs pool/dest/data' \
         <<<"$log"; then
         test_fail "step-1 receive options missing:" \
             "$(grep 'VERB: zfs receive' <<<"$log")"
@@ -380,8 +381,10 @@ test_precreate_skipped_for_encrypted_receive() {
     assert_rc 0 "$rc"
     local log
     log=$(get_stderr_log)
-    assert_contains "$log" \
-        "VERB: pool/dest/data will be created by the receive itself as an encrypted dataset (receive_encryption='Y' — no destination pre-create)."
+    local expected
+    expected="VERB: pool/dest/data will be created by the receive itself as an encrypted dataset "
+    expected+="(receive_encryption='Y' — no destination pre-create)."
+    assert_contains "$log" "$expected"
     if [[ "$log" == *"Would create destination dataset pool/dest/data"* ]]; then
         test_fail "the placeholder pre-create must be skipped (dry-run form)"
         return

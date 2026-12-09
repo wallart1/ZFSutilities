@@ -48,7 +48,8 @@ echo ""
 
 # Cache Devices
 echo "--- Cache Devices ---"
-zpool status -v "$POOL_NAME" | grep -A 20 "cache" | grep -v "errors:" || echo "No cache devices configured"
+zpool status -v "$POOL_NAME" | grep -A 20 "cache" | grep -v "errors:" \
+    || echo "No cache devices configured"
 echo ""
 
 # Recent growth (if progress log exists)
@@ -70,7 +71,7 @@ echo ""
 
 # Pool I/O
 echo "--- Current Pool I/O (5 second sample) ---"
-zpool iostat -v "$POOL_NAME" 5 2 | tail -$(zpool status -v "$POOL_NAME" | wc -l)
+zpool iostat -v "$POOL_NAME" 5 2 | tail -n "$(zpool status -v "$POOL_NAME" | wc -l)"
 echo ""
 
 echo "=== End Status ==="

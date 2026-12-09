@@ -347,8 +347,9 @@ def _pool_device_findings(sample):
                     "Pool",
                     pool.name,
                     SEV_OK,
-                    f"ashift {pool.ashift_effective} ({format_blocksize(block)}) covers the largest "
-                    f"member physical sector ({format_blocksize(max_sector)}){unknown_note}",
+                    f"ashift {pool.ashift_effective} ({format_blocksize(block)}) covers the "
+                    f"largest member physical sector "
+                    f"({format_blocksize(max_sector)}){unknown_note}",
                     key="pool-ashift-covers",
                 )
             )
@@ -520,8 +521,8 @@ def _observation_findings(sample):
                             "Dataset",
                             pool_name,
                             SEV_INFO,
-                            f"sequential traffic aggregates into {format_blocksize(bucket)} requests "
-                            f"({share:.0%} of ops){confidence}; recordsize on "
+                            f"sequential traffic aggregates into {format_blocksize(bucket)} "
+                            f"requests ({share:.0%} of ops){confidence}; recordsize on "
                             f"{len(grow)} dataset(s) is smaller",
                             "a larger recordsize improves sequential throughput and "
                             "compression ratio",

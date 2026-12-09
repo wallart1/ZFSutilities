@@ -17,7 +17,8 @@ echo ""
 
 # Function to get L2ARC size in bytes
 get_l2arc_bytes() {
-    local bytes=$(arc_summary 2>/dev/null | grep "L2ARC size" | head -1 | awk '{
+    local bytes
+    bytes=$(arc_summary 2>/dev/null | grep "L2ARC size" | head -1 | awk '{
         value=$4
         unit=$5
         if (unit ~ /TiB/) printf "%.0f", value * 1024 * 1024 * 1024 * 1024
@@ -58,7 +59,8 @@ while true; do
     
     # Get hit rates
     arc_hit=$(arc_summary 2>/dev/null | grep "Total hits:" | awk '{print $3}')
-    l2arc_hit=$(arc_summary 2>/dev/null | grep "L2ARC breakdown:" -A 1 | grep "Hit ratio:" | awk '{print $3}')
+    l2arc_hit=$(arc_summary 2>/dev/null | grep "L2ARC breakdown:" -A 1 \
+        | grep "Hit ratio:" | awk '{print $3}')
     
     # Get pool I/O (read/write operations per second)
     pool_io=$(zpool iostat "$POOL_NAME" 1 2 2>/dev/null | tail -1 | awk '{print $4 " " $5}')

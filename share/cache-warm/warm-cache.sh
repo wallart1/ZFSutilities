@@ -56,20 +56,25 @@ MIN_L2ARC_SIZE_GB=50  # If L2ARC > this, assume cache is already warm
 #==============================================================================
 
 log() {
-    local msg="[$(date '+%Y-%m-%d %H:%M:%S')] $*"
+    local msg
+    msg="[$(date '+%Y-%m-%d %H:%M:%S')] $*"
     echo "$msg" | tee -a "$LOG_FILE"
 }
 
 log_progress() {
-    local l2arc_size=$(arc_summary 2>/dev/null | grep "L2ARC size" | awk '{print $4, $5}' || echo "Unknown")
+    local l2arc_size
+    l2arc_size=$(arc_summary 2>/dev/null | grep "L2ARC size" \
+        | awk '{print $4, $5}' || echo "Unknown")
     echo "$(date '+%Y-%m-%d %H:%M:%S') - L2ARC: $l2arc_size" >> "$PROGRESS_LOG"
 }
 
 get_l2arc_size_bytes() {
     # Parse L2ARC size from arc_summary
     # Returns size in GB as integer (0 if can't determine)
-    # grep "L2ARC size" | head -1  —  arc_summary produces many lines; grab the first L2ARC size line.
-    local size_line=$(arc_summary 2>/dev/null | grep "L2ARC size" | head -1)
+    # grep "L2ARC size" | head -1  —  arc_summary produces many lines; grab
+    # the first L2ARC size line.
+    local size_line
+    size_line=$(arc_summary 2>/dev/null | grep "L2ARC size" | head -1)
     
     # Regex: ([0-9.]+)[[:space:]]+(GiB|MiB|TiB)
     # Purpose: Extract the numeric size and unit from arc_summary L2ARC output.
@@ -113,7 +118,8 @@ check_prerequisites() {
     fi
     
     # Check current L2ARC size
-    local current_l2arc=$(get_l2arc_size_bytes)
+    local current_l2arc
+    current_l2arc=$(get_l2arc_size_bytes)
     if [[ $current_l2arc -gt $MIN_L2ARC_SIZE_GB ]]; then
         log "INFO: L2ARC already has ${current_l2arc}GB, appears warm. Exiting."
         exit 0
@@ -123,7 +129,8 @@ check_prerequisites() {
 }
 
 boost_l2arc_fill_rate() {
-    log "Boosting L2ARC fill rate from $(cat /sys/module/zfs/parameters/l2arc_write_max) to $L2ARC_BOOST_RATE"
+    log "Boosting L2ARC fill rate from $(cat /sys/module/zfs/parameters/l2arc_write_max)" \
+        "to $L2ARC_BOOST_RATE"
     
     echo "$L2ARC_BOOST_RATE" > /sys/module/zfs/parameters/l2arc_write_max
     echo "$L2ARC_BOOST_RATE" > /sys/module/zfs/parameters/l2arc_write_boost
@@ -200,8 +207,11 @@ warm_hot_vms() {
         fi
         
         # Get zvol size for progress reporting
-        local zvol_size=$(blockdev --getsize64 "$zvol_path" 2>/dev/null || echo "unknown")
-        local zvol_size_gb=$(echo "scale=1; $zvol_size / 1024 / 1024 / 1024" | bc 2>/dev/null || echo "?")
+        local zvol_size
+        zvol_size=$(blockdev --getsize64 "$zvol_path" 2>/dev/null || echo "unknown")
+        local zvol_size_gb
+        zvol_size_gb=$(echo "scale=1; $zvol_size / 1024 / 1024 / 1024" \
+            | bc 2>/dev/null || echo "?")
         
         log "  Reading $vm (${zvol_size_gb}GB)..."
         
@@ -238,7 +248,8 @@ monitor_progress() {
         
         if [[ $i -eq 6 ]]; then
             # After 30 minutes, log current status
-            local l2arc_size=$(arc_summary | grep "L2ARC size" | awk '{print $4, $5}')
+            local l2arc_size
+            l2arc_size=$(arc_summary | grep "L2ARC size" | awk '{print $4, $5}')
             log "30-minute checkpoint: L2ARC at $l2arc_size"
         fi
     done

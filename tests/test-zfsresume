@@ -196,7 +196,8 @@ test_zfsresume_stale_token_warns_and_aborts() {
 
     local work out rc=0
     work=$(mktemp -d)
-    out=$(_zfsresume_probe_case "$work" "cannot receive resume token: object no longer exists" 1) || rc=$?
+    out=$(_zfsresume_probe_case "$work" \
+        "cannot receive resume token: object no longer exists" 1) || rc=$?
 
     if [[ "$out" != *"invalid or stale"* ]]; then
         test_fail "missing stale WARN (rc=$rc, output: $out)"

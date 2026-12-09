@@ -200,7 +200,8 @@ prerequisite_why_needed() {
         bash|zfs|zpool|pv|rsync)
             echo "Core ZFSutilities scripts use this command directly"
             ;;
-        "python3"|"python3 module: gi"|"python3 module: cairo"|"python3-gi-cairo"|"gir1.2-gtk-3.0"|"gir1.2-webkit2-4.1"|"libwebkit2gtk-4.1-0")
+        "python3"|"python3 module: gi"|"python3 module: cairo"|"python3-gi-cairo" \
+            |"gir1.2-gtk-3.0"|"gir1.2-webkit2-4.1"|"libwebkit2gtk-4.1-0")
             echo "Required by the GTK graphical user interface"
             ;;
         ssh|scp)

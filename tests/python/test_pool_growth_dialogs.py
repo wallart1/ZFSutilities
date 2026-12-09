@@ -986,7 +986,9 @@ class TestGrowthDialogStaticTooltips(unittest.TestCase):
             c.args[0] for c in pgd.Gtk.RadioButton.return_value.set_tooltip_text.call_args_list
         ] + [
             c.args[0]
-            for c in pgd.Gtk.RadioButton.new_from_widget.return_value.set_tooltip_text.call_args_list
+            for c in (
+                pgd.Gtk.RadioButton.new_from_widget.return_value.set_tooltip_text.call_args_list
+            )
         ]
         for tip in pgd._TOPOLOGY_RADIO_TOOLTIPS.values():
             self.assertIn(tip, radio_texts)

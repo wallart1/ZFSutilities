@@ -104,7 +104,8 @@ function _refresh_static_site {
     if (cd "${docs_dir}" && python3 -m mkdocs build --clean) >> "${build_logfile}" 2>&1; then
         log_msg "INFO: Static site refreshed (build log: ${build_logfile})"
     else
-        log_msg "WARN: Static site build failed (see ${build_logfile}); the live server is unaffected."
+        log_msg "WARN: Static site build failed (see ${build_logfile}); the live" \
+            "server is unaffected."
     fi
 }
 

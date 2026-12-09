@@ -1210,7 +1210,9 @@ class TestDialogFlow(unittest.TestCase):
             c.args[0] for c in pmd.Gtk.RadioButton.return_value.set_tooltip_text.call_args_list
         ] + [
             c.args[0]
-            for c in pmd.Gtk.RadioButton.new_from_widget.return_value.set_tooltip_text.call_args_list
+            for c in (
+                pmd.Gtk.RadioButton.new_from_widget.return_value.set_tooltip_text.call_args_list
+            )
         ]
         for tip in pmd._TOPOLOGY_RADIO_TOOLTIPS.values():
             self.assertIn(tip, radio_texts)

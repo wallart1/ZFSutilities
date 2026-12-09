@@ -52,7 +52,8 @@ fi
 src_dir="${1:-}"
 src_note=""
 if [[ -z "$src_dir" ]]; then
-    for v in $(find "$base/versions" -maxdepth 1 -mindepth 1 -type d -printf '%f\n' 2>/dev/null | sort -V); do
+    for v in $(find "$base/versions" -maxdepth 1 -mindepth 1 -type d \
+            -printf '%f\n' 2>/dev/null | sort -V); do
         if [[ -f "$base/versions/$v/python/alignment_guestfs.py" ]]; then
             src_dir="$base/versions/$v/python"
             src_note=" (deployed version $v)"
@@ -190,7 +191,8 @@ for vmid, short, bus, volsize, serial, sigs in sorted(targets, key=lambda t: (t[
         evidence.append(f"serial={serial}")
     if sigs:
         evidence.append(f"sigs={len(sigs)}")
-    print(f"  vm-{vmid} {short} ({bus}, volsize={volsize}, {' '.join(evidence) or 'no tier-1/2 evidence'})")
+    shown = ' '.join(evidence) or 'no tier-1/2 evidence'
+    print(f"  vm-{vmid} {short} ({bus}, volsize={volsize}, {shown})")
     if probe is None:
         probed_broken.append(short)
         print("    no probe result")
