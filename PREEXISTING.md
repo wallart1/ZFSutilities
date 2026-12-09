@@ -7,6 +7,7 @@
 - Where: the storage node stewie (site state, not the repository). `/var/log/zfsutilities` carries the default ACL entry `user:dan:--x`, so every file created there inherits it as an access entry whose effective rights are none (`user:dan:--x  #effective:---`); a named-user entry outranks the file's world-readable `other::r--`. `cron.log` and `scrub-manager.log` are the two that matter: both return "Permission denied" to the non-root account (re-verified read-only 2026-12-05; the compressed rotations carry no ACL and read fine). The repository sets no ACL anywhere; `python/logrotate_manager.py` documents the opposite intent: every generation stays readable by non-root users (`create 0644 root root`).
 - Symptom: an investigation as the non-root user cannot read the cron log or the scrub-manager event log, and must work from `journalctl` and code instead.
 - Fix direction (root on the node; an agent may look but not change). Look first: `getfacl -p /var/log/zfsutilities /var/log/zfsutilities/sessions /var/log/zfsutilities/*.log`. The default entry goes first, or every new log and rotation inherits the blocking entry again: `setfacl -d -x u:dan /var/log/zfsutilities`. Then drop it where it already is: `setfacl -x u:dan /var/log/zfsutilities/*.log` (add the sessions directory and its files if `getfacl` shows the entry there). No `chmod` is needed: the files are already mode 0644, and the directory's access entry `user:dan:r-x` grants nothing beyond its 0755 bits.
+- 0.145.3 ships the repair: `node-fixups-0.145.3` (task `log-acl`, installation guide, "Node follow-up tasks after activating 0.145.3") removes the entries as root on the node. The entry stays here until the node has been checked after the deploy.
 
 ---
 
@@ -16,6 +17,7 @@
 - Consequence: a run that fires while `pve-cluster` is restarting (a cluster restart or an upgrade) finds `/etc/pve` unpopulated, fails, and leaves the mirror empty — and an empty mirror reads as "no VMs". Seen 2026-12-06 during the `apt full-upgrade`: readers had no configs for 46 minutes, until the hourly run refilled the mirror.
 - Fixed in the documentation 2026-12-06: the unit in `docs/docs/installation/index.md` (the optional `pve-guest-config-mirror` setup block) now builds each copy in a staging directory, replaces the mirror only after every config was copied, and ends failed with the mirror untouched when the source is missing.
 - Fix direction (root on the node; an agent may look but not change): install the documented unit there. Re-run the setup block from the guide with `<node>` and `<reader>` filled in, then `systemctl daemon-reload` and `systemctl start pve-guest-config-mirror.service`. The staging directory it adds is `/var/local/pve-guest-configs.staging`.
+- 0.145.3 ships the repair: `node-fixups-0.145.3` (task `mirror`, installation guide, "Node follow-up tasks after activating 0.145.3") rewrites the installed `ExecStart` line as root on the node and restores the previous unit when the first run fails. The entry stays here until the node has been checked after the deploy.
 
 ---
 

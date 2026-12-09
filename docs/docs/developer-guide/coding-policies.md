@@ -533,7 +533,9 @@ Run ShellCheck from the repository root on the bash modules and tests
 (`bin/watchall`, `lib/pace_stream.py`, and the Python scripts under
 `share/dev/` are not shell; the `find` commands exclude them, and
 `lib/*.sh` keeps the pacer out of the glob, so the extension-less bash
-helper `lib/rsync-paced-rsh` is named explicitly):
+helper `lib/rsync-paced-rsh` is named explicitly; `share/maintenance` is
+listed through `find` as well, so a new operator script there is checked
+from its first day):
 
 ```bash
 shellcheck -S warning \
@@ -542,7 +544,8 @@ shellcheck -S warning \
     tests/integrated/itf tests/integrated/lib/*.sh \
     tests/integrated/journeys/*.journey \
     tests/integrated/journeys/survey-lib.sh \
-    $(find share/dev -maxdepth 1 -type f ! -name '*.py')
+    $(find share/dev -maxdepth 1 -type f ! -name '*.py') \
+    $(find share/maintenance -maxdepth 1 -type f)
 ```
 
 When a warning cannot be avoided without changing behavior (for example, a

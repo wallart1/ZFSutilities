@@ -373,6 +373,47 @@ sudo switch-version \<version\>
 The versioned deployment model is described in the
 [Architecture](../developer-guide/architecture.md) page.
 
+### Node follow-up tasks after activating 0.145.3
+
+The 0.145.3 release replaced the two-node lock transport and, during
+its development, brought two pieces of node state to light that the
+release does not set itself. One script shipped with the version checks a
+node for all three and repairs what it finds. Run it on each node after
+`switch-version`, first as a dry run:
+
+```bash
+sudo /usr/local/lib/zfsutilities/current/share/maintenance/node-fixups-0.145.3 --dry-run --acl-user <account>
+```
+
+A dry run lists what the node holds and what the script would do; it
+changes nothing. To apply, leave out `--dry-run`. The script then lists
+the same findings and asks before it changes anything; add `--yes` to
+skip the question:
+
+```bash
+sudo /usr/local/lib/zfsutilities/current/share/maintenance/node-fixups-0.145.3 --acl-user <account>
+```
+
+| Task | Runs on | What it repairs |
+| --- | --- | --- |
+| `locks` | Both nodes | Lock-holder processes left behind by the earlier lock transport: a holder agent whose SSH session is gone, a lock feeder or SSH client whose job is gone. It then removes the locks of dead holders (`zfslockctl cleanup`). A process whose job is alive is never touched. |
+| `mirror` | A node with the guest-config mirror | A `pve-guest-config-mirror.service` that predates the unit documented above, which builds each copy in a staging directory. The script rewrites only the `ExecStart` line, and reads the node and the reader account from the installed unit files. |
+| `log-acl` | Any node | The ACL entries of one account under the log directory: the default entry, which every new log inherits and which denies the account the file, and the entries already on the log files. An entry on a directory itself is left alone. |
+
+- `<account>` is the non-root account the log entries belong to; the
+  `log-acl` task refuses to run without it.
+- `--only <task>` runs one of the three.
+- Each task is refused on its own, with the reason, and the others still
+  run. The script exits `1` when anything was refused or failed; the
+  refused and failed items are the `WARN` and `ERROR` lines.
+- The mirror task does not install the mirror. On a node without it the
+  task reports nothing to do; the setup block above installs it.
+- A rewritten mirror unit that fails its check or its first run is
+  restored at once. A successful rewrite keeps the previous unit beside
+  it, as `pve-guest-config-mirror.service.bak-<date>`.
+- The `locks` task is for holders left by 0.145.2 and earlier. From
+  0.145.3 on, a forwarded lock cannot outlive the job that took it.
+
 ## Switching Modes
 
 To switch from single-node to two-node, run `install-two-node`. It detects

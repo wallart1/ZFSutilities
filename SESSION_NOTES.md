@@ -539,3 +539,14 @@ here. Pruned history remains recoverable from git.
   WLR_BACKENDS=headless, cage) are the Xvfb analogs. The fence that
   carries over is private displays only — never the live session — not
   the X11 protocol.
+
+- **Node follow-up script for 0.145.3 (2026-12-08, uncommitted).**
+  `share/maintenance/node-fixups-0.145.3` with `tests/test-node-fixups-0.145.3`
+  performs the three post-deploy node tasks (`locks`, `mirror`, `log-acl`);
+  the installation guide documents it ("Node follow-up tasks after activating
+  0.145.3"). The script's service-line template is pinned to the guide's
+  `ExecStart` line by a test, so the two cannot drift apart: change both
+  together. `share/maintenance` is in the documented ShellCheck command and
+  the CI lint job. The two node entries in PREEXISTING.md stay until the
+  nodes have been checked after the deploy. The script has not been run on
+  either node.

@@ -1,0 +1,827 @@
+#!/usr/bin/bash
+# shellcheck disable=SC1090,SC2034,SC2154
+# test-node-fixups-0.145.3 — Unit tests for
+# share/maintenance/node-fixups-0.145.3, the node tasks that follow the
+# 0.145.3 deploy.
+#
+# The script runs as a subprocess with stand-ins on PATH for the commands
+# that change the node (systemctl, systemd-analyze, setfacl) and for the
+# ones that report its state (ps, getfacl). The root gate is lifted with
+# the script's own NODE_FIXUPS_SKIP_ROOT knob; every path it touches is
+# under a temporary directory. One test ends a real process, so the stop
+# is proven rather than assumed.
+
+# shellcheck source=tests/test-lib.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/test-lib.sh"
+setup_test_env
+
+mydir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+script="$mydir/share/maintenance/node-fixups-0.145.3"
+guide="$mydir/docs/docs/installation/index.md"
+
+# ------------------------------------------------------------------
+# World: a temporary tree with the stand-in commands
+# ------------------------------------------------------------------
+_scratch=""
+_mock_bin=""
+_unit_dir=""
+_log_dir=""
+_ps_table=""
+_getacl_out=""
+_mock_log=""
+_mock_result="success"
+_mock_start_rc=0
+_mock_verify_rc=0
+_mock_zfslockctl_rc=0
+
+make_world() {
+    _scratch=$(mktemp -d /tmp/zc-fixups.XXXXXX)
+    _mock_result="success"
+    _mock_start_rc=0
+    _mock_verify_rc=0
+    _mock_zfslockctl_rc=0
+    _mock_bin="$_scratch/bin"
+    _unit_dir="$_scratch/etc"
+    _log_dir="$_scratch/logdir"
+    _ps_table="$_scratch/ps.txt"
+    _getacl_out="$_scratch/getfacl.txt"
+    _mock_log="$_scratch/calls.log"
+    mkdir -p "$_mock_bin" "$_unit_dir" "$_log_dir/sessions"
+    : > "$_ps_table"
+    : > "$_getacl_out"
+    : > "$_mock_log"
+
+    cat > "$_mock_bin/ps" <<'EOF'
+#!/usr/bin/bash
+cat "$MOCK_PS_TABLE"
+EOF
+    cat > "$_mock_bin/systemctl" <<'EOF'
+#!/usr/bin/bash
+printf 'systemctl %s\n' "$*" >> "$MOCK_LOG"
+case "$1" in
+    show) printf '%s\n' "${MOCK_RESULT:-success}" ;;
+    start) exit "${MOCK_START_RC:-0}" ;;
+esac
+exit 0
+EOF
+    cat > "$_mock_bin/systemd-analyze" <<'EOF'
+#!/usr/bin/bash
+printf 'systemd-analyze %s\n' "$*" >> "$MOCK_LOG"
+exit "${MOCK_VERIFY_RC:-0}"
+EOF
+    cat > "$_mock_bin/getfacl" <<'EOF'
+#!/usr/bin/bash
+cat "$MOCK_GETACL_OUT"
+EOF
+    cat > "$_mock_bin/setfacl" <<'EOF'
+#!/usr/bin/bash
+printf 'setfacl %s\n' "$*" >> "$MOCK_LOG"
+EOF
+    cat > "$_scratch/zfslockctl" <<'EOF'
+#!/usr/bin/bash
+printf 'zfslockctl %s\n' "$*" >> "$MOCK_LOG"
+exit "${MOCK_ZFSLOCKCTL_RC:-0}"
+EOF
+    chmod +x "$_mock_bin"/* "$_scratch/zfslockctl"
+}
+
+destroy_world() {
+    [[ -n "$_scratch" && -d "$_scratch" ]] && rm -rf "$_scratch"
+    _scratch=""
+}
+
+# run_script [<args...>] -> sets $out and $rc
+run_script() {
+    out=$(env PATH="$_mock_bin:$PATH" \
+        NODE_FIXUPS_SKIP_ROOT="${NODE_FIXUPS_SKIP_ROOT:-Y}" \
+        NODE_FIXUPS_UNIT_DIR="$_unit_dir" \
+        NODE_FIXUPS_ZFSLOCKCTL="$_scratch/zfslockctl" \
+        NODE_FIXUPS_STOP_TRIES=3 \
+        ZFSUTILITIES_LOG_DIR="$_log_dir" \
+        ZFSLOCK_DIR="$_scratch/nolocks" \
+        MOCK_PS_TABLE="$_ps_table" \
+        MOCK_GETACL_OUT="$_getacl_out" \
+        MOCK_LOG="$_mock_log" \
+        MOCK_RESULT="$_mock_result" \
+        MOCK_START_RC="$_mock_start_rc" \
+        MOCK_VERIFY_RC="$_mock_verify_rc" \
+        MOCK_ZFSLOCKCTL_RC="$_mock_zfslockctl_rc" \
+        bash "$script" "$@" < /dev/null 2>&1)
+    rc=$?
+}
+
+# The ExecStart line the installation guide documents, with <node> and
+# <reader> filled in.
+documented_exec() {
+    local line
+    line=$(grep -m1 '^ExecStart=' "$guide")
+    line=${line//<node>/$1}
+    printf '%s\n' "${line//<reader>/$2}"
+}
+
+# The earlier unit: it removed the mirrored files before it copied.
+old_exec="ExecStart=/bin/sh -c 'umask 027; src=/etc/pve/nodes/<node>/qemu-server; dst=/var/local/pve-guest-configs; mkdir -p \"\$\$dst\" && chown root:<reader> \"\$\$dst\" && chmod 750 \"\$\$dst\" && rm -f \"\$\$dst\"/*.conf && for f in \"\$\$src\"/*.conf; do [ -e \"\$\$f\" ] || continue; install -m 0640 -o root -g <reader> \"\$\$f\" \"\$\$dst/\" || exit 1; done'"
+
+# write_units <old|new> <node> <reader>
+write_units() {
+    local exec_line
+    if [[ "$1" == "new" ]]; then
+        exec_line=$(documented_exec "$2" "$3")
+    else
+        exec_line=${old_exec//<node>/$2}
+        exec_line=${exec_line//<reader>/$3}
+    fi
+    printf '[Unit]\nDescription=Mirror PVE guest configs to a %s-readable directory\n\n[Service]\nType=oneshot\n%s\n' \
+        "$3" "$exec_line" > "$_unit_dir/pve-guest-config-mirror.service"
+    printf '[Unit]\nDescription=Watch PVE guest configs for changes\n\n[Path]\nPathModified=/etc/pve/nodes/%s/qemu-server\nPathChanged=/etc/pve/nodes/%s/qemu-server\n\n[Install]\nWantedBy=multi-user.target\n' \
+        "$2" "$2" > "$_unit_dir/pve-guest-config-mirror.path"
+    printf '[Unit]\nDescription=Hourly safety refresh of the PVE guest config mirror\n\n[Timer]\nOnCalendar=hourly\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n' \
+        > "$_unit_dir/pve-guest-config-mirror.timer"
+}
+
+# ------------------------------------------------------------------
+# Command line
+# ------------------------------------------------------------------
+
+test_help_prints_usage() {
+    test_start "-h prints the usage and exits 0"
+    make_world
+    run_script -h
+    if [[ $rc -ne 0 || "$out" != *"Usage: node-fixups-0.145.3"* ]]; then
+        test_fail "rc=$rc; output:\n$out"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+test_unknown_option_is_refused() {
+    test_start "an unknown option is refused with the usage"
+
+    make_world
+    run_script --dry-run --bogus
+    if [[ $rc -eq 0 || "$out" != *"Unknown option: --bogus"* ]]; then
+        test_fail "rc=$rc; output:\n$out"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+test_unknown_task_is_refused() {
+    test_start "--only with an unknown task is refused"
+
+    make_world
+    run_script --dry-run --only tidy
+    if [[ $rc -eq 0 || "$out" != *"Unknown task: tidy"* ]]; then
+        test_fail "rc=$rc; output:\n$out"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+test_apply_needs_root() {
+    test_start "applying without root is refused before anything is read"
+
+    make_world
+    NODE_FIXUPS_SKIP_ROOT="N" run_script --yes
+    if [[ $rc -eq 0 || "$out" != *"Applying changes needs root"* ]]; then
+        test_fail "rc=$rc; output:\n$out"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+test_apply_without_a_terminal_needs_yes() {
+    test_start "a pending change without --yes and without a terminal changes nothing"
+
+    make_world
+    write_units old n1 reader1
+    local before
+    before=$(md5sum < "$_unit_dir/pve-guest-config-mirror.service")
+    run_script
+    if [[ $rc -eq 0 || "$out" != *"No terminal for the confirmation"* ]]; then
+        test_fail "rc=$rc; output:\n$out"
+        destroy_world
+        return
+    fi
+    if [[ "$before" != "$(md5sum < "$_unit_dir/pve-guest-config-mirror.service")" ]]; then
+        test_fail "the unit was rewritten without a confirmation"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+test_only_runs_one_task() {
+    test_start "--only mirror leaves the other tasks alone"
+
+    make_world
+    write_units new n1 reader1
+    run_script --dry-run --only mirror
+    if [[ $rc -ne 0 || "$out" == *"log-acl"* || "$out" == *"locks:"* ]]; then
+        test_fail "rc=$rc; output:\n$out"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+# ------------------------------------------------------------------
+# Task: locks
+# ------------------------------------------------------------------
+
+test_locks_dry_run_names_only_the_leftovers() {
+    test_start "a dry run names the leftover processes and leaves the live ones"
+
+    make_world
+    cat > "$_ps_table" <<EOF
+ 101 999 bash /opt/x/bin/zfslockmanager-remote hold p/d w job one
+ 102 1 bash /opt/x/bin/zfslockmanager-remote hold p/d w job two
+ 103 1 ssh -T -o ConnectTimeout=10 root@s /opt/x/bin/zfslockmanager-remote hold p/d r job
+ 104 55 ssh -T -o ConnectTimeout=10 root@s /opt/x/bin/zfslockmanager-remote hold p/d r job
+ 105 1 tail --pid=$$ -f /dev/null
+ 106 1 tail --pid=999999 -f /dev/null
+ 107 1 bash /elsewhere/node-fixups-0.145.3 --dry-run
+EOF
+    run_script --dry-run --only locks
+    local want
+    for want in "would end PID 102 (holder agent" "would end PID 103 (SSH lock client" "would end PID 106 (lock feeder whose job, PID 999999"; do
+        if [[ "$out" != *"$want"* ]]; then
+            test_fail "missing '$want'; output:\n$out"
+            destroy_world
+            return
+        fi
+    done
+    for want in "would end PID 101" "would end PID 104" "would end PID 105" "would end PID 107"; do
+        if [[ "$out" == *"$want"* ]]; then
+            test_fail "a live process is named: '$want'; output:\n$out"
+            destroy_world
+            return
+        fi
+    done
+    if [[ "$out" != *"left alone (its SSH session is alive): PID 101"* ]]; then
+        test_fail "the live agent is not reported as left alone; output:\n$out"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+test_locks_apply_ends_a_leftover_process() {
+    test_start "applying ends a leftover process and goes no further than it"
+
+    make_world
+    sleep 60 &
+    local victim=$!
+    # The stand-in ps presents the sleeper as a leftover holder agent.
+    printf ' %s 1 bash /opt/x/bin/zfslockmanager-remote hold p/d w job\n' "$victim" > "$_ps_table"
+    run_script --yes --only locks
+    local tries=0
+    while kill -0 "$victim" 2>/dev/null && (( tries < 20 )); do
+        sleep 0.1
+        tries=$((tries + 1))
+    done
+    if kill -0 "$victim" 2>/dev/null; then
+        kill "$victim" 2>/dev/null
+        test_fail "PID $victim is still running; output:\n$out"
+        destroy_world
+        return
+    fi
+    if [[ "$out" != *"ended PID $victim"* || $rc -ne 0 ]]; then
+        test_fail "rc=$rc; output:\n$out"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+test_locks_apply_runs_the_lock_cleanup() {
+    test_start "applying removes the locks of dead holders when a lock is held"
+
+    make_world
+    mkdir -p "$_scratch/nolocks"
+    : > "$_scratch/nolocks/p_d.w.123.lock"
+    run_script --yes --only locks
+    local calls
+    calls=$(cat "$_mock_log")
+    if [[ $rc -ne 0 || "$out" != *"would remove the locks of dead holders"* || "$calls" != *"zfslockctl cleanup"* ]]; then
+        test_fail "rc=$rc; output:\n$out\ncalls:\n$calls"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+test_locks_cleanup_failure_is_reported() {
+    test_start "a failed lock cleanup is reported and fails the run"
+
+    make_world
+    mkdir -p "$_scratch/nolocks"
+    : > "$_scratch/nolocks/p_d.w.123.lock"
+    _mock_zfslockctl_rc=3
+    run_script --yes --only locks
+    if [[ $rc -eq 0 || "$out" != *"zfslockctl cleanup failed"* ]]; then
+        test_fail "rc=$rc; output:\n$out"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+# ------------------------------------------------------------------
+# Task: mirror
+# ------------------------------------------------------------------
+
+test_mirror_absent_is_nothing_to_do() {
+    test_start "a node without the mirror unit has nothing to do"
+
+    make_world
+    run_script --dry-run --only mirror
+    if [[ $rc -ne 0 || "$out" != *"not installed here; nothing to do"* ]]; then
+        test_fail "rc=$rc; output:\n$out"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+test_mirror_current_unit_is_untouched() {
+    test_start "a unit that already matches the guide is left as it is"
+
+    make_world
+    write_units new n1 reader1
+    local before
+    before=$(md5sum < "$_unit_dir/pve-guest-config-mirror.service")
+    run_script --yes --only mirror
+    if [[ $rc -ne 0 || "$out" != *"already matches the installation guide"* ]]; then
+        test_fail "rc=$rc; output:\n$out"
+        destroy_world
+        return
+    fi
+    if [[ "$before" != "$(md5sum < "$_unit_dir/pve-guest-config-mirror.service")" ]]; then
+        test_fail "the unit was rewritten"
+        destroy_world
+        return
+    fi
+    if [[ -s "$_mock_log" ]]; then
+        test_fail "systemd was called:\n$(cat "$_mock_log")"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+test_mirror_old_unit_is_rewritten() {
+    test_start "an earlier unit is rewritten with the installed node and reader"
+
+    make_world
+    write_units old n7 acct9
+    run_script --yes --only mirror
+    local svc="$_unit_dir/pve-guest-config-mirror.service"
+    local want
+    want=$(documented_exec n7 acct9)
+    if [[ $rc -ne 0 ]]; then
+        test_fail "rc=$rc; output:\n$out"
+        destroy_world
+        return
+    fi
+    if [[ "$(grep -m1 '^ExecStart=' "$svc")" != "$want" ]]; then
+        test_fail "ExecStart is not the documented line; unit:\n$(cat "$svc")"
+        destroy_world
+        return
+    fi
+    if [[ "$(grep -c '^Description=Mirror PVE guest configs to a acct9-readable directory$' "$svc")" -ne 1 ]]; then
+        test_fail "the installed Description was not kept; unit:\n$(cat "$svc")"
+        destroy_world
+        return
+    fi
+    local calls
+    calls=$(cat "$_mock_log")
+    if [[ "$calls" != *"systemd-analyze verify $svc"* || "$calls" != *"systemctl daemon-reload"* \
+        || "$calls" != *"systemctl start pve-guest-config-mirror.service"* \
+        || "$calls" != *"systemctl show -p Result --value pve-guest-config-mirror.service"* ]]; then
+        test_fail "systemd calls missing; calls:\n$calls"
+        destroy_world
+        return
+    fi
+    if ! compgen -G "$svc.bak-*" >/dev/null; then
+        test_fail "no backup of the previous unit"
+        destroy_world
+        return
+    fi
+    if [[ "$out" != *"kept at $svc.bak-"* ]]; then
+        test_fail "the backup is not reported; output:\n$out"
+        destroy_world
+        return
+    fi
+    if compgen -G "$svc.node-fixups" >/dev/null; then
+        test_fail "the temporary file was left behind"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+test_mirror_dry_run_rewrites_nothing() {
+    test_start "a dry run describes the rewrite and leaves the unit alone"
+
+    make_world
+    write_units old n7 acct9
+    local svc="$_unit_dir/pve-guest-config-mirror.service"
+    local before
+    before=$(md5sum < "$svc")
+    run_script --dry-run --only mirror
+    if [[ $rc -ne 0 || "$out" != *"would rewrite ExecStart"* || "$out" != *"node n7, reader acct9"* ]]; then
+        test_fail "rc=$rc; output:\n$out"
+        destroy_world
+        return
+    fi
+    if [[ "$before" != "$(md5sum < "$svc")" || -s "$_mock_log" ]]; then
+        test_fail "the dry run changed something"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+test_mirror_unreadable_unit_is_refused() {
+    test_start "a unit whose reader cannot be read with certainty is refused"
+
+    make_world
+    write_units old n7 acct9
+    local svc="$_unit_dir/pve-guest-config-mirror.service"
+    # chown and -g name different accounts
+    sed -i 's/-g acct9/-g other1/' "$svc"
+    local before
+    before=$(md5sum < "$svc")
+    run_script --yes --only mirror
+    if [[ $rc -eq 0 || "$out" != *"not a unit this script can read with certainty"* ]]; then
+        test_fail "rc=$rc; output:\n$out"
+        destroy_world
+        return
+    fi
+    if [[ "$before" != "$(md5sum < "$svc")" || -s "$_mock_log" ]]; then
+        test_fail "the refused unit was changed"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+test_mirror_without_a_node_in_the_path_unit_is_refused() {
+    test_start "a mirror whose path unit names no node directory is refused"
+
+    make_world
+    write_units old n7 acct9
+    sed -i 's|^PathModified=.*|PathModified=/etc/pve|' "$_unit_dir/pve-guest-config-mirror.path"
+    run_script --yes --only mirror
+    if [[ $rc -eq 0 || "$out" != *"not a unit this script can read with certainty"* ]]; then
+        test_fail "rc=$rc; output:\n$out"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+test_mirror_failed_first_run_restores_the_unit() {
+    test_start "a rewritten unit that fails its first run is restored"
+
+    make_world
+    write_units old n7 acct9
+    local svc="$_unit_dir/pve-guest-config-mirror.service"
+    local before
+    before=$(md5sum < "$svc")
+    _mock_start_rc=1
+    run_script --yes --only mirror
+    if [[ $rc -eq 0 || "$out" != *"failed its first run"* || "$out" != *"the previous unit is restored"* ]]; then
+        test_fail "rc=$rc; output:\n$out"
+        destroy_world
+        return
+    fi
+    if [[ "$before" != "$(md5sum < "$svc")" ]]; then
+        test_fail "the previous unit was not restored; unit:\n$(cat "$svc")"
+        destroy_world
+        return
+    fi
+    if [[ "$(grep -c 'systemctl daemon-reload' "$_mock_log")" -ne 2 ]]; then
+        test_fail "systemd was not reloaded after the restore; calls:\n$(cat "$_mock_log")"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+test_mirror_unsuccessful_result_restores_the_unit() {
+    test_start "a first run that does not report success restores the unit"
+
+    make_world
+    write_units old n7 acct9
+    local svc="$_unit_dir/pve-guest-config-mirror.service"
+    local before
+    before=$(md5sum < "$svc")
+    _mock_result=exit-code
+    run_script --yes --only mirror
+    if [[ $rc -eq 0 || "$out" != *"Result=exit-code"* || "$out" != *"the previous unit is restored"* ]]; then
+        test_fail "rc=$rc; output:\n$out"
+        destroy_world
+        return
+    fi
+    if [[ "$before" != "$(md5sum < "$svc")" ]]; then
+        test_fail "the previous unit was not restored"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+test_mirror_unit_failing_verify_is_restored() {
+    test_start "a rewritten unit that fails systemd-analyze verify is restored before it runs"
+
+    make_world
+    write_units old n7 acct9
+    local svc="$_unit_dir/pve-guest-config-mirror.service"
+    local before
+    before=$(md5sum < "$svc")
+    _mock_verify_rc=1
+    run_script --yes --only mirror
+    if [[ $rc -eq 0 || "$out" != *"did not pass systemd-analyze verify"* ]]; then
+        test_fail "rc=$rc; output:\n$out"
+        destroy_world
+        return
+    fi
+    if [[ "$before" != "$(md5sum < "$svc")" ]]; then
+        test_fail "the previous unit was not restored"
+        destroy_world
+        return
+    fi
+    if [[ "$_mock_log" == *"systemctl start"* ]]; then
+        test_fail "the unit was started although verify failed; calls:\n$(cat "$_mock_log")"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+# ------------------------------------------------------------------
+# Task: log-acl
+# ------------------------------------------------------------------
+
+write_acl_world() {
+    # The entry is inherited from the log directory and sits on two files;
+    # the directory also carries a plain access entry, which stays.
+    cat > "$_getacl_out" <<EOF
+# file: ${_log_dir#/}
+# owner: root
+# group: root
+user::rwx
+user:acct9:r-x
+group::r-x
+mask::r-x
+other::r-x
+default:user::rwx
+default:user:acct9:--x
+default:group::r-x
+default:mask::r-x
+default:other::r-x
+
+# file: ${_log_dir#/}/cron.log
+# owner: root
+# group: root
+user::rw-
+user:acct9:--x #effective:---
+group::r--
+mask::r--
+other::r--
+
+# file: ${_log_dir#/}/sessions
+# owner: root
+# group: root
+user::rwx
+group::r-x
+other::r-x
+
+# file: ${_log_dir#/}/sessions/s1.log
+# owner: root
+# group: root
+user::rw-
+user:acct9:--x #effective:---
+group::r--
+mask::r--
+other::r--
+
+# file: ${_log_dir#/}/scrub-manager.log
+# owner: root
+# group: root
+user::rw-
+group::r--
+other::r--
+EOF
+}
+
+test_acl_dry_run_names_the_entries() {
+    test_start "a dry run names the inherited entry and the entries on files, not the one on the directory"
+
+    make_world
+    write_acl_world
+    run_script --dry-run --only log-acl --acl-user acct9
+    local want
+    for want in "would remove the inherited (default) entry for acct9 from $_log_dir" \
+        "would remove the entry for acct9 from $_log_dir/cron.log" \
+        "would remove the entry for acct9 from $_log_dir/sessions/s1.log"; do
+        if [[ "$out" != *"$want"* ]]; then
+            test_fail "missing '$want'; output:\n$out"
+            destroy_world
+            return
+        fi
+    done
+    if [[ "$out" == *"would remove the entry for acct9 from $_log_dir
+"* || "$out" == *"scrub-manager.log"* ]]; then
+        test_fail "an entry that stays was named; output:\n$out"
+        destroy_world
+        return
+    fi
+    if [[ -s "$_mock_log" ]]; then
+        test_fail "the dry run changed something:\n$(cat "$_mock_log")"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+test_acl_apply_removes_the_named_entries() {
+    test_start "applying removes the inherited entry and the entries on files only"
+
+    make_world
+    write_acl_world
+    run_script --yes --only log-acl --acl-user acct9
+    local calls
+    calls=$(cat "$_mock_log")
+    local want
+    for want in "setfacl -d -x u:acct9 -- $_log_dir" \
+        "setfacl -x u:acct9 -- $_log_dir/cron.log" \
+        "setfacl -x u:acct9 -- $_log_dir/sessions/s1.log"; do
+        if [[ "$calls" != *"$want"* ]]; then
+            test_fail "missing '$want'; rc=$rc; calls:\n$calls\noutput:\n$out"
+            destroy_world
+            return
+        fi
+    done
+    if [[ "$(grep -c '^setfacl ' "$_mock_log")" -ne 3 || "$calls" == *"setfacl -x u:acct9 -- $_log_dir
+"* ]]; then
+        test_fail "an entry that stays was removed; calls:\n$calls"
+        destroy_world
+        return
+    fi
+    if [[ $rc -ne 0 || "$out" != *"default entry removed from 1 directory"* || "$out" != *"entry removed from 2 file(s)"* ]]; then
+        test_fail "rc=$rc; output:\n$out"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+test_acl_without_an_account_is_refused() {
+    test_start "the log-acl task without an account is refused"
+
+    make_world
+    write_acl_world
+    run_script --yes --only log-acl
+    if [[ $rc -eq 0 || "$out" != *"no account given (--acl-user <account>)"* ]]; then
+        test_fail "rc=$rc; output:\n$out"
+        destroy_world
+        return
+    fi
+    if [[ -s "$_mock_log" ]]; then
+        test_fail "something was changed:\n$(cat "$_mock_log")"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+test_acl_bad_account_name_is_refused() {
+    test_start "an account name that cannot be an account is refused"
+
+    make_world
+    write_acl_world
+    run_script --yes --only log-acl --acl-user 'a b:c'
+    if [[ $rc -eq 0 || "$out" != *"is not an account name"* ]]; then
+        test_fail "rc=$rc; output:\n$out"
+        destroy_world
+        return
+    fi
+    if [[ -s "$_mock_log" ]]; then
+        test_fail "something was changed:\n$(cat "$_mock_log")"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+test_acl_with_nothing_to_remove_is_nothing_to_do() {
+    test_start "an account with no entry under the log directory has nothing to do"
+
+    make_world
+    write_acl_world
+    run_script --yes --only log-acl --acl-user other1
+    if [[ $rc -ne 0 || "$out" != *"other1 has no entry to remove"* || -s "$_mock_log" ]]; then
+        test_fail "rc=$rc; output:\n$out\ncalls:\n$(cat "$_mock_log")"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+test_acl_other_accounts_are_untouched() {
+    test_start "entries of other accounts are never named"
+
+    make_world
+    write_acl_world
+    run_script --dry-run --only log-acl --acl-user acct
+    if [[ $rc -ne 0 || "$out" == *"would remove"* ]]; then
+        test_fail "rc=$rc; output:\n$out"
+        destroy_world
+        return
+    fi
+    destroy_world
+    test_pass
+}
+
+# ------------------------------------------------------------------
+# The unit the script writes is the documented one
+# ------------------------------------------------------------------
+
+test_mirror_template_is_the_documented_unit() {
+    test_start "the service line the script writes is the installation guide's, word for word"
+
+    local template
+    template=$(eval "$(grep -m1 '^fix_exec_template=' "$script")"; printf '%s' "$fix_exec_template")
+    if [[ "$template" != "$(grep -m1 '^ExecStart=' "$guide")" ]]; then
+        test_fail "the script's template and the guide differ:\nscript: $template\nguide:  $(grep -m1 '^ExecStart=' "$guide")"
+        return
+    fi
+    test_pass
+}
+
+# ------------------------------------------------------------------
+# Run
+# ------------------------------------------------------------------
+test_help_prints_usage
+test_unknown_option_is_refused
+test_unknown_task_is_refused
+test_apply_needs_root
+test_apply_without_a_terminal_needs_yes
+test_only_runs_one_task
+test_locks_dry_run_names_only_the_leftovers
+test_locks_apply_ends_a_leftover_process
+test_locks_apply_runs_the_lock_cleanup
+test_locks_cleanup_failure_is_reported
+test_mirror_absent_is_nothing_to_do
+test_mirror_current_unit_is_untouched
+test_mirror_old_unit_is_rewritten
+test_mirror_dry_run_rewrites_nothing
+test_mirror_unreadable_unit_is_refused
+test_mirror_without_a_node_in_the_path_unit_is_refused
+test_mirror_failed_first_run_restores_the_unit
+test_mirror_unsuccessful_result_restores_the_unit
+test_mirror_unit_failing_verify_is_restored
+test_acl_dry_run_names_the_entries
+test_acl_apply_removes_the_named_entries
+test_acl_without_an_account_is_refused
+test_acl_bad_account_name_is_refused
+test_acl_with_nothing_to_remove_is_nothing_to_do
+test_acl_other_accounts_are_untouched
+test_mirror_template_is_the_documented_unit
+
+# ------------------------------------------------------------------
+# Summary
+# ------------------------------------------------------------------
+test_summary
+teardown_test_env

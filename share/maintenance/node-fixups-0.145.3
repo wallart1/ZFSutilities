@@ -1,0 +1,446 @@
+#!/usr/bin/bash
+# shellcheck disable=SC1090
+# node-fixups-0.145.3
+# Node tasks that follow the 0.145.3 deploy. Each one repairs state the
+# release changed or found, on whichever node holds it:
+#
+#   locks    Lock-holder processes left behind by the earlier two-node lock
+#            transport (a holder agent whose SSH session is gone, a feeder
+#            or SSH client whose job is gone), then the locks of dead
+#            holders (zfslockctl cleanup). A process whose job is alive is
+#            never touched.
+#   mirror   The optional pve-guest-config-mirror.service, when the unit
+#            installed on this node predates the one in the installation
+#            guide (it removed the mirrored files before it copied).
+#   log-acl  A named account's ACL entries on the log directory: the
+#            default entry (inherited by every new log, where it denies the
+#            account the file) and the entries already on the log files.
+#
+# Safety model:
+#   - Refused per item, with evidence (the run continues with the rest).
+#     Nothing ambiguous is ever guessed: a process is ended only when the
+#     job that started it is provably gone, a unit is rewritten only when
+#     its reader account and node can be read from the installed files, and
+#     a rewritten unit that fails its first run is restored.
+#   - A run without --dry-run shows the findings and asks before changing
+#     anything. --yes skips the question.
+#
+# Usage: sudo node-fixups-0.145.3 [--dry-run] [--yes] [--only <task>] [--acl-user <account>]
+#   --dry-run          Report the findings; change nothing
+#   --yes              Apply without the interactive confirmation
+#   --only <task>      Run one task: locks, mirror or log-acl
+#   --acl-user <acct>  The account the log-acl task is for
+#
+# share/ ships with every deployed version, so after the deploy this script
+# is at <deployed tree>/share/maintenance/node-fixups-0.145.3.
+
+set -euo pipefail
+
+_fix_tree=$(cd "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/../.." && pwd)
+# bashinit and find_zfsutility_script locate siblings from $mydir, which
+# for a share/ script is the tree's bin directory.
+# shellcheck disable=SC2034  # read by the sourced bashinit
+mydir="$_fix_tree/bin"
+source "$_fix_tree/bin/bashinit"
+bashinit
+
+source_helper rootcheck
+
+usage() {
+    log_msg "INFO: Usage: node-fixups-0.145.3 [--dry-run] [--yes] [--only <task>] [--acl-user <account>]"
+    log_msg "INFO:   --dry-run          Report the findings; change nothing"
+    log_msg "INFO:   --yes              Apply without the interactive confirmation"
+    log_msg "INFO:   --only <task>      Run one task: locks, mirror or log-acl"
+    log_msg "INFO:   --acl-user <acct>  The account the log-acl task is for"
+    exit "${1:-0}"
+}
+
+dry_run=false
+assume_yes=false
+only=""
+acl_user=""
+parse_cli_args() {
+    while (( $# )); do
+        case "$1" in
+            --dry-run)   dry_run=true ;;
+            --yes)       assume_yes=true ;;
+            --only)      only="${2:-}"; shift ;;
+            --acl-user)  acl_user="${2:-}"; shift ;;
+            -h|--help)   usage 0 ;;
+            *)
+                log_msg "FATAL: Unknown option: $1"
+                usage 1
+                ;;
+        esac
+        shift
+    done
+}
+
+parse_cli_args "$@"
+
+case "$only" in
+    ""|locks|mirror|log-acl) ;;
+    *)
+        log_msg "FATAL: Unknown task: $only (locks, mirror or log-acl)"
+        usage 1
+        ;;
+esac
+
+# Applying changes needs root. A dry run only reads, so any account may run it.
+if ! $dry_run && [[ "$(id -u)" -ne 0 && "${NODE_FIXUPS_SKIP_ROOT:-}" != "Y" ]]; then
+    log_msg "FATAL: Applying changes needs root (use sudo, or --dry-run)"
+    exit 1
+fi
+
+# -----------------------------------------------------------------------------
+# Settings
+# -----------------------------------------------------------------------------
+fix_unit_dir="${NODE_FIXUPS_UNIT_DIR:-/etc/systemd/system}"
+fix_unit="pve-guest-config-mirror"
+fix_log_dir="${ZFSUTILITIES_LOG_DIR:-/var/log/zfsutilities}"
+fix_lock_dir="${ZFSLOCK_DIR:-/run/lock/zfsutilities}"
+fix_zfslockctl="${NODE_FIXUPS_ZFSLOCKCTL:-}"
+fix_stop_tries="${NODE_FIXUPS_STOP_TRIES:-25}"        # x 0.2 s = 5 s, then SIGKILL
+fix_stop_interval="${NODE_FIXUPS_STOP_INTERVAL:-0.2}"
+
+# The service unit the installation guide documents (its guest-config
+# mirror setup block). <node> and <reader> are the guide's placeholders;
+# $$ is systemd's own escaping and stays as written.
+fix_exec_template="ExecStart=/bin/sh -c 'umask 027; src=/etc/pve/nodes/<node>/qemu-server; dst=/var/local/pve-guest-configs; stage=/var/local/pve-guest-configs.staging; mkdir -p \"\$\$dst\" \"\$\$stage\" && chown root:<reader> \"\$\$dst\" && chmod 750 \"\$\$dst\" && [ -d \"\$\$src\" ] && rm -f \"\$\$stage\"/*.conf && for f in \"\$\$src\"/*.conf; do [ -e \"\$\$f\" ] || continue; install -m 0640 -o root -g <reader> \"\$\$f\" \"\$\$stage/\" || exit 1; done && rm -f \"\$\$dst\"/*.conf && for f in \"\$\$stage\"/*.conf; do [ -e \"\$\$f\" ] || continue; mv \"\$\$f\" \"\$\$dst/\"; done'"
+
+# -----------------------------------------------------------------------------
+# Reporting
+# -----------------------------------------------------------------------------
+# _findings: what the run found and did or would do. _refusals and
+# _failures: items refused (before any change) and failed (during the
+# change); each line names the task, the item and the reason.
+declare -a _findings=() _refusals=() _failures=()
+
+_note()   { _findings+=("$*"); }
+_refuse() { _refusals+=("$*"); }
+_fail()   { _failures+=("$*"); }
+
+# True while <pid> names a live process. A zombie (ended, not yet reaped)
+# counts as gone: kill -0 alone would keep seeing it.
+_process_alive() {
+    local stat
+    kill -0 "$1" 2>/dev/null || return 1
+    stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+    [[ "${stat##*) }" != Z* ]]
+}
+
+# Stop <pid>, waiting a bounded time and escalating to SIGKILL past that.
+# Returns 0 once the process is gone.
+_stop_process() {
+    local pid="$1" tries=0
+    kill "$pid" 2>/dev/null || true
+    while _process_alive "$pid" && (( tries < fix_stop_tries )); do
+        sleep "$fix_stop_interval"
+        tries=$((tries + 1))
+    done
+    if _process_alive "$pid"; then
+        kill -KILL "$pid" 2>/dev/null || true
+        tries=0
+        while _process_alive "$pid" && (( tries < fix_stop_tries )); do
+            sleep "$fix_stop_interval"
+            tries=$((tries + 1))
+        done
+    fi
+    ! _process_alive "$pid"
+}
+
+# -----------------------------------------------------------------------------
+# Task: locks
+# -----------------------------------------------------------------------------
+# The processes the lock transport starts whose job is gone.
+declare -a _lock_pids=() _lock_why=()
+
+_locks_scan() {
+    local pid ppid args target
+    _lock_pids=()
+    _lock_why=()
+    while read -r pid ppid args; do
+        [[ -n "${pid:-}" ]] || continue
+        case "$args" in
+            # The SSH client that carries a forwarded lock is a background
+            # child of the job that took the lock.
+            ssh*\ *zfslockmanager-remote\ hold*)
+                if [[ "$ppid" == "1" ]]; then
+                    _lock_pids+=("$pid")
+                    _lock_why+=("SSH lock client whose job is gone")
+                fi
+                ;;
+            # The storage-side agent runs under the SSH session that took
+            # the lock. A session that is gone leaves it with no parent
+            # but init.
+            *zfslockmanager-remote\ hold*)
+                if [[ "$ppid" == "1" ]]; then
+                    _lock_pids+=("$pid")
+                    _lock_why+=("holder agent whose SSH session is gone")
+                else
+                    _note "locks: holder agent left alone (its SSH session is alive): PID $pid"
+                fi
+                ;;
+            # The feeder keeps a forwarded lock's session open and exits
+            # by itself when the job that opened it ends; --pid names it.
+            tail\ --pid=*\ -f\ /dev/null)
+                target="${args#tail --pid=}"
+                target="${target%% *}"
+                if ! _process_alive "$target"; then
+                    _lock_pids+=("$pid")
+                    _lock_why+=("lock feeder whose job, PID $target, is gone")
+                fi
+                ;;
+        esac
+    done < <(ps -eo pid=,ppid=,args=)
+}
+
+_locks_plan() {
+    local i
+    _locks_scan
+    for i in "${!_lock_pids[@]}"; do
+        _note "locks: would end PID ${_lock_pids[$i]} (${_lock_why[$i]})"
+    done
+    if ((${#_lock_pids[@]} == 0)); then
+        _note "locks: no leftover lock-holder process"
+    fi
+    if [[ -d "$fix_lock_dir" ]] && compgen -G "$fix_lock_dir/*.lock" >/dev/null; then
+        _note "locks: would remove the locks of dead holders (zfslockctl cleanup)"
+    else
+        _note "locks: no lock is held"
+    fi
+}
+
+# A leftover process, or a lock on disk (one of them may belong to a dead
+# holder), is a change to make.
+_locks_changes() {
+    ((${#_lock_pids[@]} > 0)) && return 0
+    [[ -d "$fix_lock_dir" ]] && compgen -G "$fix_lock_dir/*.lock" >/dev/null
+}
+
+_locks_apply() {
+    local i pid ctl
+    for i in "${!_lock_pids[@]}"; do
+        pid=${_lock_pids[$i]}
+        # Checked again at the moment of the change: the process may have
+        # ended, or its PID been reused, since the scan.
+        if _process_alive "$pid" && ! _stop_process "$pid"; then
+            _fail "locks: PID $pid (${_lock_why[$i]}) did not end"
+        fi
+        _note "locks: ended PID $pid (${_lock_why[$i]})"
+    done
+    if [[ -d "$fix_lock_dir" ]] && compgen -G "$fix_lock_dir/*.lock" >/dev/null; then
+        ctl="$fix_zfslockctl"
+        if [[ -z "$ctl" ]]; then
+            ctl=$(find_zfsutility_script zfslockctl) || ctl=""
+        fi
+        if [[ -z "$ctl" || ! -f "$ctl" ]]; then
+            _fail "locks: zfslockctl not found; the locks of dead holders stay"
+        elif ! "$ctl" cleanup; then
+            _fail "locks: zfslockctl cleanup failed; see the lines above"
+        fi
+    fi
+}
+
+# -----------------------------------------------------------------------------
+# Task: mirror
+# -----------------------------------------------------------------------------
+# Empty while the installed unit needs no change.
+fix_mirror_new_exec=""
+
+_mirror_plan() {
+    local svc="$fix_unit_dir/$fix_unit.service"
+    local path_unit="$fix_unit_dir/$fix_unit.path"
+    local exec_line="" node="" reader="" reader2="" want=""
+    fix_mirror_new_exec=""
+    if [[ ! -f "$svc" || ! -f "$path_unit" || ! -f "$fix_unit_dir/$fix_unit.timer" ]]; then
+        _note "mirror: the guest-config mirror is not installed here; nothing to do"
+        return 0
+    fi
+    exec_line=$(grep -m1 '^ExecStart=' "$svc" || true)
+    node=$(sed -n 's|^PathModified=/etc/pve/nodes/\(.*\)/qemu-server$|\1|p' "$path_unit" | head -1)
+    reader=""
+    reader2=""
+    [[ "$exec_line" =~ chown\ root:([A-Za-z0-9_.-]+)\  ]] && reader="${BASH_REMATCH[1]}"
+    [[ "$exec_line" =~ -g\ ([A-Za-z0-9_.-]+)\  ]] && reader2="${BASH_REMATCH[1]}"
+    if [[ -z "$exec_line" || -z "$node" || -z "$reader" || "$reader" != "$reader2" ]]; then
+        _refuse "mirror: $svc is not a unit this script can read with certainty (node, chown reader and -g reader must agree); update it by hand from the installation guide"
+        return 0
+    fi
+    want="${fix_exec_template//<node>/$node}"
+    want="${want//<reader>/$reader}"
+    if [[ "$exec_line" == "$want" ]]; then
+        _note "mirror: the installed unit already matches the installation guide; nothing to do"
+        return 0
+    fi
+    fix_mirror_new_exec="$want"
+    _note "mirror: would rewrite ExecStart in $svc (node $node, reader $reader); the installed line is:"
+    _note "mirror:   $exec_line"
+}
+
+_mirror_changes() { [[ -n "$fix_mirror_new_exec" ]]; }
+
+_mirror_apply() {
+    local svc="$fix_unit_dir/$fix_unit.service"
+    local backup result=""
+    backup="$svc.bak-$(date +%Y%m%d-%H%M%S)"
+    cp -p "$svc" "$backup" || { _fail "mirror: could not back up $svc; the unit is unchanged"; return 0; }
+    awk -v repl="$fix_mirror_new_exec" '/^ExecStart=/ { print repl; next } { print }' "$backup" > "$svc.node-fixups" \
+        && cat "$svc.node-fixups" > "$svc" && rm -f "$svc.node-fixups"
+    if ! systemd-analyze verify "$svc"; then
+        cp -p "$backup" "$svc"
+        _fail "mirror: the rewritten unit did not pass systemd-analyze verify; the previous unit is restored"
+        return 0
+    fi
+    if ! systemctl daemon-reload || ! systemctl start "$fix_unit.service"; then
+        result="not run"
+    else
+        result=$(systemctl show -p Result --value "$fix_unit.service") || result=""
+    fi
+    if [[ "$result" != "success" ]]; then
+        cp -p "$backup" "$svc"
+        systemctl daemon-reload
+        _fail "mirror: the rewritten unit failed its first run (Result=${result:-none}); the previous unit is restored"
+        return 0
+    fi
+    _note "mirror: unit updated and run; the previous unit is kept at $backup"
+}
+
+# -----------------------------------------------------------------------------
+# Task: log-acl
+# -----------------------------------------------------------------------------
+# Directories carrying the account's default entry, and files carrying its
+# access entry. An access entry on a directory is left alone: it grants
+# nothing beyond the directory's own permission bits.
+declare -a _acl_dirs=() _acl_files=()
+
+_log_acl_plan() {
+    local cur="" line=""
+    _acl_dirs=()
+    _acl_files=()
+    if [[ -z "$acl_user" ]]; then
+        _refuse "log-acl: no account given (--acl-user <account>); nothing was changed"
+        return 0
+    fi
+    if [[ ! "$acl_user" =~ ^[A-Za-z_][A-Za-z0-9_.-]*\$?$ ]]; then
+        _refuse "log-acl: '$acl_user' is not an account name; nothing was changed"
+        return 0
+    fi
+    if [[ ! -d "$fix_log_dir" ]]; then
+        _note "log-acl: there is no log directory here ($fix_log_dir); nothing to do"
+        return 0
+    fi
+    if ! command -v getfacl >/dev/null 2>&1 || ! command -v setfacl >/dev/null 2>&1; then
+        _refuse "log-acl: getfacl and setfacl are needed (package acl); nothing was changed"
+        return 0
+    fi
+    while IFS= read -r line; do
+        case "$line" in
+            "# file: "*) cur="/${line#\# file: }" ;;
+            "default:user:$acl_user:"*)
+                [[ -d "$cur" ]] && _acl_dirs+=("$cur")
+                ;;
+            "user:$acl_user:"*)
+                [[ -d "$cur" ]] || _acl_files+=("$cur")
+                ;;
+        esac
+    done < <(getfacl -R -p -- "$fix_log_dir")
+    for cur in "${_acl_dirs[@]}"; do
+        _note "log-acl: would remove the inherited (default) entry for $acl_user from $cur"
+    done
+    for cur in "${_acl_files[@]}"; do
+        _note "log-acl: would remove the entry for $acl_user from $cur"
+    done
+    if ((${#_acl_dirs[@]} == 0 && ${#_acl_files[@]} == 0)); then
+        _note "log-acl: $acl_user has no entry to remove under $fix_log_dir"
+    fi
+}
+
+_log_acl_changes() { ((${#_acl_dirs[@]} > 0 || ${#_acl_files[@]} > 0)); }
+
+_log_acl_apply() {
+    local cur
+    for cur in "${_acl_dirs[@]}"; do
+        setfacl -d -x "u:$acl_user" -- "$cur" || _fail "log-acl: could not remove the default entry from $cur"
+    done
+    for cur in "${_acl_files[@]}"; do
+        setfacl -x "u:$acl_user" -- "$cur" || _fail "log-acl: could not remove the entry from $cur"
+    done
+    if ((${#_acl_dirs[@]})); then
+        if ((${#_acl_dirs[@]} == 1)); then
+            _note "log-acl: default entry removed from 1 directory"
+        else
+            _note "log-acl: default entry removed from ${#_acl_dirs[@]} directories"
+        fi
+    fi
+    ((${#_acl_files[@]} == 0)) || _note "log-acl: entry removed from ${#_acl_files[@]} file(s)"
+}
+
+# -----------------------------------------------------------------------------
+# Main
+# -----------------------------------------------------------------------------
+# The function-name form of a task: log-acl -> log_acl.
+task_function() { printf '%s' "${1//-/_}"; }
+
+declare -a _run_tasks=()
+if [[ -z "$only" ]]; then
+    _run_tasks=(locks mirror log-acl)
+else
+    _run_tasks=("$only")
+fi
+
+declare -A _has_changes=()
+for task in "${_run_tasks[@]}"; do
+    "_$(task_function "$task")_plan"
+    "_$(task_function "$task")_changes" && _has_changes[$task]=true || _has_changes[$task]=false
+done
+
+_shown=${#_findings[@]}
+for line in "${_findings[@]}"; do log_msg "INFO: $line"; done
+for line in "${_refusals[@]}"; do log_msg "WARN: $line"; done
+
+if $dry_run; then
+    log_msg "INFO: Dry run: nothing was changed."
+    ((${#_refusals[@]} == 0)) && exit 0
+    exit 1
+fi
+
+changes=false
+for task in "${_run_tasks[@]}"; do
+    [[ "${_has_changes[$task]}" == "true" ]] && changes=true
+done
+if ! $changes; then
+    ((${#_refusals[@]} == 0)) && log_msg "INFO: Nothing to change."
+    ((${#_refusals[@]} == 0)) && exit 0
+    exit 1
+fi
+
+if ! $assume_yes; then
+    if [[ ! -t 0 ]]; then
+        log_msg "WARN: No terminal for the confirmation: run again with --yes, or with --dry-run."
+        exit 1
+    fi
+    printf 'Apply the changes listed above? [y/N] '
+    IFS= read -r reply || reply=""
+    [[ "${reply,,}" == "y" || "${reply,,}" == "yes" ]] || {
+        log_msg "INFO: Nothing was changed."
+        exit 0
+    }
+fi
+
+for task in "${_run_tasks[@]}"; do
+    [[ "${_has_changes[$task]}" == "true" ]] || continue
+    "_$(task_function "$task")_apply"
+done
+
+# The lines the apply steps added come after the ones already shown.
+if ((${#_findings[@]} > _shown)); then
+    for line in "${_findings[@]:_shown}"; do log_msg "INFO: $line"; done
+fi
+for line in "${_failures[@]}"; do log_msg "ERROR: $line"; done
+
+exit_status=0
+((${#_refusals[@]} == 0)) || exit_status=1
+((${#_failures[@]} == 0)) || exit_status=1
+((${#_refusals[@]} + ${#_failures[@]} == 0)) && log_msg "INFO: Done."
+exit "$exit_status"

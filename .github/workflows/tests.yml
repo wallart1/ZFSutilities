@@ -45,7 +45,8 @@ jobs:
               tests/integrated/itf tests/integrated/lib/*.sh \
               tests/integrated/journeys/*.journey \
               tests/integrated/journeys/survey-lib.sh \
-              $(find share/dev -maxdepth 1 -type f ! -name '*.py')
+              $(find share/dev -maxdepth 1 -type f ! -name '*.py') \
+              $(find share/maintenance -maxdepth 1 -type f)
 
   test:
     runs-on: ubuntu-latest
