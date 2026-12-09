@@ -171,14 +171,17 @@ class TestTerminatePid(unittest.TestCase):
 
         return pc.terminate_pid(process.pid, timeout=timeout, sleep_fn=collect)
 
+    # The process follows /dev/null: it blocks, writes nothing, and keeps no
+    # memory. A source that never ends (/dev/zero) has no line to end, so tail
+    # keeps everything it reads: about a gigabyte of memory a second.
     def test_a_process_that_ends_on_sigterm_is_gone(self):
-        process = self._spawn("exec tail -f /dev/zero")
+        process = self._spawn("exec tail -f /dev/null")
         time.sleep(0.2)
         self.assertTrue(self._terminate(process, timeout=5.0))
         self.assertEqual(process.returncode, -signal.SIGTERM)
 
     def test_a_process_ignoring_sigterm_is_killed_at_the_bound(self):
-        process = self._spawn("trap '' TERM; exec tail -f /dev/zero")
+        process = self._spawn("trap '' TERM; exec tail -f /dev/null")
         time.sleep(0.2)
         started = time.monotonic()
         self.assertTrue(self._terminate(process, timeout=0.2))

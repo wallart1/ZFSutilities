@@ -291,3 +291,39 @@ def _drain_dashboard_refresh_threads():
             thread.join(timeout=_REFRESH_JOIN_TIMEOUT)
         if dp is not None:
             _reset_dashboard_caches(dp)
+
+
+# --- Captured-output cap ------------------------------------------------------
+#
+# pytest attaches a test's captured stdout, stderr and log to each of its
+# reports, the passing ones included. Under pytest-xdist every report
+# crosses to the controller over execnet, which cannot carry a string of
+# 2 GiB or more: the worker dies with an internal error, the run ends red,
+# and the message of the test that failed is lost with it (the 0.145.3
+# release runs, 2026-12-09). A test that prints without end has to fail by
+# itself and stay readable, so only the first _CAPTURE_LIMIT characters of a
+# section travel; a last line says how many were left out.
+
+_CAPTURE_LIMIT = 1 << 20
+
+
+def cap_capture_section(text):
+    """Return *text* cut to _CAPTURE_LIMIT characters.
+
+    Text that fits is returned as it is. A longer text keeps its first
+    _CAPTURE_LIMIT characters and ends with a line that counts the rest.
+    """
+    if len(text) <= _CAPTURE_LIMIT:
+        return text
+    left_out = len(text) - _CAPTURE_LIMIT
+    return f"{text[:_CAPTURE_LIMIT]}\n[... {left_out} character(s) of output left out ...]"
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_logreport(report):
+    """Cut every captured-output section of *report* down to the limit.
+
+    tryfirst: this runs before pytest-xdist's own report hook, which is
+    the one that sends the report away.
+    """
+    report.sections = [(name, cap_capture_section(text)) for name, text in report.sections]
