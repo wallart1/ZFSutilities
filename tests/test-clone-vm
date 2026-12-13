@@ -164,7 +164,87 @@ test_clone_vm_cleanup_destroys_route_busy_failures_through_resolver() {
     fi
 }
 
+# Runs the whole storage-side heredoc under bash -s with a stale
+# @clone-to-<dst> snapshot on the source and a transfer_do that fails.
+# Expected: the stale snapshot is removed, the new one is taken, a failed
+# copy removes the snapshot and any partial destination, and the exit code is
+# 1 with a FATAL that names the zvol — the silent exit it replaces left the
+# snapshot behind.
+test_heredoc_failed_copy_cleans_up_and_explains() {
+    test_start "storage heredoc removes stale/own snapshot and partial copy when the copy fails"
+
+    local tmp_dir calls out rc
+    tmp_dir=$(mktemp -d)
+    calls="$tmp_dir/zfs-calls"
+    mkdir -p "$tmp_dir/bin"
+    : > "$calls"
+
+    cat > "$tmp_dir/bin/bashinit" << 'EOF'
+function bashinit { :; }
+function log_msg { echo "$*"; }
+function source_helper {
+    case "$1" in
+        transfer-lib.sh) eval 'transfer_do() { return 3; }' ;;
+    esac
+}
+EOF
+    cat > "$tmp_dir/bin/realpath" << EOF
+#!/usr/bin/bash
+if [[ "\$1" == "/usr/local/lib/zfsutilities/current/bin" ]]; then
+    echo "$tmp_dir/bin"
+else
+    command realpath "\$@"
+fi
+EOF
+    # zfs: the source zvol and a stale snapshot exist; the destination does not.
+    cat > "$tmp_dir/bin/zfs" << EOF
+#!/usr/bin/bash
+echo "\$*" >> "$calls"
+case "\$*" in
+    "list -H -t snapshot "*) exit 0 ;;
+    "list -H pool/proxmox/vm-1-disk-0") exit 0 ;;
+    "list -H "*) exit 1 ;;
+esac
+exit 0
+EOF
+    printf '#!/usr/bin/bash\nexit 0\n' > "$tmp_dir/bin/targetcli"
+    chmod +x "$tmp_dir/bin/realpath" "$tmp_dir/bin/zfs" "$tmp_dir/bin/targetcli"
+
+    out=$(PATH="$tmp_dir/bin:$PATH" bash -s tgt 1 2 5 pool 0 \
+        <<< "$(sed '$d' <<< "$heredoc")" 2>&1)
+    rc=$?
+    local zfs_calls
+    zfs_calls=$(cat "$calls")
+    rm -rf "$tmp_dir"
+
+    assert_rc 1 "$rc"
+    assert_contains "$out" "Removing stale snapshot"
+    assert_contains "$zfs_calls" "destroy pool/proxmox/vm-1-disk-0@clone-to-2"
+    assert_contains "$zfs_calls" "snapshot pool/proxmox/vm-1-disk-0@clone-to-2"
+    assert_contains "$zfs_calls" "destroy -r pool/proxmox/vm-2-disk-0"
+    assert_contains "$out" "FATAL: Clone of pool/proxmox/vm-1-disk-0 failed on"
+}
+
+test_clone_vm_failure_paths_release_locks() {
+    test_start "clone-vm releases both locks when the storage-host clone fails"
+    local body
+    body=$(awk '
+        /^    \) \|\| \{$/ { blk = ""; inblk = 1 }
+        inblk { blk = blk $0 "\n" }
+        inblk && /^    \}$/ { if (blk ~ /Failed to clone/) printf "%s", blk; inblk = 0 }
+    ' "$mydir/bin/clone-vm")
+    [[ -n "$body" ]] || { test_fail "failed-clone handler block not found"; return; }
+    if grep -q 'zfslock_release "\$lock_dst"' <<< "$body" \
+            && grep -q 'zfslock_release "\$lock_src"' <<< "$body"; then
+        test_pass
+    else
+        test_fail "failed-clone handler does not release lock_src and lock_dst"
+    fi
+}
+
 test_heredoc_avoids_bash_source_bootstrap
+test_heredoc_failed_copy_cleans_up_and_explains
+test_clone_vm_failure_paths_release_locks
 test_heredoc_uses_deployed_path_bootstrap
 test_heredoc_bootstrap_no_realpath_error
 test_clone_vm_sources_lock_manager

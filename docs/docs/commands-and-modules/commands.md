@@ -3395,6 +3395,8 @@ sudo archive-vm <vmid>
 | `archive_progress_mode`                    | Progress display mode for the engine: `tty`, `force`, or empty (off)     |
 | `ARCHIVE_PROGRESS_MODE`                    | Overrides display detection: `tty`, `force`, or `off` (default: auto)   |
 | `ARCHIVE_VM_TEST_NO_ROOT`                  | Test hook: skip root check when set                                      |
+| `ZFSU_LEFTOVER_WAIT` / `ZFSU_LEFTOVER_POLL` | Seconds to retry removing a busy leftover (default 30) / between tries (default 1) |
+| `ZFSU_REAP_GRACE`                          | Seconds between TERM and KILL when an interrupt stops the storage-host run (default 10) |
 
 **Called modules:**
 
@@ -3428,6 +3430,15 @@ sudo archive-vm <vmid>
    device-copied onto a thin archive zvol created at `volblocksize=1M` (sha256-verified);
    encrypted zvols use raw `zfs send -cw` received as-is, keeping their original
    `volblocksize`. Sidecars record the original `volblocksize` and the archive method.
+   A re-run removes an unverified leftover first; if the leftover is still open
+   (a just-interrupted copy can hold it for a moment) the removal retries for up to
+   30 seconds, then stops with the dataset, the host, and a pointer to
+   `zfs-diagnose-busy`. In two-node mode, Ctrl-C (or a dropped connection) stops
+   the storage-host copy too: the local script signals every process the run
+   started there, TERM first and KILL after 10 seconds, and warns if the storage
+   host cannot be reached.
+   The live progress line (bar, percent, ETA, rate) also shows in two-node mode: the
+   storage-host copy forces `pv` to draw, and the line updates in place on your terminal.
 5. Copy the Proxmox config into the archive.
 6. Verify archive integrity.
 7. Optionally remove the VM: per-disk `remove-vm-disk --from-archive` delegation with

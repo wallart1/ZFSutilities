@@ -1587,20 +1587,20 @@ class TestRunScrubProfile(unittest.TestCase):
                     {"tank": none, "data": finished},  # all done; tank was never started
                 ]
                 states_iter = iter(state_sequence)
-                calls = {"n": 0}
+                sleeps = {"n": 0}
 
-                def fake_states():
-                    calls["n"] += 1
-                    if calls["n"] == 2:
-                        # Another process (e.g. the GUI) drops "tank" from the queue.
+                def fake_sleep(_seconds):
+                    sleeps["n"] += 1
+                    if sleeps["n"] == 1:
+                        # Between ticks (outside the transaction lock), another
+                        # process (e.g. the GUI) drops "tank" from the queue.
                         external = sm.ScrubQueue()
                         external.remove_pools(["tank"])
-                    return next(states_iter)
 
                 with patch("profile_runner.get_all_pool_scrub_states") as mock_states:
-                    mock_states.side_effect = fake_states
+                    mock_states.side_effect = lambda: next(states_iter)
                     with patch.object(sm, "start_scrub", return_value=True) as mock_start:
-                        with patch("profile_runner.time.sleep"):
+                        with patch("profile_runner.time.sleep", side_effect=fake_sleep):
                             with capture_logs():
                                 rc = profile_runner.run_scrub_profile(profile, config, "/bin")
                 self.assertEqual(rc, 0)
@@ -1634,14 +1634,21 @@ class TestRunScrubProfile(unittest.TestCase):
             finally:
                 feature_config.SCRUB_STATE_PATH = orig_path
 
-    def test_timeout_with_paused_pools_warns_and_succeeds(self):
-        """Timing out with only paused pools left is WARN + rc=0.
+    def test_unowned_paused_scrubs_time_out_rc1(self):
+        """A paused bucket nobody owns still trips the idle timeout, rc=1.
 
-        Decided behavior (2026-10-04): the paused pools were never scrubbed,
-        but a stop-waiting timeout is not a failed run — only the queue
-        giving up on pools produces FATAL/rc=1. The WARN names the pools
-        that stay paused, and the idle clock only runs when no other
-        profile holds a lock (an empty lock dir here).
+        Decided behavior (2026-10-04, amended 2026-12-13): every pause the
+        real queue records is owned — another profile's scrub-pause window
+        or an operator pause (Pools tab, external zpool scrub -p) — and the
+        profile waits those out without limit; production 2026-12-13
+        showed the manager exiting ten minutes into an operator pause and
+        the Dashboard losing its task. Only the residual shape of a paused
+        entry nobody marks still spends the idle clock, and that exit is
+        now a failed run (rc=1), not a successful one: the manager stopped
+        with scrubs unmanaged, and history/notifications must not label it
+        "success". The real queue cannot hold this shape (its tick
+        migrates seeded non-user paused entries to pending), so the loop
+        is driven through a queue stand-in.
         """
         with tempfile.TemporaryDirectory() as tmpdir:
             orig_path = feature_config.SCRUB_STATE_PATH
@@ -1650,27 +1657,32 @@ class TestRunScrubProfile(unittest.TestCase):
             try:
                 profile = {"config": {"pools": ["tank"], "simultaneous": 1}}
                 config = {}
-                none = sm.ScrubInfo(state=sm.ScrubState.NONE)
-                scanning = sm.ScrubInfo(state=sm.ScrubState.SCANNING)
-                paused = sm.ScrubInfo(state=sm.ScrubState.PAUSED)
-                calls = {"n": 0}
 
-                def fake_states():
-                    calls["n"] += 1
-                    if calls["n"] == 1:
-                        return {"tank": none}
-                    if calls["n"] == 2:
-                        return {"tank": scanning}
-                    return {"tank": paused}
+                class UnownedPauseQueue:
+                    """Queue stand-in whose paused bucket nobody owns."""
 
-                with patch("profile_runner.get_all_pool_scrub_states") as mock_states:
-                    mock_states.side_effect = fake_states
-                    with patch.object(sm, "start_scrub", return_value=True):
-                        with patch("profile_runner.time.sleep"):
-                            with patch.object(profile_runner, "PROFILE_LOCK_DIR", lock_dir):
-                                with capture_logs() as logs:
-                                    rc = profile_runner.run_scrub_profile(profile, config, "/bin")
-                self.assertEqual(rc, 0)
+                    def __init__(self, target=None):
+                        self.pending = set()
+                        self.active = set()
+                        self.paused = {"tank"}
+                        self.paused_by_user = set()
+                        self.given_up = set()
+
+                    def add_pending(self, pools):
+                        pass
+
+                    def tick_locked(self, states_factory, timeout_s=5.0):
+                        return {}
+
+                    def summary(self):
+                        return {"pending": 0, "active": 0, "paused": 1, "finished": 0, "target": 1}
+
+                with patch.object(profile_runner, "ScrubQueue", UnownedPauseQueue):
+                    with patch("profile_runner.time.sleep"):
+                        with patch.object(profile_runner, "PROFILE_LOCK_DIR", lock_dir):
+                            with capture_logs() as logs:
+                                rc = profile_runner.run_scrub_profile(profile, config, "/bin")
+                self.assertEqual(rc, 1)
                 self.assertTrue(
                     any("WARN: Scrub profile timed out; still paused: tank" in msg for msg in logs)
                 )
@@ -1682,13 +1694,15 @@ class TestRunScrubProfile(unittest.TestCase):
                 feature_config.SCRUB_STATE_PATH = orig_path
 
     def test_paused_wait_deferred_while_other_profile_runs(self):
-        """A held profile lock defers the paused-only timeout.
+        """A held profile lock defers the paused-only wait; the handoff logs.
 
         The 06:00 backup pauses scrubs for its own step window and resumes
         them afterwards; while its profile lock is held the scrub profile
         must NOT spend its idle budget (production 2026-11-15: the WARN
-        fired mid-window). Once the lock is released the ordinary timeout
-        applies.
+        fired mid-window). Once the lock is released, a pause the queue
+        marks user-owned takes over the deferral and the new wait reason
+        is logged — the operator learns the profile is now waiting on
+        them (production 2026-12-13 shape).
         """
         import fcntl
         import json as json_mod
@@ -1713,6 +1727,7 @@ class TestRunScrubProfile(unittest.TestCase):
                 none = sm.ScrubInfo(state=sm.ScrubState.NONE)
                 scanning = sm.ScrubInfo(state=sm.ScrubState.SCANNING)
                 paused = sm.ScrubInfo(state=sm.ScrubState.PAUSED)
+                finished = sm.ScrubInfo(state=sm.ScrubState.FINISHED)
                 calls = {"n": 0}
 
                 def fake_states():
@@ -1721,6 +1736,11 @@ class TestRunScrubProfile(unittest.TestCase):
                         return {"tank": none}
                     if calls["n"] == 2:
                         return {"tank": scanning}
+                    if calls["n"] == 74:
+                        # The operator resumes the paused scrub.
+                        return {"tank": scanning}
+                    if calls["n"] >= 75:
+                        return {"tank": finished}
                     return {"tank": paused}
 
                 sleeps = {"n": 0}
@@ -1740,18 +1760,18 @@ class TestRunScrubProfile(unittest.TestCase):
                                 with capture_logs() as logs:
                                     rc = profile_runner.run_scrub_profile(profile, config, "/bin")
                 self.assertEqual(rc, 0)
-                self.assertTrue(
-                    any(
-                        "INFO: Waiting on paused scrubs; another profile running" in msg
-                        for msg in logs
-                    )
-                )
-                self.assertTrue(
-                    any("WARN: Scrub profile timed out; still paused: tank" in msg for msg in logs)
-                )
-                # The lock was held for 70 ticks — a counting loop would have
-                # bailed at 60. The WARN only exists because the deferral ran.
-                self.assertGreaterEqual(sleeps["n"], 70)
+                profile_waits = [msg for msg in logs if "another profile running" in msg]
+                user_waits = [msg for msg in logs if "Waiting on user-paused scrubs" in msg]
+                self.assertEqual(len(profile_waits), 1)
+                self.assertEqual(len(user_waits), 1)
+                # The lock handoff happened: the profile wait precedes the
+                # user wait in the log.
+                self.assertLess(logs.index(profile_waits[0]), logs.index(user_waits[0]))
+                self.assertFalse(any("WARN: Scrub profile timed out" in msg for msg in logs))
+                self.assertTrue(any("Scrub profile complete" in msg for msg in logs))
+                # The lock was held for 70 ticks — a counting loop would
+                # have bailed at 60 — and the run drained after the resume.
+                self.assertGreaterEqual(sleeps["n"], 74)
             finally:
                 if holder is not None:
                     try:
@@ -1759,6 +1779,64 @@ class TestRunScrubProfile(unittest.TestCase):
                     except OSError:
                         pass
                     os.close(holder)
+                feature_config.SCRUB_STATE_PATH = orig_path
+
+    def test_user_paused_scrubs_wait_not_timeout(self):
+        """An operator pause never spends the idle budget; the profile stays.
+
+        Production 2026-12-13: scrubs paused from the Pools tab (no profile
+        lock involved) tripped the ~ten-minute timeout, the profile exited,
+        and the Dashboard lost its Scrub Manager task mid-cycle. The queue
+        marks such pauses user-owned, so the profile must wait them out and
+        complete normally once the operator resumes and the scrubs finish.
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            orig_path = feature_config.SCRUB_STATE_PATH
+            feature_config.SCRUB_STATE_PATH = os.path.join(tmpdir, "scrub_state.json")
+            lock_dir = os.path.join(tmpdir, "profile_locks")
+            try:
+                profile = {"config": {"pools": ["tank"], "simultaneous": 1}}
+                config = {}
+                none = sm.ScrubInfo(state=sm.ScrubState.NONE)
+                scanning = sm.ScrubInfo(state=sm.ScrubState.SCANNING)
+                paused = sm.ScrubInfo(state=sm.ScrubState.PAUSED)
+                finished = sm.ScrubInfo(state=sm.ScrubState.FINISHED)
+                calls = {"n": 0}
+
+                def fake_states():
+                    calls["n"] += 1
+                    if calls["n"] == 1:
+                        return {"tank": none}
+                    if calls["n"] == 2:
+                        return {"tank": scanning}
+                    if calls["n"] == 83:
+                        # The operator resumes 80 paused ticks in — well
+                        # past the old 60-tick idle budget.
+                        return {"tank": scanning}
+                    if calls["n"] >= 84:
+                        return {"tank": finished}
+                    return {"tank": paused}
+
+                sleeps = {"n": 0}
+
+                def fake_sleep(_seconds):
+                    sleeps["n"] += 1
+
+                with patch("profile_runner.get_all_pool_scrub_states") as mock_states:
+                    mock_states.side_effect = fake_states
+                    with patch.object(sm, "start_scrub", return_value=True):
+                        with patch("profile_runner.time.sleep", side_effect=fake_sleep):
+                            with patch.object(profile_runner, "PROFILE_LOCK_DIR", lock_dir):
+                                with capture_logs() as logs:
+                                    rc = profile_runner.run_scrub_profile(profile, config, "/bin")
+                self.assertEqual(rc, 0)
+                waits = [msg for msg in logs if "Waiting on user-paused scrubs" in msg]
+                self.assertEqual(len(waits), 1)
+                self.assertFalse(any("WARN: Scrub profile timed out" in msg for msg in logs))
+                self.assertTrue(any("Scrub profile complete" in msg for msg in logs))
+                # The wait outlasted the old idle budget before the resume.
+                self.assertGreaterEqual(sleeps["n"], 83)
+            finally:
                 feature_config.SCRUB_STATE_PATH = orig_path
 
     def test_scrub_messages_written_once_to_session_log(self):

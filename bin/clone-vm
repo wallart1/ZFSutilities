@@ -266,13 +266,37 @@ if is_single_node; then
         fi
         lock_dst="$zfslock_id"
 
+        # A snapshot of this name with no destination zvol is the leftover of
+        # an earlier clone that failed mid-copy; it is only ever a send
+        # source, so it is removed rather than blocking `zfs snapshot`.
+        if zfs list -H -t snapshot "$snap" >/dev/null 2>&1; then
+            log_msg "INFO: Removing stale snapshot from an earlier failed clone: ${snap}"
+            if ! _stale_err=$(zfs destroy "$snap" 2>&1); then
+                zfslock_release "$lock_dst" || true
+                zfslock_release "$lock_src" || true
+                log_msg "FATAL: Could not remove stale snapshot ${snap}: ${_stale_err}"
+                exit 1
+            fi
+        fi
         zfs snapshot "$snap"
         # transfer_do routes the copy through the shared pacing seam, so
         # per-enclosure rate caps apply even though clone-vm prompts no
         # activity rate of its own; with no cap configured the pipeline is
         # byte-identical to the plain send/receive it replaces.
-        transfer_do "Clone copy of ${src_zvol}" "" \
-            "-o compression=lz4 -o refreservation=none" "N" "0" "$snap" "$dst_zvol"
+        if ! transfer_do "Clone copy of ${src_zvol}" "" \
+                "-o compression=lz4 -o refreservation=none" "N" "0" "$snap" "$dst_zvol"
+        then
+            # transfer_do logged the FATAL with the pipeline status. Remove
+            # this run's snapshot and any partial destination (the check
+            # above proved the destination did not exist), release the locks.
+            zfs destroy -r "$dst_zvol" >/dev/null 2>&1 || true
+            zfs destroy "$snap" >/dev/null 2>&1 || true
+            zfslock_release "$lock_dst" || true
+            zfslock_release "$lock_src" || true
+            log_msg "FATAL: Clone of ${src_zvol} failed on $(hostname -s);" \
+                "snapshot and partial copy removed; re-run clone-vm to retry"
+            exit 1
+        fi
         if ! _busy_err=$(zfs destroy "${dst_zvol}@clone-to-${dstvmid}" 2>&1); then
             source_helper zfs-diagnose-busy
             if busy_resolve_dataset_busy "${dst_zvol}@clone-to-${dstvmid}" \
@@ -472,13 +496,31 @@ _bs_listing=$(targetcli /backstores/block ls 2>/dev/null || true)
 ! grep -qF " ${dst_backstore} " <<< "$_bs_listing" \
     || { log_msg "FATAL: Backstore already exists: ${dst_backstore}"; exit 1; }
 
+# A snapshot of this name with no destination zvol (checked above) is the
+# leftover of an earlier clone that failed mid-copy; it is only ever a send
+# source, so it is removed rather than blocking `zfs snapshot`.
+if zfs list -H -t snapshot "$snap" >/dev/null 2>&1; then
+    log_msg "INFO: Removing stale snapshot from an earlier failed clone: ${snap}"
+    _stale_err=$(zfs destroy "$snap" 2>&1) \
+        || { log_msg "FATAL: Could not remove stale snapshot ${snap}: ${_stale_err}"; exit 1; }
+fi
+
 # Snapshot, send, receive
 zfs snapshot "$snap"
 # transfer_do routes the copy through the shared pacing seam (enclosure
 # caps apply; with no cap configured the pipeline is byte-identical to the
-# plain send/receive it replaces).
-transfer_do "Clone copy of ${src_zvol}" "" \
-    "-o compression=lz4 -o refreservation=none" "N" "0" "$snap" "$dst_zvol"
+# plain send/receive it replaces). On failure transfer_do has logged the
+# pipeline status; remove this run's snapshot and partial destination so a
+# re-run starts clean.
+if ! transfer_do "Clone copy of ${src_zvol}" "" \
+        "-o compression=lz4 -o refreservation=none" "N" "0" "$snap" "$dst_zvol"
+then
+    zfs destroy -r "$dst_zvol" >/dev/null 2>&1 || true
+    zfs destroy "$snap" >/dev/null 2>&1 || true
+    log_msg "FATAL: Clone of ${src_zvol} failed on $(hostname -s);" \
+        "snapshot and partial copy removed; re-run clone-vm to retry"
+    exit 1
+fi
 if ! _busy_err=$(zfs destroy "${dst_zvol}@clone-to-${dst_vmid}" 2>&1); then
     source_helper zfs-diagnose-busy
     if busy_resolve_dataset_busy "${dst_zvol}@clone-to-${dst_vmid}" \
@@ -540,7 +582,11 @@ targetcli "/iscsi/${target}/tpg1/luns" ls 2>/dev/null \
     || true
 SSHEOF
     ) || {
-        log_msg "FATAL: Failed to clone ${key}"
+        # The storage-host script logged the cause above (and removed its
+        # own snapshot and partial copy); free the advisory locks held here.
+        zfslock_release "$lock_dst" || true
+        zfslock_release "$lock_src" || true
+        log_msg "FATAL: Failed to clone ${key}; see the messages above for the cause on ${storage_host}"
         exit 1
     }
 

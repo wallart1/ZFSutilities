@@ -16,3 +16,43 @@
 - 2026-12-09: the dry run on the node, with the corrected task, names exactly the four devices above (two `itfvg`, two guest `pve`) as what the filter would hide, proposes admitting only the local NVMe partition, and passed its three LVM proofs. Not applied yet: the apply and the reboot that proves the boot path are the operator's. The entry stays until then.
 - 0.145.3 ships the repair: `node-fixups-0.145.3` (task `lvm-filter`, installation guide, "Node follow-up tasks after activating 0.145.3") builds the allow-list from the devices that back the active volumes of the root's group, proves it with LVM before the file is written (the filtered scan lists exactly those devices, the root's group stays whole, no duplicate-name warning remains), refreshes every initramfs image and reads its copy back, and restores the previous file when any step fails. The task refuses while a hidden group is active on the host, and on a node where the root's disk carries a name the kernel gives in the order it finds the disks (the storage node's boot disk is named that way, so the task will refuse there if that node's LVM sees another group); it has nothing to do on a node whose root filesystem is not on a logical volume. The entry stays here until the node has been checked after the run (the reboot that proves the boot path is the operator's).
 - Acceptable to leave in place: nothing fails today, and the warnings alone are not a reason to edit a boot-critical file by hand.
+
+## `test_disks_dialogs_realized` fails once under full-suite xdist load (dataset-list sizing in the private Xvfb)
+
+- Where: `tests/python/test_disks_dialogs_realized.py` → `disks_dialogs_realized_check.py`, `_check_real_migrate_dialog`. Seen 2026-12-09 in one full-suite run: the dataset list measured 75px of rows in 35px, then a `KeyError: 'dataset_rows'` hid the cause.
+- Passes alone (both tests, 4 seconds), so it is load-sensitive (a layout measured before the window settled), not a product failure.
+- Fix direction: make the check wait for the window to settle (an idle-drain loop, as the other realized checks do) before measuring, and report the measured values instead of raising `KeyError` when the outcome is incomplete.
+
+## `runlock-lib.sh`: ShellCheck SC2012 (info) on the orphan fence's run listing
+
+- Where: `tests/integrated/lib/runlock-lib.sh`, `itf_runlock_orphan_fence`: `ls -1d "$runs_dir"/run-* | sort -r` feeding the candidate loop. ShellCheck reports SC2012 (info level, "use find instead of ls"). Seen 2026-12-09; the warning-level gate passes.
+- Not a defect today: run directory names are generated (`run-<timestamp>-<name>`) and contain no unusual characters.
+- Fix direction: replace the `ls | sort -r` with a glob-sorted loop (the glob already expands in name order; iterate it in reverse) or `find -print0 | sort -zr`, and keep the newest-first order the fence relies on.
+
+## Raw `ssh root@host bash -s` payloads outside `on_storage` / `on_compute` are not stopped by an interrupt
+
+- Where: bin/ scripts that call `ssh … bash -s` directly (for example `remove-vm`, `attach-vm-disk`, `move-vm-disk`, `sever-vm-clone`, `repair-iscsi-luns`, `clone-vm`, `zfsclone-vm`, `rename-vm-disk`, and `run_on_storage` in `ensure-restored-vm-iscsi`). Seen 2026-12-09 while fixing the archive-vm interrupt.
+- Cause: a killed local ssh client leaves the remote payload running (no terminal to hang up). `on_storage` / `on_compute` now tag each run and stop its tree on the node when the local script is interrupted (`_node_ssh_payload`); these direct sites bypass that path.
+- Fix direction: route them through `_node_ssh_payload` (or `on_storage` / `on_compute`) one script at a time, keeping each script's tests' ssh stand-ins working.
+
+## `archive-vm` line 282: ShellCheck SC2295 (info)
+
+- Where: `bin/archive-vm`, `vol_tail="${vol_base#vm-${vmid}-disk-}"`. Info level; the warning-level gate passes.
+- Fix direction: quote the inner expansion: `${vol_base#vm-"${vmid}"-disk-}`.
+
+## `test_stale_cron_line_redirect_is_silenced` fails once under full-suite load (cron log not empty)
+
+- Where: `tests/python/test_profile_runner.py`, `test_stale_cron_line_redirect_is_silenced` (line ~3686). Seen 2026-12-09 in one full-suite run: the fenced cron log held a one-line message that named a library path under another checkout's `python/` directory instead of being empty.
+- Passes alone (all 152 tests in the file), so it is load- or environment-sensitive, not caused by the archive-vm changes of the same day.
+- Fix direction: find which module prints that path at import (likely a path-resolution warning that depends on the working directory or an inherited environment variable) and either silence it under the fence or make the test hermetic.
+
+## `j22` `survey_recipe_zfssend` fails when an earlier item leaves a `nextsnap_*` file
+
+- Where: `tests/integrated/journeys/survey-lib.sh`, `survey_recipe_zfssend`. Observed 2026-12-13 in `run-20261213-154233-j22-function-survey` (`items/cli-zfssend.log`): `cli-zfssendoffsite` ran three seconds earlier and left `/run/zfsutilities/nextsnap_zfssnapbuild_`; `zfssnapbuild` then prompted to reuse that prior snapshot name, consuming `survey_recipe_zfssend`'s single newline feed so `zfssend` hit EOF before copying.
+- Fix direction: clear `/run/zfsutilities/nextsnap_*` before invoking `./bin/zfssend` (matching `survey_recipe_zfsdailybackup`), and wire `_survey_busy_lock_refusal` into `survey_recipe_zfssend` for busy worlds where `zfssend` contends with the background backup on `$SURVEY_DS`.
+
+## `j22` CLI item loop drops the archived response profile (`IFS=$'\t'` collapses adjacent tabs)
+
+- Where: `tests/integrated/journeys/j22-function-survey.journey`, Stage I `while IFS=$'\t' read -r id kind _name _page profile`. Observed 2026-12-13 in `run-20261213-154233-j22-function-survey`: CLI rows in `survey-items.tsv` carry an empty `page` column (`id\tcli\tname\t\tprofile`), and bash treats tab as IFS whitespace and collapses consecutive tabs, shifting `profile` into `_page` and leaving `profile` empty for every CLI item.
+- Fix direction: parse `survey-items.tsv` lines without IFS whitespace collapsing (for example, `awk` or a non-whitespace delimiter / sentinel `-` for empty `page` in `sample.py`) and add a regression test in `tests/test-itf-survey-journey` proving CLI items receive their archived profile.
+

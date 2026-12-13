@@ -552,14 +552,95 @@ path_under_mount() {
     printf '%s/%s' "${mount%/}" "${suffix#/}"
 }
 
+# Stop everything a shipped payload left running on <host>. Every process
+# of a shipped run carries the run's ZFSU_RUN_ID in its environment (the
+# remote command sets it), so the whole tree is found by that tag — not by
+# name and not by session — and signalled: TERM first, KILL after the grace
+# (seconds; ZFSU_REAP_GRACE overrides the 10 s default). A killed local
+# ssh client does not stop its remote payload (there is no terminal to hang
+# up), so without this an interrupted run keeps copying and keeps its zvols
+# open. Prints the number of processes stopped. Usage:
+#   node_reap_remote_run <host> <run_id>
+node_reap_remote_run() {
+    local host="$1" run_id="$2" grace="${ZFSU_REAP_GRACE:-10}"
+    timeout $((grace + 30)) ssh -o BatchMode=yes -o ConnectTimeout=10 \
+        root@"$host" bash -s -- "$run_id" "$grace" << 'REAP'
+id="$1"; grace="$2"; pids=""; alive=""
+for d in /proc/[0-9]*; do
+    p="${d#/proc/}"
+    [[ "$p" == "$$" ]] && continue
+    if { tr '\0' '\n' < "$d/environ" | grep -qx "ZFSU_RUN_ID=$id"; } 2>/dev/null; then
+        pids="$pids $p"
+    fi
+done
+if [[ -z "$pids" ]]; then
+    echo 0
+    exit 0
+fi
+# shellcheck disable=SC2086  # word splitting of the pid list is intended
+kill -TERM $pids 2>/dev/null
+for ((n = 0; n < grace * 10; n++)); do
+    alive=""
+    for p in $pids; do
+        if [[ -d "/proc/$p" ]] && ! grep -q '^State:[[:space:]]*[ZX]' "/proc/$p/status" 2>/dev/null; then
+            alive="$alive $p"
+        fi
+    done
+    [[ -z "$alive" ]] && break
+    sleep 0.1
+done
+# shellcheck disable=SC2086
+[[ -n "$alive" ]] && kill -KILL $alive 2>/dev/null
+set -- $pids
+echo "$#"
+REAP
+}
+
+# EXIT-trap handler for a shipped run: when this shell dies (Ctrl-C, TERM,
+# HUP) while run <run_id> is still marked active, stop the run on <host>.
+# A normally finished run clears the mark, which makes this a no-op.
+_node_reap_if_active() {
+    local host="$1" run_id="$2" stopped
+    [[ "${_node_remote_run_active:-}" == "$run_id" ]] || return 0
+    _node_remote_run_active=""
+    if stopped=$(node_reap_remote_run "$host" "$run_id" 2>/dev/null); then
+        log_msg "WARN: Interrupted: stopped ${stopped} leftover process(es) on ${host}"
+    else
+        log_msg "WARN: Could not stop the interrupted run on ${host}"
+        log_msg "WARN:   Check ${host} for leftover dd and zfs processes"
+    fi
+}
+
+# Ship the payload file over `ssh bash -s` to <host>, tagged so an
+# interrupt can stop it there (see node_reap_remote_run). Positional
+# arguments after the file become the payload's "$@"; transfer_rate_limit
+# is forwarded. Returns the payload's exit status.
+# Usage: _node_ssh_payload <host> <payload_file> <args...>
+_node_ssh_payload() {
+    local host="$1" _nsp_file="$2" run_id rc=0
+    shift 2
+    run_id=$(cat /proc/sys/kernel/random/uuid 2>/dev/null) \
+        || run_id="$$-${RANDOM}-${SECONDS}"
+    _node_remote_run_active="$run_id"
+    if declare -f append_exit_trap >/dev/null 2>&1; then
+        append_exit_trap "_node_reap_if_active '$host' '$run_id'"
+    fi
+    ssh root@"$host" \
+        "ZFSU_RUN_ID='${run_id}' transfer_rate_limit='${transfer_rate_limit:-}' bash -s" "$@" \
+        < "$_nsp_file" || rc=$?
+    _node_remote_run_active=""
+    return "$rc"
+}
+
 # Run a payload (read from stdin, like an ssh here-doc) on the storage
 # host. When this shell already IS the storage host the payload runs
 # locally in a subshell — so its `set -e` dies with it and the caller's
 # shell functions (including test mocks) stay visible — with
 # ZFSUTILITIES_BIN_DIR pointing at the orchestrator's helper directory;
 # otherwise the payload ships over `ssh bash -s` with transfer_rate_limit
-# forwarded. Positional arguments after the function name become the
-# payload's "$@". Usage:
+# forwarded, and an interrupt of this shell stops it on the storage host
+# (_node_ssh_payload). Positional arguments after the function name become
+# the payload's "$@". Usage:
 #   on_storage <args...> << 'EOF' ... payload ... EOF
 on_storage() {
     local payload_tmp rc
@@ -579,9 +660,7 @@ on_storage() {
         )
         rc=$?
     else
-        ssh root@"$storage_host" \
-            "transfer_rate_limit='${transfer_rate_limit:-}' bash -s" "$@" \
-            < "$payload_tmp"
+        _node_ssh_payload "$storage_host" "$payload_tmp" "$@"
         rc=$?
     fi
     rm -f "$payload_tmp"
@@ -605,9 +684,7 @@ on_compute() {
         )
         rc=$?
     else
-        ssh root@"$compute_host" \
-            "transfer_rate_limit='${transfer_rate_limit:-}' bash -s" "$@" \
-            < "$payload_tmp"
+        _node_ssh_payload "$compute_host" "$payload_tmp" "$@"
         rc=$?
     fi
     rm -f "$payload_tmp"

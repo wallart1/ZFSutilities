@@ -798,9 +798,72 @@ PYEOF
             return 1
         fi
     done
+
+    # Core session logs + matching completed backup history: the Logs page's
+    # main list displays only core runner types (CLI items land in
+    # Miscellaneous), and the Dashboard Tasks table needs completed history
+    # entries so both single- and multi-select items meet real rows on arrival.
+    # Uses today's UTC date so neither log retention nor history pruning drops
+    # the files during the run; teardown sweeps the survey-named log files and
+    # removes /root/survey-state wholesale.
+    local ldir="$ITF_RUN_DIR/survey-state-logs"
+    local hfile="$ITF_RUN_DIR/survey-state-history.json"
+    rm -rf "$ldir"
+    mkdir -p "$ldir"
+    python3 - "$ldir" "$hfile" <<'PYEOF'
+import datetime as dt
+import json
+import os
+import sys
+
+ldir, hfile = sys.argv[1], sys.argv[2]
+now = dt.datetime.now(dt.timezone.utc)
+today = now.strftime("%Y-%m-%d")
+stamp = now.strftime("%Y-%m-%d %H:%M:%S")
+iso = now.isoformat()
+
+specs = [
+    ("00-00-01", "backup", "root-backup-survey"),
+    ("00-00-02", "retention", "root-retention-survey"),
+]
+history = []
+for time_part, run_type, name in specs:
+    fname = f"{today}_{time_part}_{run_type}_profile-{name}.log"
+    guest_path = f"/var/log/zfsutilities/sessions/{fname}"
+    with open(os.path.join(ldir, fname), "w", encoding="utf-8") as fh:
+        fh.write(f"{stamp} [survey]  INFO: Seeded {run_type} run for {name}\n")
+        fh.write("# END: rc=0, duration=1.0s\n")
+    history.append({
+        "timestamp": iso,
+        "type": run_type,
+        "name": name,
+        "duration": 1.0,
+        "result": "success",
+        "bytes_transferred": 0,
+        "log_file": guest_path,
+    })
+with open(hfile, "w", encoding="utf-8") as fh:
+    json.dump(history, fh, indent=2)
+PYEOF
+    itf_guest_exec "$guest_ip" 'mkdir -p /var/log/zfsutilities/sessions /root/survey-state' \
+        > /dev/null 2>&1
+    for f in "$ldir"/*.log; do
+        [[ -e "$f" ]] || continue
+        if ! itf_guest_put "$guest_ip" "$f" \
+                "/var/log/zfsutilities/sessions/$(basename "$f")" > /dev/null 2>&1; then
+            itf_step fail "survey session logs staged" \
+                "$(basename "$f") push failed"
+            return 1
+        fi
+    done
+    if ! itf_guest_put "$guest_ip" "$hfile" /root/survey-state/history.json \
+            > /dev/null 2>&1; then
+        itf_step fail "survey history staged" "history.json push failed"
+        return 1
+    fi
     itf_step pass "survey config rows staged" \
         "retention default+2 pools+<offsite>, send/receive+pull steps, offsite step, \
-4 inactive schedule profiles (schema v$cfgver, $(( SECONDS - start ))s)"
+4 inactive schedule profiles, 2 session logs + history (schema v$cfgver, $(( SECONDS - start ))s)"
     return 0
 }
 
@@ -979,9 +1042,11 @@ _survey_scratch_destroy() {
         # Busy-world receive tree (absent in other variants; harmless).
         zfs destroy -r "${SURVEY_DS2}-busy" 2>/dev/null || true
         rm -f "$SURVEY_STREAM" /root/survey-tree.tgz
-        # The survey-owned state dir (schedule profiles and any other
-        # runtime state written under the pinned ZFSUTILITIES_STATE_DIR).
+        # The survey-owned state dir (schedule profiles, history, and any other
+        # runtime state written under the pinned ZFSUTILITIES_STATE_DIR) plus
+        # survey-seeded or probe-ensured session logs.
         rm -rf /root/survey-state
+        rm -f /var/log/zfsutilities/sessions/*-survey*.log
     ' > "$ITF_RUN_DIR/survey-teardown.log" 2>&1 || true
 }
 
@@ -2658,7 +2723,7 @@ itf_survey_run_gui_items() {
         # shellcheck disable=SC2016  # the $ expansions run in the guest
         if itf_guest_exec "$guest_ip" '
             source /root/survey-env.sh
-            export SURVEY_DS SURVEY_RID
+            export SURVEY_DS SURVEY_DS2 SURVEY_RID
             # The GUI is a config-reading surface like every CLI recipe:
             # the pinned survey config (three registered test pools) is
             # what the managed-pool scope keys its rows on — the

@@ -1164,16 +1164,18 @@ def run_scrub_profile(profile, config, parent_dir, session_log_file=None):
     max_idle_ticks = 60  # ~10 minutes at 10s interval before giving up
     idle_ticks = 0
     last_summary = None
-    waiting_logged = False
+    wait_reason = None
     timed_out = False
 
     while True:
-        states = get_all_pool_scrub_states()
         # Long-lived queue instances reload+tick as one transaction (same as
         # the GUI Pools tab / Dashboard) so changes made by another process
         # are reflected instead of being overwritten by a stale in-memory
-        # copy, and this loop's own saves cannot overwrite them either.
-        queue.tick_locked(states)
+        # copy, and this loop's own saves cannot overwrite them either. The
+        # states are gathered inside the transaction: a contending ticker
+        # whose verified transitions hold the lock cannot leave this call
+        # reconciling against a pre-lock snapshot.
+        queue.tick_locked(get_all_pool_scrub_states)
         summary = queue.summary()
         if summary != last_summary:
             _scrub_log(
@@ -1185,16 +1187,31 @@ def run_scrub_profile(profile, config, parent_dir, session_log_file=None):
 
         if summary["active"] == 0 and summary["pending"] == 0:
             if summary["paused"] > 0:
-                # All remaining are paused. Another running profile (a
-                # backup's scrub-pause window, which pauses and later
-                # resumes scrubs itself) is an expected pause: keep
-                # waiting without spending the idle budget. Only an idle
-                # pause nobody owns trips the timeout.
+                # All remaining are paused, and every pause the queue
+                # records is owned: another running profile (a backup's
+                # scrub-pause window) resumes its own, and an operator
+                # pause (Pools tab Pause button, external `zpool scrub
+                # -p`) is resumed by the person who made it — production
+                # 2026-12-13: the manager exited ten minutes into an
+                # operator pause and the Dashboard lost its task. Keep
+                # waiting without spending the idle budget; only a paused
+                # entry nobody marks stays on the idle clock.
                 if _other_profile_locks_held():
+                    reason = "profile"
+                elif queue.paused_by_user:
+                    reason = "user"
+                else:
+                    reason = None
+                if reason is not None:
                     idle_ticks = 0
-                    if not waiting_logged:
-                        _scrub_log("INFO: Waiting on paused scrubs; another profile running")
-                        waiting_logged = True
+                    if wait_reason != reason:
+                        if reason == "profile":
+                            _scrub_log("INFO: Waiting on paused scrubs; another profile running")
+                        else:
+                            _scrub_log(
+                                "INFO: Waiting on user-paused scrubs; resume them from the Pools tab"
+                            )
+                        wait_reason = reason
                 else:
                     idle_ticks += 1
                     if idle_ticks >= max_idle_ticks:
@@ -1207,7 +1224,7 @@ def run_scrub_profile(profile, config, parent_dir, session_log_file=None):
                 break
         else:
             idle_ticks = 0
-            waiting_logged = False
+            wait_reason = None
 
         import time
 
@@ -1216,11 +1233,14 @@ def run_scrub_profile(profile, config, parent_dir, session_log_file=None):
     if queue.given_up:
         _scrub_log("FATAL: Scrub profile gave up on: " + ", ".join(sorted(queue.given_up)))
         return 1
-    if not timed_out:
-        # "Complete" only when the queue actually drained; after the timeout
-        # WARN the profile leaves with scrubs still paused, and a closing
-        # "complete" line would contradict it.
-        _scrub_log("INFO: Scrub profile complete")
+    if timed_out:
+        # The manager stopped waiting with scrubs still paused: the run
+        # ends failed, not successful — history and notifications must
+        # not label an abandoned queue "success" (production 2026-12-13
+        # recorded rc=0 for exactly this exit). No "complete" line: it
+        # would contradict the timeout WARN right above.
+        return 1
+    _scrub_log("INFO: Scrub profile complete")
     return 0
 
 

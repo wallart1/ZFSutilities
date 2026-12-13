@@ -564,15 +564,16 @@ deterministic snapshot sequence.
     guest refusing SSH for a short while, so the survey waits for the
     compute guest to answer again before the next item.
 
-    After the clock walk, the lived-in world also seeds **config rows**, so the
-    GUI pages and config-reading commands meet populated state instead of
-    cold-start emptiness. The pinned payload
-    config's `config_version` is read from the enumerated tree at stage
-    time, and the stage fails closed if the
-    tree's version cannot be read. The config seeding is deterministic in
-    the run's scratch names and sits deliberately outside the world digest
-    so archives recorded before the config
-    rows existed stay replayable.
+    After the clock walk, the lived-in world also seeds **config rows**,
+    core session logs, and matching completed backup history entries. GUI
+    pages and config-reading commands then meet populated state instead of
+    cold-start emptiness. The pinned payload config's `config_version` is
+    read from the enumerated tree at stage time, and the stage fails closed
+    if the tree's version cannot be read. The config seeding is
+    deterministic in the run's scratch names and sits deliberately outside
+    the world digest so archives recorded before the config rows existed
+    stay replayable. Teardown sweeps the survey-named session logs along
+    with the survey state directory.
 
     The lived-in world finally stages the **site-adapted daily-backup
     pair** (below): the realistic site whose orchestrator the
@@ -589,18 +590,37 @@ tree. Every recipe creates its own prey and converges it afterward, so
 random order cannot starve or poison a later item; the wrap-up reports the
 run's depth distribution alongside its verdicts.
 
-Random order gets the same guarantee on the GUI side, through
-**ensure-precondition**. When a row-needing widget interaction meets an
-empty store, the probe clicks the page's own Add control to create the
-row before running the interaction. The click is bounded (at most three
-creations per page per run), and any Add dialog is answered by the
-item's response profile like every other dialog. Only Retention ("Add
-Policy") and Check Against ("Add Row") own row-creating controls. Pages
-whose rows come from config or system state have no Add control, so an
-empty store there keeps the **blocked** verdict — that emptiness is the
-cold-start coverage the thin world exists to reach. A failed ensure (a
-declined dialog, an exhausted bound) also keeps the blocked verdict;
-ensure never converts a blocked item into a failed one.
+Random order gets the same guarantee on the GUI side through view
+targeting, bounded readiness waits, and **ensure-precondition**.
+
+- **Primary-view targeting.** Multi-table pages name their primary
+  selectable view in `gui_catalog.PRIMARY_VIEW_ATTRS` (Disks targets
+  Disk Inventory rather than Enclosures, Performance targets the Alignment
+  Blocksize scan rather than L2ARC/SLOG, and Check Against targets the
+  editable User entries table). Widget roles, button setup, and L3
+  composites all resolve through that mapping, falling back to the first
+  table on older trees.
+- **Bounded async readiness.** Pages that populate tables on worker
+  threads (Performance's Alignment view, Disk Inventory, Dashboard Tasks,
+  and Schedule) switch views when needed and wait within a finite timeout
+  (`SURVEY_READY_TIMEOUT`, default 30 s) for the refresh to finish before
+  the probe checks row counts.
+- **Per-item preconditions.** Before any row-needing widget interaction or
+  L3 composite runs, the probe checks that enough selectable rows exist
+  (one row for single-row roles, two for multi-select roles, excluding the
+  Dashboard's `"No tasks"` placeholder). When rows are missing, it creates
+  them through the page's own mechanism, bounded per page per run:
+  action-panel buttons (`Retention` "Add Policy" with an "Add Bucket"
+  fallback, `Check Against` "Add Row"), inline page "Add" buttons
+  (`Backup`, `Offsite`), or product state helpers (`Logs` session logs,
+  `Dashboard` history entries, `Schedule` profiles). Precondition dialogs
+  run under an `accept` responder so an item's own `cancel`, `decline`, or
+  `invalid` profile never aborts setup, and the probe removes any
+  probe-created log files on exit.
+
+If a precondition fails or reaches its creation cap, the item keeps the
+**blocked** verdict (including inside L3 composites); ensure never hides a
+block as a pass or converts it into a failure.
 
 The probe also records its **resource envelope**. The GUI runs in the
 probe's own process, so the probe samples its resident memory and open
@@ -985,9 +1005,13 @@ lanes share all of it while each lane's
 
 A second starter therefore waits (heartbeat every 30 s, up to
 `ITF_RUNLOCK_WAIT` seconds, default 7200; `ITF_RUNLOCK_WAIT=0` refuses
-immediately). Output streams and `itf status` 
+immediately). Output streams and `itf status`
 name the active holder — journey, pid, start time, and which repo tree
-holds the lock. The lock is held on an open file descriptor by the
+holds the lock. `itf status` also lists the runs waiting for it, oldest
+arrival first. The kernel decides who gets the lock when it frees, so
+the list shows who is waiting, not a promised order. A waiter that dies
+drops off the list on its own: an entry counts only while its process is
+alive. The lock is held on an open file descriptor by the
 run's own process, so any death (kill, crash, lost session) releases it
 instantly: there is no stale-lock state and no cleanup command. This
 lock is deliberately not ZFSutilities's dataset lock manager — that one

@@ -493,6 +493,136 @@ test_status_shows_run_lock_section() {
     assert_contains "$run_out" "status-holder-run"
 }
 
+# _runlock_wait_bg <lock> <desc> <wait> — a background starter that blocks
+# on a held lock (registers as a waiter); echoes its pid.
+_runlock_wait_bg() {
+    local lock="$1" desc="$2" wait="$3"
+    ITF_RUN_LOCK="$lock" ITF_RUNLOCK_WAIT="$wait" ITF_RUNLOCK_HEARTBEAT=1 bash -c '
+        source "$(dirname "$1")/lib/runlock-lib.sh"
+        itf_runlock_acquire "$2" && echo acquired
+    ' _ "$ITF_DRIVER" "$desc" > "$tmp_dir/rl-waiter-$$-$RANDOM.log" 2>&1 &
+    echo $!
+}
+
+# _runlock_wait_waiters <lock> <count> — poll the registry until <count>
+# live waiters are listed (bounded; readiness, not timing).
+_runlock_wait_waiters() {
+    local lock="$1" want="$2" _ n
+    for _ in $(seq 1 40); do
+        n="$(ITF_RUN_LOCK="$lock" bash -c '
+            source "$(dirname "$1")/lib/runlock-lib.sh"
+            itf_runlock_waiters | grep -c .' _ "$ITF_DRIVER" 2>/dev/null)" || n=0
+        [[ "$n" == "$want" ]] && return 0
+        sleep 0.2
+    done
+    return 1
+}
+
+test_status_lists_lock_waiters() {
+    test_start "itf status names the lock holder and every waiting run"
+    local lk="$tmp_dir/rl-waiters.lock"
+    local hpid w1 w2
+    hpid=$(_runlock_hold_bg "$lk" "journey run waiters-holder" 60)
+    if ! _runlock_wait_recorded "$lk" "waiters-holder"; then
+        kill "$hpid" 2>/dev/null; wait "$hpid" 2>/dev/null
+        test_fail "holder never recorded itself"
+        return
+    fi
+    w1=$(_runlock_wait_bg "$lk" "journey run first-waiter" 60)
+    sleep 1.1   # distinct arrival seconds → deterministic listing order
+    w2=$(_runlock_wait_bg "$lk" "journey run second-waiter" 60)
+    if ! _runlock_wait_waiters "$lk" 2; then
+        kill "$w1" "$w2" "$hpid" 2>/dev/null; wait 2>/dev/null
+        test_fail "waiters never registered"
+        return
+    fi
+    run_out=""
+    run_rc=0
+    run_out=$(ITF_RUN_LOCK="$lk" ITF_SITE_CONFIG="$tmp_dir/site.conf" \
+        bash "$ITF_DRIVER" status 2>"$tmp_dir/run.err") || run_rc=$?
+    kill "$w1" "$w2" "$hpid" 2>/dev/null; wait "$w1" "$w2" "$hpid" 2>/dev/null
+    assert_rc 0 "$run_rc"
+    assert_contains "$run_out" "waiters-holder"
+    assert_contains "$run_out" "waiting (2"
+    assert_contains "$run_out" "first-waiter"
+    assert_contains "$run_out" "second-waiter"
+    local first_line second_line
+    first_line=$(grep -n "first-waiter" <<< "$run_out" | head -1 | cut -d: -f1)
+    second_line=$(grep -n "second-waiter" <<< "$run_out" | head -1 | cut -d: -f1)
+    if [[ -z "$first_line" || -z "$second_line" ]] || (( first_line > second_line )); then
+        test_fail "waiters not listed by arrival: $run_out"
+    fi
+}
+
+test_status_waiters_none_when_nobody_waits() {
+    test_start "itf status reports no waiters when none are registered"
+    run_itf status
+    assert_rc 0 "$run_rc"
+    assert_contains "$run_out" "waiting: none"
+}
+
+test_runlock_waiter_entry_removed_on_giveup_and_acquire() {
+    test_start "a waiter's registry entry is removed on give-up and on acquire"
+    local lk="$tmp_dir/rl-wclean.lock"
+    local hpid out
+    hpid=$(_runlock_hold_bg "$lk" "holder-run" 30)
+    if ! _runlock_wait_recorded "$lk" "holder-run"; then
+        kill "$hpid" 2>/dev/null; wait "$hpid" 2>/dev/null
+        test_fail "holder never recorded itself"
+        return
+    fi
+    # Give-up path: waits 2s then refuses.
+    ITF_RUN_LOCK="$lk" ITF_RUNLOCK_WAIT=2 ITF_RUNLOCK_HEARTBEAT=1 bash -c '
+        source "$(dirname "$1")/lib/runlock-lib.sh"
+        itf_runlock_acquire "giveup-run"' _ "$ITF_DRIVER" >/dev/null 2>&1 || true
+    # Acquire path: the holder is stopped while a waiter is blocked.
+    local w
+    w=$(_runlock_wait_bg "$lk" "acquire-run" 60)
+    if ! _runlock_wait_waiters "$lk" 1; then
+        kill "$w" "$hpid" 2>/dev/null; wait 2>/dev/null
+        test_fail "waiter never registered"
+        return
+    fi
+    # The holder's sleep child inherits the lock fd: stop it with the shell.
+    pkill -P "$hpid" 2>/dev/null; kill "$hpid" 2>/dev/null; wait "$hpid" 2>/dev/null
+    # The waiter was started inside $(...), so it is not our child:
+    # poll (bounded) until its entry is gone.
+    local _
+    for _ in $(seq 1 40); do
+        out="$(ls -A "$lk.waiters" 2>/dev/null)"
+        [[ -z "$out" ]] && break
+        sleep 0.2
+    done
+    kill "$w" 2>/dev/null
+    if [[ -n "$out" ]]; then
+        test_fail "waiter entries left behind: $out"
+        return
+    fi
+    test_pass
+}
+
+test_runlock_waiters_ignore_dead_and_recycled_pids() {
+    test_start "dead and recycled-pid waiter entries are not listed"
+    local lk="$tmp_dir/rl-wstale.lock"
+    mkdir -p "$lk.waiters"
+    # Dead pid: a reaped child.
+    sleep 0 & local dead=$!
+    wait "$dead" 2>/dev/null
+    printf '1|1|dead-run | pid %s | queued x | repo\n' "$dead" > "$lk.waiters/$dead"
+    # Live pid with mismatched start ticks (recycled pid).
+    printf '2|999999999999|recycled-run | pid %s | queued x | repo\n' "$$" \
+        > "$lk.waiters/$$"
+    local out
+    out="$(ITF_RUN_LOCK="$lk" bash -c '
+        source "$(dirname "$1")/lib/runlock-lib.sh"
+        itf_runlock_waiters' _ "$ITF_DRIVER" 2>&1)"
+    if [[ -n "$out" ]]; then
+        test_fail "stale entries listed: $out"
+        return
+    fi
+    test_pass
+}
+
 # ------------------------------------------------------------------------------
 # Acquire-time orphan fence: interrupted runs' guests outlive the lock
 # ------------------------------------------------------------------------------
@@ -1466,6 +1596,10 @@ test_runlock_second_acquire_refuses_naming_holder
 test_runlock_wait_budget_times_out_with_heartbeat
 test_journey_run_blocked_while_lock_held
 test_status_shows_run_lock_section
+test_status_lists_lock_waiters
+test_status_waiters_none_when_nobody_waits
+test_runlock_waiter_entry_removed_on_giveup_and_acquire
+test_runlock_waiters_ignore_dead_and_recycled_pids
 test_orphan_fence_refuses_naming_leftover_and_both_recoveries
 test_orphan_fence_passes_when_leftover_no_longer_exists
 test_orphan_fence_name_match_still_refuses

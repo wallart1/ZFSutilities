@@ -414,8 +414,11 @@ function transfer_do {
     # (for example, test mocks that auto-answer prompts) cannot corrupt the
     # option parsing. Briefly disable globbing and then restore the prior
     # shell option state.
+    # `shopt -p` returns 1 whenever any listed option is off (the normal
+    # state), so the capture needs `|| true`: without it a caller running
+    # under `set -e` exits here silently, before any FATAL line is logged.
     local _save_glob
-    _save_glob=$(shopt -p nullglob extglob failglob)
+    _save_glob=$(shopt -p nullglob extglob failglob || true)
     local _noglob_was_set=0
     [[ "$-" == *f* ]] && _noglob_was_set=1
     set -f

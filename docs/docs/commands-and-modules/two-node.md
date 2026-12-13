@@ -323,9 +323,14 @@ sudo clone-vm <src_vmid> <dst_vmid> <new_name>
     - Acquire a write lock on the source zvol and the destination zvol.
       These locks are visible in the Dashboard **Active Locks** list and are
       released when the disk finishes cloning.
+    - Remove a stale `@clone-to-<dst>` snapshot on the source, if an earlier
+      failed clone left one (the destination zvol is known not to exist).
     - Snapshot the source zvol as `@clone-to-<dst>`.
     - Copy to a new destination zvol via `transfer_do` (`zfs send | zfs
-      receive`, paced when an enclosure cap applies).
+      receive`, paced when an enclosure cap applies). If the copy fails,
+      the snapshot and any partial destination zvol are removed, the disk's
+      locks are released and the command stops with a message naming the
+      zvol and the host.
     - Destroy the source and destination clone snapshots.
     - In two-node mode, create an iSCSI backstore and LUN on the storage host.
     - Add the new backstore to `expected-backstores.txt`.

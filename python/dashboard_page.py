@@ -2630,12 +2630,16 @@ def _collect_running_tasks(app):
     if queue:
         from scrub_manager import ScrubState, get_all_pool_scrub_states
 
-        scrub_states = get_all_pool_scrub_states()
         # Pick up queue changes made by other processes (e.g., a headless
         # scrub profile) and reconcile against the FULL live zpool
         # status as ONE transaction, so a concurrent writer's state change
-        # cannot be overwritten.
-        queue.tick_locked(scrub_states)
+        # cannot be overwritten; the states are gathered inside the
+        # transaction so a contending ticker's writes cannot leave this
+        # call reconciling against a pre-lock snapshot. A contended
+        # (skipped) cycle still renders rows from a plain gather.
+        scrub_states = queue.tick_locked(get_all_pool_scrub_states)
+        if not isinstance(scrub_states, dict):
+            scrub_states = get_all_pool_scrub_states()
         # Managed pools only: reconcile against the full live states above,
         # but display rows solely for registered, online pools.
         managed_scrubs = set(get_managed_pool_names(app.config, scrub_states.keys()))

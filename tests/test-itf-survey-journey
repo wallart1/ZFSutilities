@@ -716,14 +716,18 @@ last=$ep" ;;
     assert_contains "$out" "tokens-rendered"
     assert_contains "$out" "env-extended"
     # Phase 3 adds the config-rows stage after the walk: the enriched
-    # pinned config overwrite plus the four schedule profiles.  The
-    # site-pair tail pushes the realistic site's orchestrator trio.
+    # pinned config overwrite, four schedule profiles, two seeded core
+    # session logs, and history.json.  The site-pair tail pushes the
+    # realistic site's orchestrator trio.
     assert_contains "$out" "pass:survey config rows staged"
     assert_contains "$out" "pass:survey site pair staged"
     assert_contains "$out" \
         "puts=survey-env.sh;survey-config.json;survey-world-ladder.tsv;world-stage.sh;\
 survey-env.sh;survey-config.json;root-backup-survey.json;root-offsite-survey.json;\
-root-retention-survey.json;root-scrub-survey.json;zfsdailybackup;rsync-dailybackup;bashinit;"
+root-retention-survey.json;root-scrub-survey.json;"
+    assert_contains "$out" "_backup_profile-root-backup-survey.log;"
+    assert_contains "$out" "_retention_profile-root-retention-survey.log;"
+    assert_contains "$out" "history.json;zfsdailybackup;rsync-dailybackup;bashinit;"
     test_pass
 }
 
@@ -1061,6 +1065,7 @@ test_config_rows_seeded() {
     assert_contains "$out" \
         "puts=survey-config.json;root-backup-survey.json;root-offsite-survey.json;\
 root-retention-survey.json;root-scrub-survey.json;"
+    assert_contains "$out" "history.json;"
     python3 - "$run" "$repo_ver" <<'PYEOF' \
         || { test_fail "config/profile JSON assertions failed"; return; }
 import json
@@ -1111,6 +1116,20 @@ retention = json.load(open(os.path.join(pdir, "root-retention-survey.json")))
 assert retention["config"]["prune_pools"] == ["zfstest1"]
 scrub = json.load(open(os.path.join(pdir, "root-scrub-survey.json")))
 assert scrub["config"]["pools"] == ["zfstest2"]
+
+ldir = f"{run}/survey-state-logs"
+logs = sorted(os.listdir(ldir))
+assert len(logs) == 2, logs
+assert any("_backup_profile-root-backup-survey.log" in f for f in logs), logs
+assert any("_retention_profile-root-retention-survey.log" in f for f in logs), logs
+for f in logs:
+    text = open(os.path.join(ldir, f)).read()
+    assert "# END: rc=0, duration=1.0s" in text, f
+
+history = json.load(open(f"{run}/survey-state-history.json"))
+assert len(history) == 2, history
+assert {e["type"] for e in history} == {"backup", "retention"}
+assert all(e["log_file"].startswith("/var/log/zfsutilities/sessions/") for e in history)
 PYEOF
     test_pass
 }
@@ -1473,6 +1492,7 @@ test_wrap_depth_distribution() {
         echo "teardown-recv=$(printf "%s" "$TEARDOWN" | grep -cF "zfs destroy -r \
 \"\${SURVEY_DS2}-recv\"")"
         echo "teardown-state=$(printf "%s" "$TEARDOWN" | grep -c "rm -rf /root/survey-state")"
+        echo "teardown-logs=$(printf "%s" "$TEARDOWN" | grep -c "sessions/\*-survey\*.log")"
         echo "residue-vm=$(printf "%s" "$RESIDUE" | grep -c "9101")"
     ')"
     assert_contains "$out" "rc=0"
@@ -1482,6 +1502,7 @@ test_wrap_depth_distribution() {
     assert_contains "$out" "vmd=10.9.9.9:"
     assert_contains "$out" "teardown-recv=1"
     assert_contains "$out" "teardown-state=1"
+    assert_contains "$out" "teardown-logs=1"
     assert_contains "$out" "residue-vm=1"
     test_pass
 }

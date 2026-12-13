@@ -888,14 +888,19 @@ def refresh_scrub_table(app):
     (managed) pools — the registry table above is the only surface where
     unregistered pools appear.
     """
-    states = get_all_pool_scrub_states()
     queue = app.scrub_queue
 
     # Pick up queue changes made by other processes (e.g., a headless scrub
     # profile) and reconcile against the FULL live states as ONE
     # transaction, so a concurrent writer's state change cannot be
-    # overwritten; the display is filtered to managed pools below.
-    queue.tick_locked(states)
+    # overwritten; the states are gathered inside the transaction so a
+    # contending ticker's writes cannot leave this refresh reconciling
+    # against a pre-lock snapshot. The display is filtered to managed
+    # pools below; a contended (skipped) cycle still renders the table
+    # from a plain gather.
+    states = queue.tick_locked(get_all_pool_scrub_states)
+    if not isinstance(states, dict):
+        states = get_all_pool_scrub_states()
     managed = set(get_managed_pool_names(app.config, states.keys()))
 
     # Build new data map

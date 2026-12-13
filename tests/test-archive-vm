@@ -2381,6 +2381,40 @@ n"
     test_pass
 }
 
+test_progress_two_node_tty_becomes_forced() {
+    reset_mocks
+    test_start "Progress: two-node payload forces pv when the operator's mode is tty"
+
+    local vmid="285"
+    local pve_dir="$_mock_zfs_state_dir/pve65"
+    local archive="$_mock_zfs_state_dir/archive65"
+    local mount="$_mock_zfs_state_dir/mount65"
+    mkdir -p "$pve_dir"
+    setup_pve_config "$pve_dir" "$vmid" "two-node"
+    _mock_zvols_list="threeamigos/proxmox/vm-${vmid}-disk-0"
+    _mock_read_response="${archive}
+
+y
+n"
+
+    local out rc
+    out=$(ARCHIVE_PROGRESS_MODE="tty" run_archive two-node-local existing \
+        "$pve_dir" "$archive" "$mount" "$vmid")
+    rc=$?
+
+    if [[ $rc -ne 0 ]]; then
+        test_fail "Unexpected exit code $rc; output:\n$out"
+        return
+    fi
+    # The payload's stderr is a pipe on the storage host; pv needs -f there.
+    if ! printf '%s\n' "$out" | grep -q '^PV:-fpterb'; then
+        test_fail "pv not forced for a tty-mode operator; output:\n$out"
+        return
+    fi
+
+    test_pass
+}
+
 test_progress_two_node_local_carries_mode() {
     reset_mocks
     test_start "Progress: two-node local payload receives the display mode"
@@ -3260,6 +3294,7 @@ test_progress_forced_raw_send
 test_rate_limit_paces_raw_send
 test_progress_forced_paced_raw_send
 test_progress_two_node_local_carries_mode
+test_progress_two_node_tty_becomes_forced
 test_progress_two_node_ssh_threads_mode
 test_rate_limit_paces_copy_path
 test_rate_case_change_is_not_a_save

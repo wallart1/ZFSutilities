@@ -471,11 +471,72 @@ class TestScrubQueue(unittest.TestCase):
         lock_fd = os.open(file_locking.SCRUB_STATE_LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o644)
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
-            # Contended: skips the cycle and returns cleanly.
-            q.tick_locked({"tank": sm.ScrubInfo(state=sm.ScrubState.SCANNING)}, timeout_s=0.2)
+            # Contended: skips the cycle, gathers nothing, returns None.
+            gathered = {"n": 0}
+
+            def factory():
+                gathered["n"] += 1
+                return {"tank": sm.ScrubInfo(state=sm.ScrubState.SCANNING)}
+
+            result = q.tick_locked(factory, timeout_s=0.2)
+            self.assertIsNone(result)
+            self.assertEqual(gathered["n"], 0)
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
-            # Uncontended now: the same call reconciles.
-            q.tick_locked({"tank": sm.ScrubInfo(state=sm.ScrubState.SCANNING)})
+            # Uncontended now: the same call reconciles and returns the
+            # states it ticked with.
+            states = {"tank": sm.ScrubInfo(state=sm.ScrubState.SCANNING)}
+            result = q.tick_locked(lambda: states)
+            self.assertIs(result, states)
+            self.assertIn("tank", q.active)
+        finally:
+            os.close(lock_fd)
+
+    def test_tick_locked_gathers_states_under_the_lock(self):
+        """The states factory runs only after the transaction lock is granted.
+
+        A contending ticker can hold the scrub-state lock for minutes
+        (verified scrub transitions run inside it). A tick that gathered
+        pool states before waiting on the lock reconciled against a
+        pre-lock snapshot and could record transitions the queue had
+        already superseded (production 2026-12-13: a pool the queue had
+        just resumed showed as paused). The factory form makes the gather
+        part of the transaction.
+        """
+        import fcntl
+        import threading
+
+        q = sm.ScrubQueue(target=1)
+        q.pending.add("tank")
+        q._save()
+
+        lock_fd = os.open(file_locking.SCRUB_STATE_LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+
+            factory_called = threading.Event()
+            tick_done = threading.Event()
+            result_box = {}
+
+            def factory():
+                factory_called.set()
+                return {"tank": sm.ScrubInfo(state=sm.ScrubState.SCANNING)}
+
+            def run_tick():
+                result_box["result"] = q.tick_locked(factory, timeout_s=10.0)
+                tick_done.set()
+
+            thread = threading.Thread(target=run_tick, daemon=True)
+            thread.start()
+            # While the lock is held the tick must block without gathering.
+            # Bounded so the test fails rather than hangs on a regression.
+            self.assertFalse(factory_called.wait(0.5))
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            # Once the lock is granted the gather runs, the tick reconciles,
+            # and the states it used come back to the caller.
+            self.assertTrue(factory_called.wait(5.0))
+            self.assertTrue(tick_done.wait(5.0))
+            thread.join(5.0)
+            self.assertIn("tank", result_box["result"])
             self.assertIn("tank", q.active)
         finally:
             os.close(lock_fd)
