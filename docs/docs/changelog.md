@@ -1,5 +1,124 @@
 # Changelog
 
+## 0.146.0
+
+*Released 2026-12-13*
+
+### Added
+
+- **Mount volume snapshots safely on the Datasets page.** A volume
+  snapshot can now be mounted read-only through its own snapshot device
+  (`/dev/zvol/<volume>@<snapshot>`). `python/zvol_snapshot_devices.py`
+  sets `snapdev=visible` only while a snapshot of that volume is
+  loop-attached, records the volume's own setting to
+  `snapshot_device_exposures.json` before changing anything, restores
+  the setting when the last snapshot detaches, and reconciles leftovers
+  from a crashed session on the next GUI start. Delete and rollback
+  refuse any volume snapshot that is still attached.
+- **Live-VM disk protection and mount diagnostics.** Clicking **Mount**
+  on the live disk of a running VM refuses to attach the live volume
+  and offers to mount its newest snapshot — or take one and mount it —
+  instead. `python/mount_diagnostics.py` mounts journaled filesystems
+  without replaying their journals (`noload` for ext3/ext4, `norecovery`
+  for xfs/f2fs), explains non-filesystem signatures (swap, LVM, LUKS,
+  RAID, ZFS members), explains kernel mount refusals, and reviews kernel
+  errors logged during a loop attach (`journalctl -k`, bounded by a
+  15-second timeout).
+- **Rewrite Data hand-off to Migrate.** When `zfs rewrite` cannot run
+  (a volume, OpenZFS older than 2.3.4, or a pool without
+  `physical_rewrite`), Rewrite Data hands the selection to
+  `python/rewrite_handoff.py` to copy and swap through the Migrate
+  engine with preset options (Match origin dataset, Rewrite data,
+  discard pre-migrate copy, no bandwidth limit).
+- **`autoproceed` setting on the Backup, Offsite, and Restore tabs.**
+  Added under **Advanced** (config generation 35; defaults to `Y` for
+  Backup and Offsite, `N` for Restore). In `zfs-send-receive` it gates
+  the confirmation after the dataset list and then switches to `Y` for
+  the rest of the run.
+- **Daily log maintenance for CLI-only hosts.** New
+  `python/log_maintenance.py` prunes old session logs and converges the
+  logrotate drop-in. `bin/bashinit` runs it as root at most once a day
+  via a `.log-maintenance` stamp in the log directory, skipped under
+  `ZFSUTILITIES_DISABLE_MIGRATION` and inherited sessions.
+  `converge_scheduler_files` now creates the logrotate drop-in whenever
+  the log directory exists.
+- **Loop-device detection and remedy in `zfs-diagnose-busy`.** Reports
+  loop devices attached to a volume or any of its snapshots and offers
+  to unmount their partitions (including btrfs subvolume and bind
+  mounts) and detach each loop device independently.
+- **Machine-wide full-suite run lock and ITF lock timeline.**
+  `tests/run-tests` serializes full runs through a machine-wide `flock`
+  (named-suite runs stay unfenced) and closes fd 9 for all children and
+  workers. `tests/integrated/lib/lockprobe-lib.sh` records run-lock
+  timelines for ITF runs, and `tests/integrated/journeys/j31-zvol-snapshot-mount.journey`
+  proves volume and snapshot mounts end to end on real ZFS pools.
+- **Glossary order enforcement and per-lane working notes.**
+  `tests/python/test_docs_integrity.py` checks that `GLOSSARY.md`
+  headings stand in alphabetical order across the whole list, and each
+  development lane now keeps in-cycle notes in `session-notes/<lane>.md`.
+
+### Changed
+
+- **Snapshotless dry runs plan a full copy without prompting.**
+  `zfs-send-receive` in dry-run mode now treats a source dataset with no
+  snapshots as a full copy (matching what a real run does after taking
+  its snapshot) instead of asking "Should a full copy be done instead?".
+- **Mock state directories locked by `flock` instead of PID probes.**
+  `tests/test-lib.sh` holds an `flock` on a per-directory lock file for
+  the life of each suite so the source-time orphan sweep never removes a
+  live suite's directory, and retained-log stamps now identify their
+  script and PID.
+
+### Fixed
+
+- **Prevented Bash 5.2 subshells from firing parent `EXIT` traps.**
+  `bin/bashinit`'s `_run_exit_traps` now verifies `$BASHPID` against the
+  arming shell's PID before running handlers, stopping a race where a
+  SIGTERM sent to a freshly forked background subshell (such as
+  `zfshold`'s detached timer) ran the parent shell's cleanup handlers
+  mid-run. `tests/test-lib.sh`'s `_test_lib_cleanup` carries the same
+  guard.
+- **Matched attached loop devices by device ID.**
+  `ZfsRepository.loop_attached_backing_ids()` matches by `st_rdev`
+  rather than path name (fixing util-linux 2.40+ listing `/dev/zdN`
+  for `/dev/zvol/...` mounts) and returns `None` on `losetup` failure
+  so safety checks distinguish an unreadable listing from "nothing
+  attached".
+- **Parsed human-scaled `zpool list -H` sizes in migration planners.**
+  `rewrite_handoff.py` and `pool_migrate_dialogs.py` now parse pool
+  `alloc` and `free` strings via `parse_zfs_bytes()` instead of `int()`,
+  restoring free-space gating on real pools.
+- **Handled deferred recovery and destroyed volumes cleanly.**
+  Deferring the interrupted-migration dialog in `rewrite_handoff.py`
+  drops deferred datasets from the selection instead of reporting
+  "No longer found", and `zvol_snapshot_devices.py` drops stale
+  exposure records for destroyed volumes even when other loop devices
+  are attached.
+- **Fixed `create_dialog()` unpacking in `dataset_migrate_dialogs.py`.**
+  `show_swap_gate` and `show_recovery_dialog` no longer unpack the
+  single dialog returned by `create_dialog()` as a two-tuple.
+- **Guarded `zfshold` against an unreadable clock.** Non-interactive
+  slow-hold waits now log a `FATAL` naming the unreadable clock instead
+  of aborting with a bash arithmetic syntax error.
+- **Hardened `bashinit`, `zfs-diagnose-busy`, `run-tests`, and ITF
+  lock helpers.** Fixed `set -u` unset `ZFSUTILITIES_LOG_DIR` and
+  missing-helper stamp/log leaks in `bashinit`; fixed per-loop detach
+  isolation and btrfs subvolume mount matching in `zfs-diagnose-busy`;
+  fixed wait-step clamping, leading-zero inputs, and fd-9 closure in
+  `tests/run-tests`; fixed sampler cleanup, cross-user `/proc` checks,
+  and token-boundary `itf` matching in `lockprobe-lib.sh` and
+  `runlock-lib.sh`; sorted three misplaced entries in `GLOSSARY.md`;
+  isolated `test_offsite_e2e`'s driver-accounting and direct-`bashinit`
+  mechanics tests from the host's `~/bashinit` symlink; and fixed
+  pytest-xdist captured-output capping and process-group helper
+  portability.
+
+### Removed
+
+- **Retired `spikes/` charting proof scripts.** Removed the three
+  throwaway charting spike scripts now that `docs/docs/developer-guide/charting.md`
+  and the realized GUI suites cover those findings.
+
 ## 0.145.3
 
 *Released 2026-12-06*

@@ -24,6 +24,8 @@ ISCSI_ENCRYPTED_CONF="$(mktemp)"
 export ISCSI_MANIFEST ISCSI_ENCRYPTED_CONF
 
 _MOCK_DIR=$(mktemp -d)
+# shellcheck disable=SC2016
+append_exit_trap 'rm -rf "$ISCSI_MANIFEST" "$ISCSI_ENCRYPTED_CONF" "$_MOCK_DIR"'
 
 ISCSI_LIB_NO_BOOTSTRAP=1
 # shellcheck source=../../lib/iscsi-lib.sh
@@ -94,7 +96,7 @@ _mock_losetup_rc=0
 _mock_umount_rc=0
 _busy_answers=()
 _busy_prompts=()
-# Loop evidence: "device=losetup -j line" and "loopdev=mounted source" pairs.
+# Loop evidence: "device=losetup -j line" and "loopdev=mountpoint target" pairs.
 _loop_answers=()
 _loop_mounts=()
 
@@ -1058,7 +1060,7 @@ test_resolver_loop_detached() {
     interactive_on
     _busy_answers=(y)
     _loop_answers=("/dev/zvol/${_VOL}@snap1=/dev/loop3: []: (/dev/zvol/${_VOL}@snap1)")
-    _loop_mounts=("/dev/loop3=/dev/loop3p1")
+    _loop_mounts=("/dev/loop3=/mnt/zfsutilities/loop3p1")
     local rc
     busy_resolve_dataset_busy "${_VOL}@snap1" "" >/dev/null 2>&1
     rc=$?
@@ -1066,7 +1068,7 @@ test_resolver_loop_detached() {
     local umounts detaches
     umounts=$(mock_calls umount)
     detaches=$(mock_calls losetup)
-    if [[ $rc -eq 0 && "$umounts" == *"/dev/loop3p1"* \
+    if [[ $rc -eq 0 && "$umounts" == *"/mnt/zfsutilities/loop3p1"* \
         && "$detaches" == *"-d /dev/loop3"* \
         && "${_busy_prompts[0]:-}" == *"loop device(s) above"* ]]; then
         test_pass
@@ -1082,7 +1084,7 @@ test_resolver_loop_declined_leaves_it_attached() {
     reset_mocks
     interactive_on
     _busy_answers=(n)
-    _loop_mounts=("/dev/loop3=/dev/loop3p1")
+    _loop_mounts=("/dev/loop3=/mnt/zfsutilities/loop3p1")
     _loop_answers=("/dev/zvol/${_VOL}@snap1=/dev/loop3: []: (/dev/zvol/${_VOL}@snap1)")
     local rc
     busy_resolve_dataset_busy "${_VOL}@snap1" "" >/dev/null 2>&1
@@ -1102,7 +1104,7 @@ test_resolver_loop_umount_refusal_keeps_the_device() {
     _busy_answers=(y)
     _mock_umount_rc=32
     _loop_answers=("/dev/zvol/${_VOL}@snap1=/dev/loop3: []: (/dev/zvol/${_VOL}@snap1)")
-    _loop_mounts=("/dev/loop3=/dev/loop3p1")
+    _loop_mounts=("/dev/loop3=/mnt/zfsutilities/loop3p1")
     local rc detaches
     busy_resolve_dataset_busy "${_VOL}@snap1" "" >/dev/null 2>&1
     rc=$?
@@ -1119,7 +1121,7 @@ test_resolver_loop_report_only_when_unattended() {
     test_start "Resolver: unattended run reports the loop device and returns 2"
     reset_mocks
     interactive_off
-    _loop_mounts=("/dev/loop3=/dev/loop3p1")
+    _loop_mounts=("/dev/loop3=/mnt/zfsutilities/loop3p1")
     _loop_answers=("/dev/zvol/${_VOL}@snap1=/dev/loop3: []: (/dev/zvol/${_VOL}@snap1)")
     start_capture
     busy_resolve_dataset_busy "${_VOL}@snap1" "" >/dev/null 2>&1
@@ -1134,6 +1136,107 @@ test_resolver_loop_report_only_when_unattended() {
         local fail_msg="Expected rc=2, the loop line, no prompt, no mutation;"
         fail_msg+=" rc=$rc umount=[$(mock_calls umount)] out=[$out]"
         test_fail "$fail_msg"
+    fi
+}
+
+test_resolver_multi_loop_failure_still_detaches_other_loops() {
+    test_start "Resolver: an unmount failure on loop 1 still detaches loop 2"
+    reset_mocks
+    interactive_on
+    _busy_answers=(y)
+    _mock_zfs_list_values["${_VOL}:snapshots"]="${_VOL}@snap1\n${_VOL}@snap2"
+    _loop_answers=(
+        "/dev/zvol/${_VOL}@snap1=/dev/loop3: []: (/dev/zvol/${_VOL}@snap1)"
+        "/dev/zvol/${_VOL}@snap2=/dev/loop4: []: (/dev/zvol/${_VOL}@snap2)"
+    )
+    _loop_mounts=(
+        "/dev/loop3=/mnt/zfsutilities/loop3p1"
+        "/dev/loop4=/mnt/zfsutilities/loop4p1"
+    )
+    local _saved_umount
+    _saved_umount=$(declare -f umount)
+    umount() {
+        echo "$*" >> "$_MOCK_DIR/umount.log"
+        [[ "$1" == "/mnt/zfsutilities/loop3p1" ]] && return 32
+        return 0
+    }
+    local rc=0
+    busy_resolve_dataset_busy "$_VOL" "" >/dev/null 2>&1 || rc=$?
+    eval "$_saved_umount"
+    interactive_off
+    local umounts detaches
+    umounts=$(mock_calls umount)
+    detaches=$(mock_calls losetup)
+    if [[ $rc -eq 1 \
+        && "$umounts" == *"/mnt/zfsutilities/loop3p1"* \
+        && "$umounts" == *"/mnt/zfsutilities/loop4p1"* \
+        && "$detaches" == *"-d /dev/loop4"* \
+        && "$detaches" != *"-d /dev/loop3"* ]]; then
+        test_pass
+    else
+        test_fail "rc=$rc umount=[$umounts] losetup=[$detaches]"
+    fi
+}
+
+test_resolver_loop_detach_failure_and_unmounted_loop() {
+    test_start "Resolver: losetup -d failure returns 1; loop with no mounts still detaches"
+    reset_mocks
+    interactive_on
+    _busy_answers=(y)
+    _mock_losetup_rc=1
+    _loop_answers=("/dev/zvol/${_VOL}@snap1=/dev/loop3: []: (/dev/zvol/${_VOL}@snap1)")
+    _loop_mounts=("/dev/loop3=/mnt/zfsutilities/loop3p1")
+    local rc1=0
+    busy_resolve_dataset_busy "${_VOL}@snap1" "" >/dev/null 2>&1 || rc1=$?
+    reset_mocks
+    interactive_on
+    _busy_answers=(y)
+    _loop_answers=("/dev/zvol/${_VOL}@snap1=/dev/loop3: []: (/dev/zvol/${_VOL}@snap1)")
+    _loop_mounts=()
+    local rc2=0
+    busy_resolve_dataset_busy "${_VOL}@snap1" "" >/dev/null 2>&1 || rc2=$?
+    interactive_off
+    local umounts detaches
+    umounts=$(mock_calls umount)
+    detaches=$(mock_calls losetup)
+    if [[ $rc1 -eq 1 && $rc2 -eq 0 && -z "$umounts" && "$detaches" == *"-d /dev/loop3"* ]]; then
+        test_pass
+    else
+        test_fail "rc1=$rc1 rc2=$rc2 umount=[$umounts] losetup=[$detaches]"
+    fi
+}
+
+test_real_busy_loop_mounts_and_loop_of_dev() {
+    test_start "Real busy_loop_mounts handles btrfs subvols, spaces, and sibling prefixes"
+    local out losetup_probe existing
+    existing=$(mktemp)
+    out=$(
+        # shellcheck source=/dev/null
+        source "$old_mydir/bin/zfs-diagnose-busy"
+        findmnt() {
+            printf '%s\n' \
+                "/dev/loop3 /mnt/raw" \
+                "/dev/loop3p1 /mnt/part 1" \
+                "/dev/loop3p1[/subvol] /mnt/btrfs" \
+                "/dev/loop30 /mnt/sib" \
+                "/dev/loop30p1 /mnt/sibp1" \
+                "/dev/sda1 /"
+        }
+        busy_loop_mounts /dev/loop3
+    )
+    losetup_probe=$(
+        # shellcheck source=/dev/null
+        source "$old_mydir/bin/zfs-diagnose-busy"
+        losetup() { echo "CALLED:$*"; }
+        busy_loop_of_dev "/tmp/no-such-zvol-dev-$$"
+        busy_loop_of_dev "$existing"
+    )
+    rm -f "$existing"
+    local expected=$'/mnt/raw\n/mnt/part 1\n/mnt/btrfs'
+    if [[ "$out" == "$expected" && "$losetup_probe" == "CALLED:-j $existing" ]]; then
+        test_pass
+    else
+        test_fail "mounts=[$out] losetup_probe=[$losetup_probe]"
     fi
 }
 
@@ -1176,5 +1279,9 @@ test_resolver_loop_detached
 test_resolver_loop_declined_leaves_it_attached
 test_resolver_loop_umount_refusal_keeps_the_device
 test_resolver_loop_report_only_when_unattended
+test_resolver_multi_loop_failure_still_detaches_other_loops
+test_resolver_loop_detach_failure_and_unmounted_loop
+test_real_busy_loop_mounts_and_loop_of_dev
 
 test_summary
+teardown_test_env

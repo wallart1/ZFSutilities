@@ -169,6 +169,9 @@ class TestPtyExecutorMechanics:
             'log_verb "gate-test line"; echo "GATE=${ZFSUTILITIES_MSG_LEVEL:-none}"'
         )
         step = BashStep(["bash", "-c", payload], "pty mechanics: msg_level")
+        # This test sources e2e.BIN_DIR/bashinit directly, not ~/bashinit, so
+        # it must not depend on which lane ~/bashinit currently points at.
+        monkeypatch.setattr(e2e.PtyExecutor, "ensure_bashinit", staticmethod(lambda: None))
         executor = e2e.PtyExecutor(input_hold=False)
         plain = executor.run_step(step, timeout=60)
         opened = executor.run_step(step, timeout=60, msg_level="VERB")
@@ -289,16 +292,22 @@ class TestMatrixAccounting:
         spec.loader.exec_module(driver)
         return driver.main([])
 
-    def test_the_driver_passes_only_a_run_with_every_scenario_run(self, monkeypatch, capsys):
+    def test_the_driver_passes_only_a_run_with_every_scenario_run(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        self._link(tmp_path, monkeypatch, "helper_one() { :; }\n")
         rc = self._drive(monkeypatch, [("a", True, ""), ("b", True, "")], [])
         out = capsys.readouterr().out
         assert rc == 0
         # The line the journeys grep keeps its shape.
         assert "payload e2e: 2 passed, 0 failed, 2 total\n" in out
 
-    def test_the_driver_fails_the_run_when_a_scenario_was_skipped(self, monkeypatch, capsys):
+    def test_the_driver_fails_the_run_when_a_scenario_was_skipped(
+        self, tmp_path, monkeypatch, capsys
+    ):
         # The driver runs where every scenario can: one that could not run
         # leaves part of the matrix unexercised, which is no green run.
+        self._link(tmp_path, monkeypatch, "helper_one() { :; }\n")
         rc = self._drive(monkeypatch, [("a", True, ""), ("b", None, "no binding")], [])
         out = capsys.readouterr().out
         assert rc == 1

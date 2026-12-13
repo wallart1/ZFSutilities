@@ -2194,19 +2194,20 @@ class ZfsRepository:
             return None
         return _parse_loop_find_output(result.stdout)
 
-    def loop_attached_backing_ids(self) -> set[int]:
+    def loop_attached_backing_ids(self) -> set[int] | None:
         """Return the device ids (see block_device_id) behind all attached loop devices.
 
         One losetup listing answers "is this zvol loop-attached?" for many
         volumes at once; per-volume lookups should use loop_find() instead.
         A volume is matched by device id, never by the listed name: for a
         backing file named through a /dev/zvol symlink, util-linux 2.40 and
-        later list the resolved device (/dev/zd16). Returns an empty set
-        when losetup fails (no loop support, no /dev).
+        later list the resolved device (/dev/zd16). Returns None when losetup
+        fails (no loop support, unreadable /dev), so callers that guard a
+        destructive action can tell a failed read apart from "nothing attached".
         """
         result = self._run(self._cmd("losetup", "--noheadings", "-O", "BACK-FILE"), check=False)
         if result.returncode != 0:
-            return set()
+            return None
         ids = set()
         for name in result.stdout.splitlines():
             device_id = block_device_id(name.strip())
@@ -2257,8 +2258,8 @@ class ZfsRepository:
         if since:
             cmd += ["--since", since]
         try:
-            result = self._run(cmd, check=False)
-        except OSError:
+            result = self._run(cmd, check=False, timeout=15)
+        except (OSError, subprocess.TimeoutExpired):
             return []
         if result.returncode != 0:
             return []

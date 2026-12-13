@@ -22,8 +22,6 @@ FS = "tank/data/fs"
 
 
 def _import():
-    for name in ("rewrite_handoff", "pool_migrate_dialogs", "dataset_migrate_dialogs"):
-        sys.modules.pop(name, None)
     with mock_gtk(fresh=True):
         import dataset_migrate as dm
         import rewrite_handoff
@@ -45,9 +43,9 @@ def _facts(dm, name=VOL, kind="volume", used=10 * GB, children=()):
 
 def _app(managed=("tank", "hold", "spare"), free=None):
     app = MagicMock()
+    pools_free = free if free is not None else {"tank": "40T", "hold": "40T", "spare": "40T"}
     app.ctx.zfs_repository.list_pools_full.return_value = [
-        {"name": name, "free": str(size)}
-        for name, size in (free or {"tank": 40 * TB, "hold": 40 * TB, "spare": 40 * TB}).items()
+        {"name": name, "free": str(size)} for name, size in pools_free.items()
     ]
     app._disks_inventory_cache.get.return_value = SimpleNamespace(topologies={})
     return app, list(managed)
@@ -351,6 +349,91 @@ class TestHandoff(unittest.TestCase):
         )
         started["recovery"].assert_not_called()
         started["confirm"].assert_called_once()
+
+    def test_deferring_recovery_of_only_selected_dataset_warns_clearly(self):
+        finding = SimpleNamespace(dataset=VOL)
+        started, logs = self._run(
+            [{"name": VOL, "type": "volume"}],
+            pending=[finding],
+            choice=None,
+        )
+        started["recovery"].assert_called_once()
+        self.assertEqual(started["recovery"].call_args.args[1:], (finding, 0))
+        started["run_recovery"].assert_not_called()
+        started["confirm"].assert_not_called()
+        started["run"].assert_not_called()
+        self.assertTrue(
+            any(f"resolve the interrupted migration of {VOL} first" in line for line in logs),
+            logs,
+        )
+        self.assertFalse(any("No longer found" in line for line in logs), logs)
+
+    def test_deferring_recovery_keeps_unblocked_datasets_in_selection(self):
+        finding = SimpleNamespace(dataset=VOL)
+        seen = {}
+
+        def choose(_app_arg, _pool, names, _reasons, options):
+            seen["names"] = list(names)
+            return options[0]
+
+        started, _logs = self._run(
+            [{"name": VOL, "type": "volume"}, {"name": FS, "type": "filesystem"}],
+            facts=[_facts(self.dm, VOL), _facts(self.dm, FS, kind="filesystem")],
+            pending=[finding],
+            choice=None,
+            confirm=choose,
+        )
+        started["recovery"].assert_called_once()
+        started["run_recovery"].assert_not_called()
+        self.assertEqual(seen["names"], [FS])
+        request = started["run"].call_args.args[1]
+        self.assertEqual([e.dataset for e in request.entries], [FS])
+
+    def test_deferring_recovery_of_multiple_interrupted_datasets_lists_all(self):
+        f1 = SimpleNamespace(dataset=VOL)
+        f2 = SimpleNamespace(dataset=FS)
+        started, logs = self._run(
+            [{"name": VOL, "type": "volume"}, {"name": FS, "type": "filesystem"}],
+            facts=[_facts(self.dm, VOL), _facts(self.dm, FS, kind="filesystem")],
+            pending=[f1, f2],
+            choice=None,
+        )
+        self.assertEqual(started["recovery"].call_args.args[1:], (f1, 1))
+        started["confirm"].assert_not_called()
+        self.assertTrue(
+            any(f"{VOL}, {FS}" in line and "interrupted migration" in line for line in logs),
+            logs,
+        )
+
+    def test_human_scaled_pool_free_strings_and_malformed_rows_drive_routing(self):
+        seen = {}
+
+        def choose(_app_arg, _pool, _names, _reasons, options):
+            seen["routes"] = [(route, holding) for route, holding, _plan in options]
+
+        app, managed = _app(managed=("tank", "tight", "roomy"))
+        app.ctx.zfs_repository.list_pools_full.return_value = [
+            {"name": "tank", "free": "5G"},
+            {"name": "tight", "free": "5G"},
+            {"name": "roomy", "free": "39.5T"},
+            {"name": "dash", "free": "-"},
+            {"name": "bad", "free": None},
+            {"free": "10T"},
+        ]
+        facts = [_facts(self.dm, VOL, used=10 * GB)]
+        with (
+            patch.object(self.rh, "managed_display_pool_names", return_value=managed),
+            patch.object(self.rh, "_root_pool_name", return_value="rpool"),
+            patch.object(self.rh, "pending_migrations_for", return_value=[]),
+            patch.object(self.rh, "load_dataset_facts", return_value=(facts, [VOL])),
+            patch.object(self.rh, "confirm_handoff", side_effect=choose),
+            patch.object(self.rh, "on_dataset_migrate"),
+        ):
+            self.rh.on_rewrite_migrate_handoff(
+                app, [{"name": VOL, "type": "volume"}], ["volumes cannot use zfs rewrite"]
+            )
+        # tank and tight (5G free) cannot hold a 10G dataset; only roomy (39.5T) fits.
+        self.assertEqual(seen["routes"], [("holding", "roomy")])
 
 
 if __name__ == "__main__":

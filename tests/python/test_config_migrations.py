@@ -663,10 +663,13 @@ class TestIndividualMigrations(unittest.TestCase):
         )
 
     def test_migrate_33_to_34_is_idempotent(self):
+        import copy
+
         config = {"config_version": 33}
         result1 = config_migrations._migrate_33_to_34(dict(config))
+        snapshot = copy.deepcopy(result1)
         result2 = config_migrations._migrate_33_to_34(result1)
-        self.assertEqual(result1, result2)
+        self.assertEqual(result2, snapshot)
 
     def test_migrate_34_to_35_seeds_autoproceed_per_tab(self):
         config = {
@@ -700,10 +703,13 @@ class TestIndividualMigrations(unittest.TestCase):
                 self.assertEqual(result["config_version"], 35)
 
     def test_migrate_34_to_35_is_idempotent(self):
+        import copy
+
         config = {"config_version": 34, "backup": {"variables": {}}}
-        result1 = config_migrations._migrate_34_to_35(dict(config))
+        result1 = config_migrations._migrate_34_to_35(copy.deepcopy(config))
+        snapshot = copy.deepcopy(result1)
         result2 = config_migrations._migrate_34_to_35(result1)
-        self.assertEqual(result1, result2)
+        self.assertEqual(result2, snapshot)
 
     def test_migrate_15_to_16_adds_prune_pools_order(self):
         config = {"config_version": 15}

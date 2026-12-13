@@ -1041,7 +1041,7 @@ def load_dataset_children(store, ds_iter, ds_name, repo=None):
         # loop-attach state, resolved with one bulk losetup listing that is
         # matched by device id (the listing names the resolved /dev/zd device).
         loop_attached = (
-            repo.loop_attached_backing_ids()
+            (repo.loop_attached_backing_ids() or set())
             if any(row.ds_type == "volume" for row in children)
             else set()
         )

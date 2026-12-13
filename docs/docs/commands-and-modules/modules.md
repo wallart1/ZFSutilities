@@ -83,6 +83,7 @@ rootcheck
 | `stdin_is_interactive`   | The one test for "can anyone answer?": true when stdin is a terminal and the run is not marked unattended — used by the prompt helpers, the lock manager's conflict menu, and the send/receive decision gates |
 | `input_hold_env_prefix`  | Expands to `ZFSUTILITIES_INPUT_HOLD=Y ` under the input-hold protocol and to nothing otherwise — prepended to `ssh -t` delegated commands ([conventions](../developer-guide/conventions.md#interactive-prompts)) |
 | `with_msg_level`         | Runs a command with the terminal message-level gate set to one level and restores the caller's gate afterward; runs in the current shell, so state and exit traps stay with the caller      |
+| `append_exit_trap`       | Appends an exit-cleanup handler to the current shell's `EXIT` trap without overwriting earlier handlers; `_run_exit_traps` verifies `$BASHPID` matches the arming shell so a Bash 5.2 subshell killed right after fork never fires its parent's cleanup handlers |
 | `die`                    | Logs a `FATAL` message and terminates the process                                                                                                                                          |
 | `warn`                   | Logs a `WARN` message                                                                                                                                                                      |
 | `find_zfsutility_script` | Locates a sibling script/library across repo or deployed layouts; respects `ZFSUTILITIES_BIN_DIR`, `ZFSUTILITIES_CURRENT_BIN_DIR`, and `ZFSUTILITIES_SYSTEM_LIB_DIR`; prints absolute path |
@@ -1320,7 +1321,8 @@ affected) → stopped-VM detach + unplug → running-VM menu (unplug now with th
 VM running / shut the VM down first, the tool does it and waits / do nothing)
 → hold-tag release (leftovers only) or deferred `zfs destroy -d` → snapshot
 automount unmount → loop-device unmount and detach (the volume and
-volume-snapshot mounts of the Datasets page) → namespace mounts reported,
+volume-snapshot mounts of the Datasets page; matches mountpoints including
+btrfs subvolume and bind mounts, and detaches each loop independently) → namespace mounts reported,
 never touched → interrupted
 receive abort on explicit confirmation. Product hold tags are never released
 automatically; nothing is ever killed.
@@ -1707,7 +1709,8 @@ and resolves the wait by the lock manager's own rules
 - Interactive: a `WARN` names the stalled hold and an `INFO: Options:` block
   offers wait, skip this hold, or abort.
 - Non-interactive: the helper waits up to `ZFSLOCK_HEADLESS_WAIT_SECONDS`
-  and then aborts the call.
+  and then aborts the call. Without a readable clock (`date +%s`) the wait
+  cannot be bounded, so the helper aborts at once with a line that says so.
 
 No lock is involved: the subtree's write lock is acquired, by the usual
 wait-or-resolve path, before the first hold runs.

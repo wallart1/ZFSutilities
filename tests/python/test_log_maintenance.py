@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import config_core
 import log_maintenance
+from test_support import capture_logs
 
 
 def _touch(path, age_days):
@@ -49,8 +50,26 @@ class TestRunLogMaintenance(unittest.TestCase):
         with (
             patch.object(log_maintenance, "load_config", return_value={}),
             patch.object(log_maintenance, "run_log_maintenance", side_effect=OSError("denied")),
+            capture_logs() as logs,
         ):
             self.assertEqual(log_maintenance.main(), 1)
+        self.assertTrue(any("WARN: Log maintenance failed: denied" in line for line in logs), logs)
+
+    def test_main_catches_non_oserror_and_logs_warn(self):
+        with (
+            patch.object(log_maintenance, "load_config", side_effect=ValueError("corrupt")),
+            capture_logs() as logs,
+        ):
+            self.assertEqual(log_maintenance.main(), 1)
+        self.assertTrue(any("WARN: Log maintenance failed: corrupt" in line for line in logs), logs)
+
+        with (
+            patch.object(log_maintenance, "load_config", return_value={}),
+            patch.object(log_maintenance, "run_log_maintenance", side_effect=RuntimeError("boom")),
+            capture_logs() as logs,
+        ):
+            self.assertEqual(log_maintenance.main(), 1)
+        self.assertTrue(any("WARN: Log maintenance failed: boom" in line for line in logs), logs)
 
     def test_main_returns_zero_on_success(self):
         with (

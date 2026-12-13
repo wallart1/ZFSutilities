@@ -16,13 +16,14 @@ if PYTHON_SRC not in sys.path:
 
 from config_core import get_log_retention_days, load_config, prune_old_logs
 from cron_manager import converge_scheduler_files
+from logging_config import log_msg
 
 
 def run_log_maintenance(config):
     """Prune old session logs and converge the logrotate drop-in.
 
-    A retention of zero or less keeps every session log, matching the Logs
-    page.  Returns the number of session logs removed.
+    A retention of zero keeps every session log, matching the Logs page.
+    Returns the number of session logs removed.
     """
     days = get_log_retention_days(config)
     removed = prune_old_logs(days) if days > 0 else 0
@@ -33,7 +34,8 @@ def run_log_maintenance(config):
 def main():
     try:
         run_log_maintenance(load_config())
-    except OSError:
+    except Exception as exc:
+        log_msg(f"WARN: Log maintenance failed: {exc}")
         return 1
     return 0
 

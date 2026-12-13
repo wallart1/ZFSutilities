@@ -203,13 +203,14 @@ def build_offsite_step_command(
             if manifest_stores:
                 includes_str = f"{includes_str} {' '.join(manifest_stores)}".strip()
     manifest_setting = "N" if onward else v.get("property_manifest", "Y")
+    autoproceed = (str(v.get("autoproceed") or "").strip()) or "Y"
     var_assignments = (
         f"{_dryrun_assignments(dryrun)}"
         f'sourcefs="{source}"; destfs="{dest}"; nextsnap="{nextsnap}"; '
         f'label="@offsite"; '
         f'doincrementals="{v.get("doincrementals", "Y")}"; '
         f'dointermediates="{v.get("dointermediates", "N")}"; '
-        f'autoproceed="{v.get("autoproceed", "Y")}"; '
+        f'autoproceed="{autoproceed}"; '
         f'allow_destructive="{v.get("allow_destructive", "N")}"; '
         f'receive_F_option="{v.get("receive_F_option", "F")}"; '
         f'verify_after_transfer="{v.get("verify_after_transfer", "Y")}"; '

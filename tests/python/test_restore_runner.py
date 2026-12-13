@@ -426,6 +426,15 @@ class TestBuildRestoreCommand(unittest.TestCase):
         # Part two is unchanged: its dataset list was confirmed in part one.
         self.assertIn('commsnap_mostrecent=""; autoproceed="Y"; ', script)
 
+    def test_autoproceed_normalizes_blank_none_and_whitespace(self):
+        for raw, expected in ((None, "N"), ("", "N"), ("   ", "N"), (" Y ", "Y"), (" N ", "N")):
+            with self.subTest(raw=raw):
+                script = self._part1_autoproceed_script({"autoproceed": raw})
+                self.assertIn(
+                    f'commsnap_mostrecent="OLDEST"; autoproceed="{expected}"; send-receive',
+                    script,
+                )
+
     def test_transfer_rate_limit_defaults_to_empty(self):
         step = rr.build_restore_command(
             source="backuppool/threeamigos/proxmox",

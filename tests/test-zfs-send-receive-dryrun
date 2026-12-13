@@ -81,6 +81,18 @@ reset_mocks() {
     _mock_zfs_send_size="0"
     _mock_zpool_list=""
     _mock_ask_yn_rc=0
+    # Reset send-receive globals that earlier tests mutate so no test inherits
+    # another test's mode (e.g. doincrementals='N' from a full-copy test).
+    doincrementals='Y'
+    dointermediates='Y'
+    autoproceed='Y'
+    force='N'
+    allow_destructive='N'
+    receive_F_option=''
+    receive_s_option=''
+    commsnap_mostrecent=''
+    property_manifest='Y'
+    unset ZFSUTILITIES_LOG_INHERIT ZFSUTILITIES_LOG_FILE ZFSUTILITIES_UNATTENDED_MARKER
     # Fresh receive records per test: a dataset received by an earlier
     # test must not exist in this test's freshly reset world.
     [[ -n "${_mock_zfs_state_dir:-}" ]] \
@@ -197,7 +209,7 @@ test_dryrun_would_capture_property_manifest() {
 # ---------------------------------------------------------------------------
 
 test_autoproceed_n_prompts_once() {
-    test_start "autoproceed='N' prompts once then processes all datasets"
+    test_start "autoproceed='N' prompts once then flips to 'Y'; 'Y' prompts 0 times"
 
     reset_mocks
     set_msg_level INFO
@@ -213,48 +225,50 @@ pool/src/data2"
     _mock_zfs_props["pool:available"]="10000000000"
     _mock_zfs_props["pool/src/data1@snap1:type"]="snapshot"
     _mock_zfs_props["pool/src/data2@snap1:type"]="snapshot"
-    _mock_zfs_props["pool/dest/data1@snap1:type"]="snapshot"
-    _mock_zfs_props["pool/dest/data2@snap1:type"]="snapshot"
     _mock_zfs_datasets["pool/dest/data1"]=1
     _mock_zfs_datasets["pool/dest/data2"]=1
     _mock_zfs_snap_lists["pool/src/data1"]="pool/src/data1@snap1"
     _mock_zfs_snap_lists["pool/src/data2"]="pool/src/data2@snap1"
-    _mock_zfs_snap_lists["pool/dest/data1"]="pool/dest/data1@snap1"
-    _mock_zfs_snap_lists["pool/dest/data2"]="pool/dest/data2@snap1"
-    _mock_zfs_guid_lists["pool/src/data1"]="guid1"
-    _mock_zfs_guid_lists["pool/src/data2"]="guid2"
-    _mock_zfs_guid_lists["pool/dest/data1"]="guid1"
-    _mock_zfs_guid_lists["pool/dest/data2"]="guid2"
     _mock_zfs_send_size="1000000"
 
-    nextsnap="@test-2025-06-15T10:00-04:00-d"
+    nextsnap="@snap1"
 
-    # Count how many times `read` is invoked.  The global override is restored
-    # after send-receive so later tests are unaffected.
-    local read_calls=0
-    read() {
-        ((read_calls++))
-        response="y"
+    # Full-copy mode (doincrementals='N') with no common snapshot reaches an
+    # in-loop autoproceed gate on every dataset; recording ask_line proves the
+    # engine prompted once for the dataset list and then set autoproceed='Y'.
+    local -a _prompts=()
+    local _saved_ask_line
+    _saved_ask_line=$(declare -f ask_line)
+    ask_line() {
+        _prompts+=("$1")
         return 0
     }
 
     clear_log
     capture_stderr
     send-receive "pool/src" "pool/dest" \
-        "dryrun='Y'; autoproceed='N'; sourcefsremovequalifiers=2" || true
+        "dryrun='Y'; autoproceed='N'; doincrementals='N'; sourcefsremovequalifiers=2" || true
     restore_stderr
 
-    # Restore the test harness read override.
-    read() {
-        response="y"
-        return 0
-    }
-
+    local n_count="${#_prompts[@]}"
+    local first_prompt="${_prompts[0]:-}"
+    local after_autoproceed="$autoproceed"
     local log
     log=$(get_stderr_log)
 
-    if [[ "$read_calls" -ne 1 ]]; then
-        test_fail "Expected read to be called once, got $read_calls"
+    _prompts=()
+    clear_log
+    capture_stderr
+    send-receive "pool/src" "pool/dest" \
+        "dryrun='Y'; autoproceed='Y'; doincrementals='N'; sourcefsremovequalifiers=2" || true
+    restore_stderr
+    local y_count="${#_prompts[@]}"
+
+    eval "$_saved_ask_line"
+
+    if [[ "$n_count" -ne 1 || "$first_prompt" != "Press enter to continue." \
+        || "$after_autoproceed" != "Y" || "$y_count" -ne 0 ]]; then
+        test_fail "n=$n_count prompt='$first_prompt' after=$after_autoproceed y=$y_count"
         return
     fi
     if [[ "$log" != *"Processing pool/src/data1"* ]] ||\
@@ -1779,11 +1793,11 @@ guid1"
     _mock_zfs_send_size="1000000"
     nextsnap="@snap2"
 
+    local ov="dryrun='Y'; autoproceed='Y'; sourcefsremovequalifiers=2;"
+    ov+=" doincrementals='N'; force='Y'; commsnap_mostrecent='OLDEST'"
     clear_log
     capture_stderr
-    send-receive "pool/src" "pool/dest" \
-        "dryrun='Y'; autoproceed='Y'; sourcefsremovequalifiers=2;"\
-        " doincrementals='N'; force='Y'; commsnap_mostrecent='OLDEST'" || true
+    send-receive "pool/src" "pool/dest" "$ov" || true
     restore_stderr
 
     local log
@@ -1969,6 +1983,7 @@ _run_snapshotless_source_dryrun() {
     # No snapshot entry at all: a "" entry would list as one blank snapshot.
     _mock_zfs_send_size="1000000"
     nextsnap="@snap1"
+    doincrementals='Y'
     force='N'
     allow_destructive='N'
     receive_F_option=''
@@ -1976,11 +1991,11 @@ _run_snapshotless_source_dryrun() {
     # A prompt would be answered "no", which skips the dataset.
     _mock_ask_yn_rc=1
 
+    local ov="dryrun='Y'; autoproceed='Y'; sourcefsremovequalifiers=2;"
+    ov+=" dointermediates='$dointermediates_value'"
     clear_log
     capture_stderr
-    send-receive "pool/src" "pool/dest" \
-        "dryrun='Y'; autoproceed='Y'; sourcefsremovequalifiers=2;"\
-        " dointermediates='$dointermediates_value'" || true
+    send-receive "pool/src" "pool/dest" "$ov" || true
     restore_stderr
     _mock_ask_yn_rc=0
 }
@@ -2013,7 +2028,7 @@ test_dryrun_snapshotless_source_two_step() {
 }
 
 test_dryrun_snapshotless_source_single_stream() {
-    test_start "Dry run of a snapshot-less source plans the full copy without asking (single stream)"
+    test_start "Dry run of a snapshot-less source plans a single-stream full copy without asking"
 
     _run_snapshotless_source_dryrun 'N'
 
@@ -2028,7 +2043,49 @@ test_dryrun_snapshotless_source_single_stream() {
         test_fail "Missing the planned full copy; log='$log'"
         return
     fi
+    if [[ "$log" == *"(incremental"* ]]; then
+        test_fail "Snapshotless dry run must not plan an incremental step; log='$log'"
+        return
+    fi
     test_pass
+}
+
+test_nondryrun_snapshotless_commsnap_prompts_and_honors_answer() {
+    test_start "Non-dry-run handle_commsnap_rc with empty commsnap asks and honors yes/no"
+
+    reset_mocks
+    set_msg_level INFO
+    dryrun='N'
+    commsnap=""
+    doincrementals="Y"
+    _mock_ask_yn_rc=0
+    clear_log
+    capture_stderr
+    local rc_yes=0
+    handle_commsnap_rc 4 "pool/src/data" "pool/dest/data" || rc_yes=$?
+    restore_stderr
+    local mode_yes="$doincrementals"
+    local log_yes
+    log_yes=$(get_stderr_log)
+
+    commsnap=""
+    doincrementals="Y"
+    _mock_ask_yn_rc=1
+    clear_log
+    capture_stderr
+    local rc_no=0
+    handle_commsnap_rc 4 "pool/src/data" "pool/dest/data" || rc_no=$?
+    restore_stderr
+    local log_no
+    log_no=$(get_stderr_log)
+    _mock_ask_yn_rc=0
+
+    if [[ $rc_yes -eq 0 && "$mode_yes" == "N" && "$log_yes" == *"No snapshots were found"* \
+        && $rc_no -eq 1 && "$log_no" == *"Skipping pool/src/data"* ]]; then
+        test_pass
+    else
+        test_fail "rc_yes=$rc_yes mode=$mode_yes rc_no=$rc_no"
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -2111,6 +2168,7 @@ test_single_stream_full_copy
 test_two_step_full_copy_explicit_intermediates
 test_dryrun_snapshotless_source_two_step
 test_dryrun_snapshotless_source_single_stream
+test_nondryrun_snapshotless_commsnap_prompts_and_honors_answer
 test_missing_proxmox_tools_uses_log_debug
 
 test_summary

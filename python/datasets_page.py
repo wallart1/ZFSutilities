@@ -1118,7 +1118,7 @@ def update_mounted_states(app):
         nonlocal loop_attached
         if loop_attached is None:
             try:
-                loop_attached = repo.loop_attached_backing_ids()
+                loop_attached = repo.loop_attached_backing_ids() or set()
             except (subprocess.CalledProcessError, FileNotFoundError):
                 loop_attached = set()
         return block_device_id(device) in loop_attached
@@ -1140,7 +1140,15 @@ def update_mounted_states(app):
                         mounted = _loop_attached(zvol_device_path(full_snap))
                     else:
                         mounted = full_snap in mounted_snaps
-            elif parent_iter is not None and _holds_loop_partitions(store, parent_iter):
+            elif (
+                parent_iter is not None
+                and _holds_loop_partitions(store, parent_iter)
+                # Regex: ^loop\d+(p\d+)?$ — match only loop device or
+                # loop-partition row names ("loop0", "loop0p1"), skipping
+                # snapshot hold rows that also sit under a volume snapshot.
+                and isinstance(name, str)
+                and re.fullmatch(r"loop\d+(p\d+)?", name)
+            ):
                 # Loop partition row: mounted means the partition is mounted.
                 try:
                     mounted = repo.device_mountpoint(f"/dev/{name}") is not None

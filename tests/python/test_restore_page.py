@@ -110,7 +110,10 @@ class _FakeComboBoxText:
 
     def __init__(self, value="Y"):
         self._items = []
-        self._active = 0 if value == "Y" else 1
+        if value is None:
+            self._active = -1
+        else:
+            self._active = 0 if value == "Y" else 1
 
     def append_text(self, text):
         self._items.append(text)
@@ -122,6 +125,8 @@ class _FakeComboBoxText:
         return self._active
 
     def get_active_text(self):
+        if self._active < 0:
+            return None
         if self._items and 0 <= self._active < len(self._items):
             return self._items[self._active]
         return "Y" if self._active == 0 else "N"
@@ -366,9 +371,14 @@ class TestCollectRestoreConfig(unittest.TestCase):
 
     def test_an_unanswered_autoproceed_combo_collects_the_default(self):
         app = _restore_app()
-        app.restore_var_widgets = {"autoproceed": _FakeComboBoxText(None)}
+        app.restore_var_widgets = {
+            "autoproceed": _FakeComboBoxText(None),
+            "verify_after_transfer": _FakeComboBoxText(None),
+        }
+        self.assertIsNone(app.restore_var_widgets["autoproceed"].get_active_text())
         cfg = rp.collect_restore_config(app)
         self.assertEqual(cfg["variables"]["autoproceed"], "N")
+        self.assertEqual(cfg["variables"]["verify_after_transfer"], "Y")
 
 
 class TestLoadRestoreConfig(unittest.TestCase):
@@ -429,6 +439,24 @@ class TestLoadRestoreConfig(unittest.TestCase):
             },
         )
         self.assertEqual(app.restore_var_widgets["replay_properties"].get_active_text(), "N")
+
+    def test_loads_autoproceed(self):
+        for val in ("Y", "N"):
+            with self.subTest(val=val):
+                app = _restore_app()
+                app.restore_var_widgets = {"autoproceed": _FakeComboBoxText(None)}
+                rp.load_restore_config(
+                    app,
+                    {
+                        "source": "a/b",
+                        "dest": "c/b",
+                        "auto_dest": False,
+                        "recursive": False,
+                        "variables": {"autoproceed": val},
+                        "pause_scrubs": False,
+                    },
+                )
+                self.assertEqual(app.restore_var_widgets["autoproceed"].get_active_text(), val)
 
 
 class TestRestoreRunDialog(unittest.TestCase):

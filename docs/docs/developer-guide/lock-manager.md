@@ -267,7 +267,9 @@ held.
   first check finds the hold waiting, and logs the findings at `INFO` when
   the wait starts. If the hold still has not completed, it logs the findings
   again at `WARN`, then `FATAL`, and aborts. With the knob at its default of
-  `0`, the abort comes at once.
+  `0`, the abort comes at once. A clock that cannot be read ends the wait the
+  same way: with no way to bound it, the helper logs the findings, a `FATAL`
+  that names the clock, and aborts.
 
 ```
 WARN: A hold on 'fivebays/NVME1@dailybackup-2026-12-05' has not completed after 60s.

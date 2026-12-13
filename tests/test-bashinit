@@ -532,7 +532,8 @@ test_log_maintenance_runs_once_a_day() {
     # bashinit runs python/log_maintenance.py for a directly-executed script
     # at most once a day (stamp file in the log directory), and never under
     # ZFSUTILITIES_DISABLE_MIGRATION or for a runner-inherited session.
-    local tmpdir wrapper first second disabled inherited
+    local tmpdir wrapper first second after_stale disabled inherited zero_dis
+    local rc=0
     tmpdir=$(mktemp -d)
     mkdir -p "$tmpdir/logs" "$tmpdir/sessions"
     # Stub helper found through $mydir: counts its invocations.
@@ -541,6 +542,7 @@ test_log_maintenance_runs_once_a_day() {
     wrapper="$tmpdir/wrapper.sh"
     {
         echo '#!/usr/bin/bash'
+        echo 'set -euo pipefail'
         echo "_bashinit=\"$mydir/bin/bashinit\""
         echo 'source "$_bashinit"'
         echo "mydir=\"$tmpdir\""
@@ -551,26 +553,168 @@ test_log_maintenance_runs_once_a_day() {
     } > "$wrapper"
     chmod +x "$wrapper"
     export MAINT_COUNT="$tmpdir/count"
-    (unset ZFSUTILITIES_DISABLE_MIGRATION; "$wrapper" >/dev/null 2>&1)
+    (unset ZFSUTILITIES_DISABLE_MIGRATION ZFSUTILITIES_LOG_INHERIT; "$wrapper" >/dev/null 2>&1) \
+        || rc=$?
     first=$(wc -c < "$tmpdir/count" 2>/dev/null || echo 0)
-    (unset ZFSUTILITIES_DISABLE_MIGRATION; "$wrapper" >/dev/null 2>&1)
+    (unset ZFSUTILITIES_DISABLE_MIGRATION ZFSUTILITIES_LOG_INHERIT; "$wrapper" >/dev/null 2>&1) \
+        || rc=$?
     second=$(wc -c < "$tmpdir/count" 2>/dev/null || echo 0)
     touch -d '2 days ago' "$tmpdir/logs/.log-maintenance"
-    (unset ZFSUTILITIES_DISABLE_MIGRATION; "$wrapper" >/dev/null 2>&1)
+    (unset ZFSUTILITIES_DISABLE_MIGRATION ZFSUTILITIES_LOG_INHERIT; "$wrapper" >/dev/null 2>&1) \
+        || rc=$?
     after_stale=$(wc -c < "$tmpdir/count" 2>/dev/null || echo 0)
     rm -f "$tmpdir/logs/.log-maintenance"
-    (ZFSUTILITIES_DISABLE_MIGRATION=1 "$wrapper" >/dev/null 2>&1)
+    (unset ZFSUTILITIES_LOG_INHERIT; ZFSUTILITIES_DISABLE_MIGRATION=1 "$wrapper" >/dev/null 2>&1) \
+        || rc=$?
     disabled=$(wc -c < "$tmpdir/count" 2>/dev/null || echo 0)
-    (unset ZFSUTILITIES_DISABLE_MIGRATION; ZFSUTILITIES_LOG_INHERIT=Y "$wrapper" >/dev/null 2>&1)
+    (unset ZFSUTILITIES_DISABLE_MIGRATION; ZFSUTILITIES_LOG_INHERIT=Y "$wrapper" >/dev/null 2>&1) \
+        || rc=$?
     inherited=$(wc -c < "$tmpdir/count" 2>/dev/null || echo 0)
+    (unset ZFSUTILITIES_LOG_INHERIT; ZFSUTILITIES_DISABLE_MIGRATION=0 "$wrapper" >/dev/null 2>&1) \
+        || rc=$?
+    zero_dis=$(wc -c < "$tmpdir/count" 2>/dev/null || echo 0)
     unset MAINT_COUNT
     test_start "log maintenance runs once a day, not when disabled or inherited"
-    if [[ "$first" -eq 1 && "$second" -eq 1 && "$after_stale" -eq 2 \
-        && "$disabled" -eq 2 && "$inherited" -eq 2 ]]; then
+    if [[ "$rc" -eq 0 && "$first" -eq 1 && "$second" -eq 1 && "$after_stale" -eq 2 \
+        && "$disabled" -eq 2 && "$inherited" -eq 2 && "$zero_dis" -eq 3 ]]; then
         test_pass
     else
-        test_fail "first=$first second=$second after_stale=$after_stale" \
-            "disabled=$disabled inherited=$inherited"
+        test_fail "rc=$rc first=$first second=$second after_stale=$after_stale" \
+            "disabled=$disabled inherited=$inherited zero_dis=$zero_dis"
+    fi
+    rm -rf "$tmpdir"
+}
+
+test_log_maintenance_strict_missing_helper_and_unset_dir() {
+    # Under set -euo pipefail: (1) an unset ZFSUTILITIES_LOG_DIR returns cleanly
+    # without an unbound-variable abort; (2) a missing log_maintenance.py creates
+    # no stamp file and appends no "Could not find sibling script" WARN to the
+    # caller's session log; (3) a helper that exits non-zero does not fail bashinit.
+    local tmpdir wrapper rc1=0 rc2=0 rc3=0 out1="" log_content=""
+    tmpdir=$(mktemp -d)
+    mkdir -p "$tmpdir/empty" "$tmpdir/logs" "$tmpdir/sessions" "$tmpdir/fail"
+    wrapper="$tmpdir/unset_dir.sh"
+    {
+        echo '#!/usr/bin/bash'
+        echo 'set -euo pipefail'
+        echo "source \"$mydir/bin/bashinit\""
+        echo 'unset ZFSUTILITIES_LOG_DIR'
+        echo "export ZFSUTILITIES_SESSION_LOG_DIR=\"$tmpdir/sessions\""
+        echo 'export ZFSUTILITIES_LOG_MAINTENANCE_ALLOW_NONROOT=1'
+        echo 'bashinit'
+    } > "$wrapper"
+    chmod +x "$wrapper"
+    out1=$(unset ZFSUTILITIES_DISABLE_MIGRATION ZFSUTILITIES_LOG_INHERIT
+        "$wrapper" 2>&1) || rc1=$?
+
+    local missing_w="$tmpdir/missing_helper.sh"
+    {
+        echo '#!/usr/bin/bash'
+        echo 'set -euo pipefail'
+        echo "source \"$mydir/bin/bashinit\""
+        echo "mydir=\"$tmpdir/empty\""
+        echo "export ZFSUTILITIES_BIN_DIR=\"$tmpdir/empty\""
+        echo "export ZFSUTILITIES_CURRENT_BIN_DIR=\"$tmpdir/empty\""
+        echo "export ZFSUTILITIES_SYSTEM_LIB_DIR=\"$tmpdir/empty\""
+        echo "export ZFSUTILITIES_LOG_DIR=\"$tmpdir/logs\""
+        echo "export ZFSUTILITIES_SESSION_LOG_DIR=\"$tmpdir/sessions\""
+        echo 'export ZFSUTILITIES_LOG_MAINTENANCE_ALLOW_NONROOT=1'
+        echo 'bashinit'
+    } > "$missing_w"
+    chmod +x "$missing_w"
+    (unset ZFSUTILITIES_DISABLE_MIGRATION ZFSUTILITIES_LOG_INHERIT
+        "$missing_w" >/dev/null 2>&1) || rc2=$?
+    log_content=$(cat "$tmpdir/sessions"/*.log 2>/dev/null || true)
+
+    printf '%s\n' 'import sys; sys.exit(1)' > "$tmpdir/fail/log_maintenance.py"
+    local fail_w="$tmpdir/fail_helper.sh"
+    {
+        echo '#!/usr/bin/bash'
+        echo 'set -euo pipefail'
+        echo "source \"$mydir/bin/bashinit\""
+        echo "mydir=\"$tmpdir/fail\""
+        echo "export ZFSUTILITIES_LOG_DIR=\"$tmpdir/logs\""
+        echo "export ZFSUTILITIES_SESSION_LOG_DIR=\"$tmpdir/sessions\""
+        echo 'export ZFSUTILITIES_LOG_MAINTENANCE_ALLOW_NONROOT=1'
+        echo 'bashinit'
+    } > "$fail_w"
+    chmod +x "$fail_w"
+    (unset ZFSUTILITIES_DISABLE_MIGRATION ZFSUTILITIES_LOG_INHERIT
+        "$fail_w" >/dev/null 2>&1) || rc3=$?
+
+    test_start "log maintenance tolerates strict unset log dir, missing helper, and failing helper"
+    if [[ "$rc1" -eq 0 && "$rc2" -eq 0 && "$rc3" -eq 0 \
+        && "$out1" != *"unbound variable"* \
+        && "$log_content" != *"Could not find sibling script"* \
+        && -e "$tmpdir/logs/.log-maintenance" ]]; then
+        test_pass
+    else
+        test_fail "rc1=$rc1 rc2=$rc2 rc3=$rc3 out1='$out1' log='$log_content'"
+    fi
+    rm -rf "$tmpdir"
+}
+
+test_log_maintenance_missing_helper_leaves_no_stamp() {
+    local tmpdir wrapper rc=0
+    tmpdir=$(mktemp -d)
+    mkdir -p "$tmpdir/empty" "$tmpdir/logs" "$tmpdir/sessions"
+    wrapper="$tmpdir/missing.sh"
+    {
+        echo '#!/usr/bin/bash'
+        echo 'set -euo pipefail'
+        echo "source \"$mydir/bin/bashinit\""
+        echo "mydir=\"$tmpdir/empty\""
+        echo "export ZFSUTILITIES_BIN_DIR=\"$tmpdir/empty\""
+        echo "export ZFSUTILITIES_CURRENT_BIN_DIR=\"$tmpdir/empty\""
+        echo "export ZFSUTILITIES_SYSTEM_LIB_DIR=\"$tmpdir/empty\""
+        echo "export ZFSUTILITIES_LOG_DIR=\"$tmpdir/logs\""
+        echo "export ZFSUTILITIES_SESSION_LOG_DIR=\"$tmpdir/sessions\""
+        echo 'export ZFSUTILITIES_LOG_MAINTENANCE_ALLOW_NONROOT=1'
+        echo 'bashinit'
+    } > "$wrapper"
+    chmod +x "$wrapper"
+    (unset ZFSUTILITIES_DISABLE_MIGRATION ZFSUTILITIES_LOG_INHERIT
+        "$wrapper" >/dev/null 2>&1) || rc=$?
+    test_start "missing log_maintenance.py creates no daily stamp file"
+    if [[ "$rc" -eq 0 && ! -e "$tmpdir/logs/.log-maintenance" ]]; then
+        test_pass
+    else
+        test_fail "rc=$rc stamp=$(ls -la "$tmpdir/logs" 2>&1)"
+    fi
+    rm -rf "$tmpdir"
+}
+
+test_exit_trap_never_fires_in_terminated_subshell() {
+    # Regression (Bash 5.2): SIGTERM delivered to a freshly forked background
+    # subshell can fire the parent's inherited EXIT trap before bash clears
+    # traps in the child (the real root cause of zfshold's detached timer
+    # wiping its parent suite's mock state dir mid-run). _run_exit_traps must
+    # run handlers only when $BASHPID matches the arming shell's PID.
+    local tmpdir marker fired
+    tmpdir=$(mktemp -d)
+    marker="$tmpdir/fired"
+    bash -c '
+        source "$1"
+        marker="$2"
+        parent="$$"
+        append_exit_trap "echo \"\$BASHPID\" >> \"$marker\""
+        exec {tfd}<> <(:)
+        for _ in $(seq 1 150); do
+            (
+                exec >/dev/null 2>&1 </dev/null
+                read -t 5 -u "$tfd" _ </dev/null
+            ) &
+            p=$!
+            kill "$p" 2>/dev/null
+            wait "$p" 2>/dev/null
+        done
+    ' _ "$mydir/bin/bashinit" "$marker" 2>/dev/null
+    fired=$(wc -l < "$marker" 2>/dev/null || echo 0)
+    test_start "append_exit_trap handlers fire only in the arming shell, never in killed subshells"
+    if [[ "$fired" -eq 1 ]]; then
+        test_pass
+    else
+        test_fail "expected 1 exit-trap firing (parent only), got $fired: $(cat "$marker" 2>&1)"
     fi
     rm -rf "$tmpdir"
 }
@@ -716,6 +860,9 @@ test_calledbybash_from_stdin_payload
 test_no_session_log_export_when_log_file_unwritable
 test_session_log_exported_when_writable
 test_log_maintenance_runs_once_a_day
+test_log_maintenance_strict_missing_helper_and_unset_dir
+test_log_maintenance_missing_helper_leaves_no_stamp
+test_exit_trap_never_fires_in_terminated_subshell
 test_log_msg_silent_when_session_log_dir_removed
 test_paths_lib_follows_the_bashinit_being_sourced
 test_paths_lib_supplied_to_the_shell_is_kept

@@ -167,12 +167,24 @@ busy_probe_holds() {
 # Loop devices attached to a /dev/zvol device ($1): one "/dev/loopN: ..." line
 # each, from `losetup -j`. A wrapper so tests can stub the kernel-facing read.
 busy_loop_of_dev() {
+    [[ -e "$1" ]] || return 0
     losetup -j "$1" 2>/dev/null || true
 }
 
-# Every mount whose source is a loop device ($1) or one of its partitions.
+# Every mountpoint whose source is a loop device ($1) or one of its partitions,
+# including btrfs subvolume and bind mounts whose findmnt SOURCE carries a
+# "[/subvol]" suffix.
+# Regex: ^<dev>(p[0-9]+)?(\[.*\])?$
+# Purpose: Match the loop device, any numbered partition (pN), and any optional
+#          btrfs subvolume or bind suffix "[...]" without matching a sibling
+#          loop device whose name shares a prefix (e.g. /dev/loop1 vs /dev/loop10).
+# Example: "/dev/loop3p1[/subvol]" -> matches /dev/loop3, emits its TARGET
+#          "/dev/loop30p1" -> does not match /dev/loop3
 busy_loop_mounts() {
-    findmnt -rn -o SOURCE 2>/dev/null | grep -E "^${1//./\\.}(p[0-9]+)?$" || true
+    local dev_re="^${1//./\\.}(p[0-9]+)?(\\[.*\\])?$"
+    findmnt -rn -o SOURCE,TARGET 2>/dev/null \
+        | awk -v re="$dev_re" '$1 ~ re { sub(/^[^[:space:]]+[[:space:]]+/, ""); print }' \
+        || true
 }
 
 # Record the loop devices attached to one /dev/zvol device ($1); $2 names the
@@ -529,19 +541,21 @@ _busy_detach_all() {
 # them. The volume's snapshot devices stay exposed until the Datasets page
 # releases them at its next start.
 _busy_detach_loops() {
-    local entry loop_dev part ok=true
+    local entry loop_dev part ok=true loop_ok
     for entry in "${busy_loop_devs[@]}"; do
         loop_dev="${entry%%|*}"
+        loop_ok=true
         while IFS= read -r part; do
             [[ -n "$part" ]] || continue
             if umount "$part" 2>/dev/null; then
                 log_msg "INFO: ✓ Unmounted ${part}"
             else
                 log_msg "WARN: Could not unmount ${part}"
+                loop_ok=false
                 ok=false
             fi
         done < <(busy_loop_mounts "$loop_dev")
-        [[ "$ok" == true ]] || continue
+        [[ "$loop_ok" == true ]] || continue
         if losetup -d "$loop_dev" 2>/dev/null; then
             log_msg "INFO: ✓ Detached ${loop_dev}"
         else

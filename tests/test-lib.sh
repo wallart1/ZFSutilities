@@ -75,14 +75,25 @@ fi
 # artifacts. Failed or crashed suites keep their log for post-mortem;
 # green runs delete both artifacts instead of littering /tmp.
 _test_lib_cleanup() {
-    [[ -n "${_mock_zfs_state_dir:-}" ]] && rm -rf "$_mock_zfs_state_dir"
+    # Defense in depth: only the suite's own top-level shell owns the state
+    # directory, lock dir, and test log. A subshell must never remove them.
+    [[ "$BASHPID" = "$$" ]] || return 0
+    if [[ -n "${_mock_zfs_state_dir:-}" ]]; then
+        if [[ -n "${_test_lib_state_lock:-}" ]]; then
+            # The lock file goes with the directory it kept live.
+            rm -rf -- "$_mock_zfs_state_dir" "$_test_lib_state_lock"
+        else
+            rm -rf -- "$_mock_zfs_state_dir"
+        fi
+    fi
     rm -rf "${ZFSUTILITIES_LOCK_DIR:-}"
     if [[ "${TESTS_FAILED:-0}" -gt 0 || "${_TEST_SUMMARY_RC:-1}" -ne 0 ]]; then
         # Stamp the retained log non-empty: a run that produced no
         # log_msg output would otherwise leave a 0-byte log that the
         # next suite's source-time empty-log sweep reaps, taking the
-        # post-mortem with it.
-        echo "=== suite failed; log retained for post-mortem $(date '+%Y-%m-%d %H:%M:%S') ===" \
+        # post-mortem with it. The script and pid say whose log it is.
+        echo "=== suite failed ($0, pid $$);" \
+            "log retained for post-mortem $(date '+%Y-%m-%d %H:%M:%S') ===" \
             >> "${_TEST_LOG_FILE}"
         echo "Test log retained for post-mortem: ${_TEST_LOG_FILE}" >&2
     else
@@ -400,27 +411,137 @@ mock_size_to_bytes() {
 _mock_zpool_list=""
 _mock_zfs_last_sequence=""  # tracks -s / -S passed to zfs list
 _mock_zfs_guid_list=""
-_mock_zfs_state_dir="/tmp/mock_zfs_state_$$"
-# Reap orphaned state dirs left by suites that died through an untrapped
-# signal (harness interrupt, session kill): a signal-killed bash never runs
-# its EXIT trap, so its dir survives (empty when the kill landed before any
-# mock use). A dir whose owning pid is gone holds mock data only — no
-# post-mortem value — while a live pid's dir belongs to a running suite and
-# is left alone. Sweeping at source time keeps /tmp at zero litter without
-# waiting for pid reuse (pid_max is in the millions).
-for _stale_state_dir in /tmp/mock_zfs_state_*; do
-    [[ -e "$_stale_state_dir" ]] || continue
-    _stale_state_pid="${_stale_state_dir##*/mock_zfs_state_}"
-    [[ "$_stale_state_pid" =~ ^[0-9]+$ ]] || continue
-    kill -0 "$_stale_state_pid" 2>/dev/null || rm -rf "$_stale_state_dir"
-done
-# Same treatment for per-PID test logs: a suite that died through an
-# untrapped signal — or a test-spawned child that sources test-lib and
-# exits before test_summary — leaves an EMPTY log behind. Empty carries no
-# post-mortem, so reap empty logs whose owning pid is gone; a non-empty
-# log of a dead suite is a real post-mortem and always stays (a failed
-# suite's retained log is stamped non-empty by _test_lib_cleanup, so
-# retention always survives this sweep).
+# The suite's mock state directory (_mock_zfs_state_dir): the files the
+# zfs mock and the suites keep state in across subshells and child
+# processes, which cannot pass an array on. Named for the owning pid;
+# _test_lib_claim_state_dir creates it once per process and records the
+# lock file it holds in _test_lib_state_lock (empty without one).
+
+# Remove the mock state directories no suite uses any more. A suite killed
+# through an untrapped signal (harness interrupt, session kill) cannot run
+# its EXIT-trap cleanup, so its directory survives it; a dead suite's
+# directory holds mock data only — no post-mortem value. A directory is
+# live while a suite holds its lock file (/tmp/.<directory name>.lock), so
+# liveness is read from the lock and never from the pid in the name: a
+# directory goes only while this sweep holds that lock, which a live
+# suite's holder forbids whatever its pid answers. A directory without a
+# lock file is one from before the lock existed, or one whose creation was
+# interrupted; it goes once it has stood unchanged for an hour.
+function _test_lib_sweep_stale_state_dirs {
+    local _dir _lock _have_flock=0
+    type -P flock >/dev/null 2>&1 && _have_flock=1
+    for _dir in /tmp/mock_zfs_state_*; do
+        [[ -d "$_dir" && ! -L "$_dir" ]] || continue
+        # Regex: ^mock_zfs_state_[0-9]+(\.[A-Za-z0-9]+)?$
+        # Purpose: Match the names this library gives a state directory — a
+        #          pid, or a pid and the suffix of a private name — and
+        #          nothing else that happens to share the prefix.
+        # Example: "mock_zfs_state_4321" -> match, then judged
+        #          "mock_zfs_state_4321.aB3dEf6h" -> match, then judged
+        #          "mock_zfs_state_notes" -> no match, left alone
+        [[ "${_dir##*/}" =~ ^mock_zfs_state_[0-9]+(\.[A-Za-z0-9]+)?$ ]] || continue
+        # This shell's own directory is kept by the lock its top-level
+        # shell holds; testing it again would only cost a fork.
+        [[ "$_dir" == "${_mock_zfs_state_dir:-}" ]] && continue
+        _lock="/tmp/.${_dir##*/}.lock"
+        if [[ -e "$_lock" ]]; then
+            # flock runs its command only once it holds the lock: a live
+            # suite holds it, so its directory stays.
+            if (( _have_flock )); then
+                flock -n "$_lock" rm -rf -- "$_dir" "$_lock" 2>/dev/null || true
+            fi
+        else
+            find "$_dir" -maxdepth 0 -mmin +60 -exec rm -rf -- {} + 2>/dev/null || true
+        fi
+    done
+    return 0
+}
+
+# Take, for the life of this shell, the lock file named by $1: an exclusive
+# flock on a descriptor the shell keeps open, so a child that inherits the
+# descriptor keeps the directory live until it ends too. Verifies that the
+# locked descriptor still refers to the file at $1 (guards against a sweeper
+# unlinking the file between open and flock). Returns 1, with nothing held,
+# when the lock is held elsewhere, was unlinked, or cannot be opened.
+# flock must be installed (the caller checks).
+function _test_lib_lock_state_dir {
+    local _lock="$1" _fd="" _path_id="" _fd_id=""
+    if ! { exec {_fd}>"$_lock"; } 2>/dev/null; then
+        return 1
+    fi
+    if ! flock -n "$_fd" 2>/dev/null; then
+        exec {_fd}>&-
+        return 1
+    fi
+    _path_id="$(stat -c '%d:%i' "$_lock" 2>/dev/null || true)"
+    _fd_id="$(stat -Lc '%d:%i' "/dev/fd/$_fd" 2>/dev/null || true)"
+    if [[ -z "$_path_id" || "$_path_id" != "$_fd_id" ]]; then
+        exec {_fd}>&-
+        return 1
+    fi
+    _test_lib_state_lock="$_lock"
+    return 0
+}
+
+# Create this process's mock state directory, empty. In the suite's own
+# shell the lock is taken first, so the directory never exists without the
+# holder that keeps it live, and whatever is found under the name is a
+# leftover of a suite that died with this pid. A name another live process
+# holds gets a private directory instead: two processes never share one. A
+# subshell that re-sources the library shares the claim of the shell it
+# came from.
+function _test_lib_claim_state_dir {
+    _test_lib_state_armed=1
+    _test_lib_state_lock=""
+    local _primary="/tmp/mock_zfs_state_$$"
+    if [[ "$BASHPID" != "$$" ]]; then
+        _mock_zfs_state_dir="$_primary"
+        mkdir -p -- "$_mock_zfs_state_dir"
+        return 0
+    fi
+    if type -P flock >/dev/null 2>&1; then
+        if _test_lib_lock_state_dir "/tmp/.${_primary##*/}.lock"; then
+            _mock_zfs_state_dir="$_primary"
+            rm -rf -- "$_mock_zfs_state_dir"
+            mkdir -p -- "$_mock_zfs_state_dir"
+            return 0
+        fi
+        # The name is taken (or raced an unlink): claim a private directory
+        # without ever touching the primary path.
+        local _private=""
+        _private="$(mktemp -d "/tmp/mock_zfs_state_$$.XXXXXXXX")" || {
+            _mock_zfs_state_dir=""
+            return 1
+        }
+        _test_lib_lock_state_dir "/tmp/.${_private##*/}.lock" || true
+        _mock_zfs_state_dir="$_private"
+        return 0
+    fi
+    _mock_zfs_state_dir="$_primary"
+    rm -rf -- "$_mock_zfs_state_dir"
+    mkdir -p -- "$_mock_zfs_state_dir"
+    return 0
+}
+
+_test_lib_sweep_stale_state_dirs
+if [[ -z "${_test_lib_state_armed:-}" ]]; then
+    _test_lib_claim_state_dir
+else
+    # A subshell that re-sources the library, or the suite's own shell on a
+    # second source: the claim made earlier stands.
+    mkdir -p -- "$_mock_zfs_state_dir"
+fi
+
+# A related sweep for per-PID test logs. The pid may answer for a log: an
+# empty log of a live suite comes back with its next write, so a wrong
+# answer costs nothing there — unlike a state directory, which is why that
+# one is judged by lock. A suite that died through an untrapped signal —
+# or a test-spawned child that sources test-lib and exits before
+# test_summary — leaves an EMPTY log behind. Empty carries no post-mortem,
+# so reap empty logs whose owning pid is gone; a non-empty log of a dead
+# suite is a real post-mortem and always stays (a failed suite's retained
+# log is stamped non-empty by _test_lib_cleanup, so retention always
+# survives this sweep).
 for _stale_log in /tmp/zfsutilities-test-*.log; do
     [[ -f "$_stale_log" && ! -s "$_stale_log" ]] || continue
     _stale_state_pid="${_stale_log##*/zfsutilities-test-}"
@@ -428,8 +549,7 @@ for _stale_log in /tmp/zfsutilities-test-*.log; do
     [[ "$_stale_state_pid" =~ ^[0-9]+$ ]] || continue
     kill -0 "$_stale_state_pid" 2>/dev/null || rm -f "$_stale_log"
 done
-unset _stale_state_dir _stale_state_pid _stale_log
-mkdir -p "$_mock_zfs_state_dir"
+unset _stale_state_pid _stale_log
 
 # Hermetic default for the per-enclosure rate resolver (lib/enclosure_rate.py,
 # consulted by lib/transfer-lib.sh, lib/archive-engine.sh, and the straggler

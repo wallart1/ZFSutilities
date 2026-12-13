@@ -748,6 +748,7 @@ Releases holds matching tag patterns (used by the offsite release pipeline), or 
 | `INFO: Hold on '<snapshot>' is waiting: <finding>` | Non-interactive, and `ZFSLOCK_HEADLESS_WAIT_SECONDS` is above zero. A slow hold is being waited for; one line per finding, logged once when the wait starts | Nothing to do; the run continues when the hold completes |
 | `WARN: Hold on '<snapshot>' is waiting: <finding>` | Non-interactive. The wait for a slow hold is over; the findings are logged again because they may have changed since the wait started | The run aborts with the FATAL line below; address the named transfer, scan, or stuck process |
 | `FATAL: Hold on '<snapshot>' did not complete in non-interactive mode; waited <n>s. Aborting.` | A slow hold outlived `ZFSLOCK_HEADLESS_WAIT_SECONDS` (zero by default, which aborts at once) | Return 1; the operation ends |
+| `FATAL: Hold on '<snapshot>' did not complete in non-interactive mode; the clock cannot be read, so the wait has no end. Aborting.` | Non-interactive, `ZFSLOCK_HEADLESS_WAIT_SECONDS` is above zero, and `date` gave no answer: the wait for a slow hold cannot be bounded, so it is not started or continued | Return 1; the operation ends; check that `date` runs for the user the run belongs to |
 | `WARN: Stopped waiting for hold <tag> on <snap> after <n>s` | Interactive. The operator chose `S`; this snapshot stays unheld | The call returns 1; add the hold later or rerun |
 | `WARN: Abort chosen while waiting for hold <tag> on <snap>` | Interactive. The operator chose `A` | The operation ends with `FATAL: Aborting hold operation on <dataset>` |
 | `FATAL: Aborting hold operation on <dataset>` | A slow hold ended the call by abort | Return 1; the lock is released |
@@ -2458,6 +2459,7 @@ Temporary exposure of a volume's snapshot devices while one of its snapshots is 
 | -------------- | ------- | -------- |
 | `INFO: Exposed the snapshot devices of ...` | A volume's `snapdev` was set to `visible` so one of its snapshots can be mounted; the volume's own setting is recorded first | Informational |
 | `INFO: Hid the snapshot devices of ...` | The last attached snapshot of the volume detached, and the volume's own `snapdev` setting is back | Informational |
+| `INFO: Released the snapshot-device record of ...` | The volume's `snapdev` was already restored by hand or the volume no longer exists, so the stale exposure record was dropped | Informational |
 | `WARN: Could not read the snapshot-device record ...: ...` | The record of exposed volumes is unreadable or malformed; it reads as empty | Check the named file |
 | `WARN: Could not write the snapshot-device record ...: ...` | The record could not be written; a volume is never exposed without its record | The mount that needed it is refused |
 | `FATAL: Error finding loop device for ...: ...` / `FATAL: Error listing partitions on ...: ...` | Loop device/partition lookup raised | Volume detach aborted |
@@ -3209,6 +3211,7 @@ Rewrite Data's copy-and-swap through the Migrate engine, used where `zfs rewrite
 | `WARN: Rewrite Data cannot copy a pool root (...) — select its datasets instead, children first` | A pool row was selected | Nothing changed; select the datasets |
 | `WARN: Pool ... hosts the root filesystem — its datasets cannot be copied with Migrate` | The source pool holds `/` | Nothing changed |
 | `WARN: Pool ... is not a managed pool — its datasets cannot be copied` | The pool is not registered and online in the Pool Registry | Register the pool, or leave it |
+| `WARN: Rewrite Data cannot copy the selection: resolve the interrupted migration of ... first` | Every selected dataset has an interrupted migration and the operator chose "Not now" in the recovery dialog | Finish or roll back the named migration(s) before retrying Rewrite Data |
 | `WARN: Rewrite Data cannot copy the selection with Migrate: ...` | No route can run: a parent dataset still has children, a name is gone, or neither the pool nor any holding pool has room | Nothing changed; act on the named problem |
 | `INFO: Rewrite Data cancelled; nothing was changed` | The user chose Cancel in the confirm dialog | Informational |
 | `INFO: Rewrite Data: zfs rewrite is not available (...) — copying N dataset(s) of ... with Migrate` | The user confirmed; the Migrate chain starts | Follow the swap prompt and the Migrate messages |
@@ -3258,6 +3261,14 @@ Writes the logrotate drop-in that rotates the persistent cron and scrub-manager 
 | -------------- | ------- | -------- |
 | `VERB: Logrotate file updated: ...` | The logrotate drop-in was successfully (re)written | Informational |
 | `FATAL: Could not write logrotate file ...: ...` | OSError writing the drop-in | Exception re-raised; the caller shows an error dialog (convergence catches it and continues) |
+
+### [log_maintenance](../commands-and-modules/python-modules.md#log_maintenancepy)
+
+Daily log housekeeping invoked once a day by `bashinit` on CLI-only hosts.
+
+| Message prefix | Meaning | Response |
+| -------------- | ------- | -------- |
+| `WARN: Log maintenance failed: ...` | Loading config, pruning session logs, or converging logrotate raised an error | Daily housekeeping exited non-zero; check config and `/var/log/zfsutilities` permissions |
 
 ### [alignment_page](../commands-and-modules/python-modules.md#alignment_pagepy)
 

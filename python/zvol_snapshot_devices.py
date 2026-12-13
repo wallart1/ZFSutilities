@@ -69,6 +69,10 @@ def save_exposures(exposures: dict[str, dict[str, str]], state_path: str | None 
             json.dump({"volumes": exposures}, handle, indent=2)
         os.replace(temporary, path)
     except OSError as exc:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
         log_msg(f"WARN: Could not write the snapshot-device record {path}: {exc}")
         return False
     return True
@@ -80,13 +84,21 @@ def snapshot_devices_attached(repo, volume: str) -> bool:
     The loop listing is matched by device id: losetup names the resolved
     /dev/zd device, never the /dev/zvol path. Also True when that cannot be
     read: an unverifiable volume is never treated as free to release.
+    A volume that no longer exists has no snapshot devices left to protect
+    and returns False so its record can be dropped.
     """
     try:
         attached = repo.loop_attached_backing_ids()
+        if attached is None:
+            return True
         if not attached:
             return False
         prefix = f"{volume}@"
-        for row in repo.list_snapshots(volume, depth=1):
+        try:
+            rows = repo.list_snapshots(volume, depth=1)
+        except subprocess.CalledProcessError as exc:
+            return "does not exist" not in (exc.stderr or "")
+        for row in rows:
             if (
                 row.name.startswith(prefix)
                 and block_device_id(zvol_device_path(row.name)) in attached
@@ -142,10 +154,14 @@ def release_volume_snapshots(repo, volume: str, state_path: str | None = None) -
         value = ""  # the volume itself is gone; its record has nothing left to restore
     except FileNotFoundError:
         return f"could not read snapdev on {volume}"
-    if value == _VISIBLE and not _restore(repo, volume, record):
-        return f"could not restore snapdev on {volume}"
-    _forget(state_path, volume)
-    log_msg(f"INFO: Hid the snapshot devices of {volume}")
+    if value == _VISIBLE:
+        if not _restore(repo, volume, record):
+            return f"could not restore snapdev on {volume}"
+        _forget(state_path, volume)
+        log_msg(f"INFO: Hid the snapshot devices of {volume}")
+    else:
+        _forget(state_path, volume)
+        log_msg(f"INFO: Released the snapshot-device record of {volume}")
     return None
 
 

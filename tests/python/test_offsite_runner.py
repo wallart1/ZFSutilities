@@ -361,6 +361,12 @@ class TestBuildOffsiteStepCommand(unittest.TestCase):
         self.assertIn('autoproceed="N"', script)
         self.assertNotIn('autoproceed="Y"', script)
 
+    def test_autoproceed_normalizes_blank_none_and_whitespace(self):
+        for raw, expected in ((None, "Y"), ("", "Y"), ("   ", "Y"), (" N ", "N"), (" Y ", "Y")):
+            with self.subTest(raw=raw):
+                script = self._build({"autoproceed": raw}).command[2]
+                self.assertIn(f'autoproceed="{expected}"', script)
+
     def test_includes_startwith_and_endwith(self):
         step = self._build({"startwith": "vm", "endwith": "disk"})
         script = step.command[2]

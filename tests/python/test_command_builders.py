@@ -643,6 +643,14 @@ class TestBuildSendReceiveCommand(unittest.TestCase):
         self.assertIn('autoproceed="N"', step.command[2])
         self.assertNotIn('autoproceed="Y"', step.command[2])
 
+    def test_autoproceed_normalizes_blank_none_and_whitespace(self):
+        for raw, expected in ((None, "Y"), ("", "Y"), ("   ", "Y"), (" N ", "N"), (" Y ", "Y")):
+            with self.subTest(raw=raw):
+                step = command_builders.build_send_receive_command(
+                    "src", "dst", {"autoproceed": raw}, "/bin", "@snap"
+                )
+                self.assertIn(f'autoproceed="{expected}"', step.command[2])
+
     def test_includes_array(self):
         variables = {"includes": "foo bar"}
         step = command_builders.build_send_receive_command("src", "dst", variables, "/bin", "@snap")

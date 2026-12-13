@@ -198,6 +198,13 @@ class TestCreateDatasetsPage(unittest.TestCase):
 class TestRefreshDatasetsPage(unittest.TestCase):
     """refresh_datasets_page loads online pools into the tree."""
 
+    def setUp(self):
+        # Prevent refresh_datasets_page from reading the host's live exposure
+        # file or flipping the module-level one-shot flag across tests.
+        patcher = patch.object(dp, "_release_stale_snapshot_devices")
+        self._mock_release_stale = patcher.start()
+        self.addCleanup(patcher.stop)
+
     def _make_app(self):
         app = MagicMock()
         app.ctx.zfs_repository = MagicMock()
@@ -238,6 +245,7 @@ class TestRefreshDatasetsPage(unittest.TestCase):
         ):
             dp.refresh_datasets_page(app)
 
+        self._mock_release_stale.assert_called_once_with(app)
         app.ctx.zfs_repository.list_pools.assert_called_once()
         app.ctx.zfs_repository.list_datasets.assert_any_call(pool="tank", depth=0)
         app.ctx.zfs_repository.list_datasets.assert_any_call(pool="backup", depth=0)
@@ -897,6 +905,11 @@ if __name__ == "__main__":
 class TestRefreshDatasetsPageSearch(unittest.TestCase):
     """refresh_datasets_page re-runs an active search after repopulating."""
 
+    def setUp(self):
+        patcher = patch.object(dp, "_release_stale_snapshot_devices")
+        self._mock_release_stale = patcher.start()
+        self.addCleanup(patcher.stop)
+
     def _make_app(self):
         app = MagicMock()
         app.ctx.zfs_repository = MagicMock()
@@ -1512,7 +1525,9 @@ class TestUpdateMountedStatesVolumes(unittest.TestCase):
         repo = MagicMock()
         # The listing answers with device ids: for a backing file attached
         # through a /dev/zvol path, losetup names the resolved /dev/zd device.
-        repo.loop_attached_backing_ids.return_value = {self._DEVICES[path] for path in loop_paths}
+        repo.loop_attached_backing_ids.return_value = (
+            None if loop_paths is None else {self._DEVICES[path] for path in loop_paths}
+        )
 
         app = MagicMock()
         app.datasets_store = store
@@ -1538,6 +1553,11 @@ class TestUpdateMountedStatesVolumes(unittest.TestCase):
         self.assertTrue(flags[8])
         self.assertIsNone(flags[9])
 
+    def test_none_loop_listing_renders_volume_unmounted(self):
+        flags, _repo = self._run_with_loops(None)
+        self.assertFalse(flags[8])
+        self.assertEqual(flags[9], dp.UNMOUNTED_FG)
+
 
 class TestUpdateMountedStatesVolumeSnapshots(unittest.TestCase):
     """update_mounted_states derives a volume snapshot's flag from loop state."""
@@ -1560,9 +1580,18 @@ class TestUpdateMountedStatesVolumeSnapshots(unittest.TestCase):
         vol = _make_iter("vm-100-disk-0", "volume", root)
         snap = _make_iter("@snap1", "snapshot", vol)
         part = _make_iter("loop1p1", "ext4", snap)
+        hold = _make_iter("offsite-dest", "hold", snap)
+        placeholder = _make_iter("(no holds)", "", snap)
 
-        children = {root: [vol], vol: [snap], snap: [part], part: []}
-        siblings = {vol: None, snap: None, part: None}
+        children = {
+            root: [vol],
+            vol: [snap],
+            snap: [part, hold, placeholder],
+            part: [],
+            hold: [],
+            placeholder: [],
+        }
+        siblings = {vol: None, snap: None, part: hold, hold: placeholder, placeholder: None}
 
         def _get_value(it, col):
             if col == 0:
@@ -1585,8 +1614,12 @@ class TestUpdateMountedStatesVolumeSnapshots(unittest.TestCase):
         store.set = _set
 
         repo = MagicMock()
-        repo.loop_attached_backing_ids.return_value = {self._DEVICES[path] for path in loop_paths}
-        repo.device_mountpoint = lambda dev: "/mnt/x" if dev == mounted_partition else None
+        repo.loop_attached_backing_ids.return_value = (
+            None if loop_paths is None else {self._DEVICES[path] for path in loop_paths}
+        )
+        repo.device_mountpoint = MagicMock(
+            side_effect=lambda dev: "/mnt/x" if dev == mounted_partition else None
+        )
 
         app = MagicMock()
         app.datasets_store = store
@@ -1621,9 +1654,18 @@ class TestUpdateMountedStatesVolumeSnapshots(unittest.TestCase):
         self.assertFalse(flags["@snap1"][8])
 
     def test_partition_under_volume_snapshot_follows_findmnt(self):
-        flags, _repo = self._run_with_loops({self._SNAP_DEV}, mounted_partition="/dev/loop1p1")
+        flags, repo = self._run_with_loops({self._SNAP_DEV}, mounted_partition="/dev/loop1p1")
         self.assertTrue(flags["loop1p1"][8])
         self.assertTrue(flags["@snap1"][8])
+        # Hold rows and placeholders under a volume snapshot must never be probed
+        # as /dev/<name> loop devices.
+        probed = [c.args[0] for c in repo.device_mountpoint.call_args_list]
+        self.assertEqual(probed, ["/dev/loop1p1"])
+
+    def test_none_loop_listing_renders_volume_snapshot_unmounted(self):
+        flags, _repo = self._run_with_loops(None)
+        self.assertFalse(flags["@snap1"][8])
+        self.assertEqual(flags["@snap1"][9], dp.UNMOUNTED_FG)
 
 
 class TestReleaseStaleSnapshotDevices(unittest.TestCase):
@@ -1889,7 +1931,10 @@ class TestProfileActions(unittest.TestCase):
             {"type": "dataset", "name": "tank/vol0", "zfs_type": "volume", "mounted": "-"},
         ]
         app = self._handler_app(items)
+        fake_handoff = MagicMock()
+        fake_mod = SimpleNamespace(on_rewrite_migrate_handoff=fake_handoff)
         with (
+            patch.dict("sys.modules", {"rewrite_handoff": fake_mod}),
             patch.object(dp, "get_tree_selection_items", return_value=items),
             patch.object(dp, "on_rewrite_data") as rewrite,
         ):
@@ -1897,6 +1942,11 @@ class TestProfileActions(unittest.TestCase):
         rewrite.assert_called_once()
         passed = rewrite.call_args.args[1]
         self.assertEqual([d["name"] for d in passed], ["tank/a", "tank/vol0"])
+        # Calling the wired fallback delegates to rewrite_handoff without
+        # importing real GTK in this mock-GTK suite.
+        fallback = rewrite.call_args.kwargs["fallback"]
+        fallback([passed[1]], ["volumes cannot use zfs rewrite"])
+        fake_handoff.assert_called_once_with(app, [passed[1]], ["volumes cannot use zfs rewrite"])
 
     def test_manage_profiles_opens_dialog(self):
         app = self._handler_app([])

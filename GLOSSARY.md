@@ -306,18 +306,6 @@ where a second job could slip in — a restore destroying the destination
 another restore is preparing. A weaker request never weakens the held
 lock.
 
-## device filter
-
-The setting `global_filter` in LVM's configuration file
-(`/etc/lvm/lvm.conf`). It tells LVM which disk devices it may read, so it
-never scans the others. On a compute node the VM disks arrive as block
-devices too, and each VM holds volume groups of its own; without a
-filter the host's LVM reads those as well and warns about groups that
-carry the same name as the host's. An allow-list filter (the kind the
-`lvm-filter` task of `node-fixups-0.145.3` writes) names the few
-devices that back the host's own root volume group and rejects every
-other device.
-
 ## deferred destruction
 
 `zfs destroy -d`: marks a held snapshot for deletion instead of
@@ -357,6 +345,18 @@ The JSON document the dependency-submission API accepts: one named group of
 packages per manifest, each with a package URL. `.github/workflows/dependency-graph.yml`
 builds one from `check-prerequisites --list-prerequisites` on every push to
 `main` and submits it, so the newest snapshot replaces the previous one.
+
+## device filter
+
+The setting `global_filter` in LVM's configuration file
+(`/etc/lvm/lvm.conf`). It tells LVM which disk devices it may read, so it
+never scans the others. On a compute node the VM disks arrive as block
+devices too, and each VM holds volume groups of its own; without a
+filter the host's LVM reads those as well and warns about groups that
+carry the same name as the host's. An allow-list filter (the kind the
+`lvm-filter` task of `node-fixups-0.145.3` writes) names the few
+devices that back the host's own root volume group and rejects every
+other device.
 
 ## dp module identity
 
@@ -599,16 +599,6 @@ implementation. House style now uses the word sparingly in agent
 reports (name the pattern plainly instead), but the developer docs
 still use it freely.
 
-## initramfs
-
-The small file system Linux loads at boot, before the real root
-filesystem is mounted. It holds the drivers and tools the boot needs
-to find and mount the root. When the root filesystem is on an LVM
-logical volume, the initramfs carries its own copy of LVM's
-configuration file, so a change to `/etc/lvm/lvm.conf` takes effect at
-boot only after the initramfs images are rebuilt
-(`update-initramfs -u -k all`).
-
 ## idle bound
 
 The longest the transfer pacer waits for a peer that is connected but
@@ -636,6 +626,16 @@ migration's re-run resumes an interrupted copy-back from it. While the
 original is gone, the [staging copy](#staging-copy) is the only complete
 data, so the migration can then be finished or rolled back, but not
 discarded.
+
+## initramfs
+
+The small file system Linux loads at boot, before the real root
+filesystem is mounted. It holds the drivers and tools the boot needs
+to find and mount the root. When the root filesystem is on an LVM
+logical volume, the initramfs carries its own copy of LVM's
+configuration file, so a change to `/etc/lvm/lvm.conf` takes effect at
+boot only after the initramfs images are rebuilt
+(`update-initramfs -u -k all`).
 
 ## input hold
 
@@ -1447,6 +1447,15 @@ one of the volume's snapshots is attached to a [loop device](#loop-device) and
 restores the volume's own setting afterwards. A snapshot device gives a
 point-in-time copy of the volume, safe to browse while the volume is in use.
 
+## spike
+
+A small throwaway script that answers one technical question before a
+design is chosen, such as "does this chart library embed in the GUI, and
+what does a redraw cost?" A spike is neither product code nor a test.
+Once the docs record the decision and the tests cover the behaviour, the
+spike is retired. The developer guide's GUI Charting page records the
+spikes behind the GUI charts; their scripts were removed on 2026-12-09.
+
 ## SSH connection reuse (ControlMaster)
 
 OpenSSH's connection multiplexing: the first `ssh` to a host starts a
@@ -1464,15 +1473,6 @@ per tick, which flooded the compute node's journal (~14,000 lines/hour at
 the 30 s default). With reuse plus the batched probe
 (`dashboard_page._probe_remote_host`), a refresh rides one existing
 connection and the poll becomes invisible in the remote journal.
-
-## spike
-
-A small throwaway script that answers one technical question before a
-design is chosen, such as "does this chart library embed in the GUI, and
-what does a redraw cost?" A spike is neither product code nor a test.
-Once the docs record the decision and the tests cover the behaviour, the
-spike is retired. The developer guide's GUI Charting page records the
-spikes behind the GUI charts; their scripts were removed on 2026-12-09.
 
 ## staging copy
 

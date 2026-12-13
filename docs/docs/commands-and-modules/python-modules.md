@@ -360,9 +360,9 @@ and tests easy to mock.
 | `loop_detach(loop_dev)`                  | Detach a loop device (`losetup -d`); returns success/failure                                                                                           |
 | `loop_partitions(loop_dev)`              | Parse `lsblk --json` into `LoopPartition` entries (partitions, or the bare device when there is no partition table)                                    |
 | `wait_for_device(path, timeout_s=30.0)`    | Wait until a device path exists, or the timeout passes; returns success/failure                                                                          |
-| `kernel_messages(since=None)`              | Return the current boot's kernel messages, oldest first (`journalctl`); an unreadable journal gives an empty list                                        |
+| `kernel_messages(since=None)`              | Return the current boot's kernel messages, oldest first (`journalctl`, 15 s timeout); an unreadable or timed-out journal gives an empty list             |
 | `block_device_id(path)`                     | Return a block device's id (`st_rdev`), or `None` for a missing path or a plain file                                                                          |
-| `loop_attached_backing_ids()`               | Return the device ids behind all attached loop devices, matched by id and never by the listed name (util-linux 2.40 and later list the resolved `/dev/zd` device); empty when losetup fails |
+| `loop_attached_backing_ids()`               | Return the device ids behind all attached loop devices, matched by id and never by the listed name (util-linux 2.40 and later list the resolved `/dev/zd` device); returns `None` when `losetup` fails so callers can distinguish a failed read from "nothing attached" |
 | `device_mountpoint(device)`              | Return the mountpoint a block device is mounted at, or `None` (`findmnt`)                                                                              |
 | `newest_snapshot(dataset)`                 | Return the short name of the dataset's newest snapshot, or `None` when it has none                                                                       |
 | `build_create_pool_command()`            | Pure `zpool create` argv builder (by-id paths, topology minimums, ashift, `-O` dataset and `-o` pool options from a pool profile)                       |
@@ -1702,16 +1702,17 @@ passes it in as the `fallback` of `on_rewrite_data`.
 | --------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
 | `route_options(pool, facts, selected, holding_pools, pool_free, root_pool)` | The routes that can run — in the pool, then each holding pool — with their plans; when none can, the distinct problems. A parent with children is reported once |
 | `confirm_handoff(app, pool, names, reasons, options)`                       | Say why `zfs rewrite` cannot be used and what happens instead; Cancel is the default; the route picker appears only for several routes; the pool name must be typed. Returns the chosen option or `None` |
-| `on_rewrite_migrate_handoff(app, datasets, reasons)`                        | Refuse what Migrate cannot copy (several pools, a pool root, the root-filesystem pool, an unmanaged pool), offer recovery for an unfinished migration of a selected dataset, then confirm and hand a `DatasetMigrationRequest` to `on_dataset_migrate` |
+| `on_rewrite_migrate_handoff(app, datasets, reasons)`                        | Refuse what Migrate cannot copy (several pools, a pool root, the root-filesystem pool, an unmanaged pool), offer recovery for an unfinished migration of a selected dataset (if deferred, hold that dataset back from the selection and warn when none remain), then confirm and hand a `DatasetMigrationRequest` to `on_dataset_migrate` |
 
 **Called modules / imported helpers:**
 
-| Module                   | Purpose in this module                                          |
-| ------------------------ | --------------------------------------------------------------- |
-| `dataset_migrate`        | `plan_dataset_migrations`, the request and the preset constants |
+| Module                    | Purpose in this module                                          |
+| ------------------------- | --------------------------------------------------------------- |
+| `dataset_migrate`         | `plan_dataset_migrations`, the request and the preset constants |
 | `dataset_migrate_dialogs` | `load_dataset_facts`, `on_dataset_migrate`, the recovery dialog |
-| `pool_migrate_dialogs`   | `pending_migrations_for`, the root-pool lookup                  |
-| `disks_page`             | `managed_display_pool_names`                                    |
+| `pool_migrate_dialogs`    | `pending_migrations_for`, the root-pool lookup                  |
+| `disks_page`              | `managed_display_pool_names`                                    |
+| `zfs_repository`          | `parse_zfs_bytes` for human-scaled pool free space              |
 
 ---
 
@@ -2793,14 +2794,15 @@ root, directly-executed script. A retention of 0 keeps every session log.
 | Function                      | Purpose                                                                  |
 | ----------------------------- | ------------------------------------------------------------------------ |
 | `run_log_maintenance(config)` | Prune session logs past `log_retention_days`, then converge the drop-ins |
-| `main()`                      | CLI entry point used by `bashinit`                                       |
+| `main()`                      | CLI entry point used by `bashinit`; logs a `WARN` and returns 1 on error |
 
 **Called modules / imported helpers:**
 
-| Module         | Purpose in this module                                             |
-| -------------- | ------------------------------------------------------------------ |
-| `config_core`  | `load_config`, `get_log_retention_days`, `prune_old_logs`          |
-| `cron_manager` | `converge_scheduler_files`                                         |
+| Module           | Purpose in this module                                    |
+| ---------------- | --------------------------------------------------------- |
+| `config_core`    | `load_config`, `get_log_retention_days`, `prune_old_logs` |
+| `cron_manager`   | `converge_scheduler_files`                                |
+| `logging_config` | `log_msg` for failure warnings                            |
 
 ---
 
@@ -2948,19 +2950,19 @@ function returns a one-line reason instead of raising.
 | Function                                    | Purpose                                   |
 | ------------------------------------------- | ----------------------------------------- |
 | `load_exposures(state_path=None)`           | Return `{volume: {value, source}}` from the state file; a missing or malformed file reads as empty |
-| `save_exposures(exposures, state_path=None)` | Write the record whole and rename it into place; returns success/failure |
-| `snapshot_devices_attached(repo, volume)`   | Return `True` while a loop device is attached to a snapshot of the volume — matched by device id — or when that cannot be read |
+| `save_exposures(exposures, state_path=None)` | Write the record whole and rename it into place, cleaning up the temp file on failure; returns success/failure |
+| `snapshot_devices_attached(repo, volume)`   | Return `True` while a loop device is attached to a snapshot of the volume — matched by device id — or when that cannot be read (`None` or error); returns `False` if the volume no longer exists |
 | `expose_volume_snapshots(repo, volume, state_path=None)` | Record the volume's `snapdev` setting, then set it to `visible`; a volume that is already visible is left alone and not recorded |
-| `release_volume_snapshots(repo, volume, state_path=None)` | Restore the recorded setting when no snapshot of the volume is attached; a failed restore keeps the record |
+| `release_volume_snapshots(repo, volume, state_path=None)` | Restore the recorded setting when no snapshot of the volume is attached; drops stale records for destroyed or already-hidden volumes; a failed restore keeps the record |
 | `reconcile_volume_snapshots(repo, state_path=None)` | Release every recorded volume with no snapshot attached — the GUI-crash path, run once per GUI start |
 
 **Called modules / imported helpers:**
 
-| Module           | Purpose in this module               |
-| ---------------- | ------------------------------------ |
-| `zfs_repository` | `zvol_device_path` for device paths |
-| `paths`          | The state file's path               |
-| `logging_config` | `log_msg`                           |
+| Module           | Purpose in this module                                      |
+| ---------------- | ----------------------------------------------------------- |
+| `zfs_repository` | `block_device_id` and `zvol_device_path` for device lookups |
+| `paths`          | The state file's path                                       |
+| `logging_config` | `log_msg`                                                   |
 
 ---
 

@@ -191,7 +191,7 @@ def build_restore_command(
         adv += "excludes=(); "
 
     verify_after_transfer = v.get("verify_after_transfer", "Y").strip() or "Y"
-    autoproceed = v.get("autoproceed", "N").strip() or "N"
+    autoproceed = (str(v.get("autoproceed") or "").strip()) or "N"
     transfer_rate_limit = v.get("transfer_rate_limit", "").strip()
     adv += f'verify_after_transfer="{verify_after_transfer}"; '
     adv += f'transfer_rate_limit="{transfer_rate_limit}"; '

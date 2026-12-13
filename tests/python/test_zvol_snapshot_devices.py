@@ -97,6 +97,15 @@ class TestRecordFile(_StateFileCase):
             )
         self.assertTrue(any("Could not write the snapshot-device record" in line for line in logs))
 
+    def test_failed_replace_cleans_up_temp_file(self):
+        with (
+            patch.object(zsd.os, "replace", side_effect=OSError("disk full")),
+            capture_logs() as logs,
+        ):
+            self.assertFalse(zsd.save_exposures({"tank/a": _DEFAULT}, self.state_path))
+        self.assertTrue(any("Could not write the snapshot-device record" in line for line in logs))
+        self.assertEqual(os.listdir(os.path.dirname(self.state_path)), [])
+
 
 class TestExpose(_StateFileCase):
     def test_records_the_previous_setting_before_changing_it(self):
@@ -228,6 +237,16 @@ class TestRelease(_StateFileCase):
 
     def test_an_unreadable_loop_listing_is_treated_as_still_attached(self):
         repo = _repo(value="visible", source="local")
+        repo.loop_attached_backing_ids.return_value = None
+        zsd.save_exposures({_VOL: _DEFAULT}, self.state_path)
+
+        zsd.release_volume_snapshots(repo, _VOL, self.state_path)
+
+        repo.inherit_property.assert_not_called()
+        self.assertEqual(zsd.load_exposures(self.state_path), {_VOL: _DEFAULT})
+
+    def test_a_raising_loop_listing_is_treated_as_still_attached(self):
+        repo = _repo(value="visible", source="local")
         repo.loop_attached_backing_ids.side_effect = subprocess.CalledProcessError(1, "losetup")
         zsd.save_exposures({_VOL: _DEFAULT}, self.state_path)
 
@@ -254,18 +273,30 @@ class TestRelease(_StateFileCase):
 
         repo.list_snapshots.assert_not_called()
 
-    def test_a_setting_already_restured_by_hand_only_drops_the_record(self):
+    def test_a_setting_already_restored_by_hand_only_drops_the_record(self):
         repo = _repo(value="hidden", source="default")
         zsd.save_exposures({_VOL: _DEFAULT}, self.state_path)
 
-        self.assertIsNone(zsd.release_volume_snapshots(repo, _VOL, self.state_path))
+        with capture_logs() as logs:
+            self.assertIsNone(zsd.release_volume_snapshots(repo, _VOL, self.state_path))
 
         repo.inherit_property.assert_not_called()
         repo.set_property.assert_not_called()
         self.assertEqual(zsd.load_exposures(self.state_path), {})
+        self.assertTrue(
+            any(f"INFO: Released the snapshot-device record of {_VOL}" in line for line in logs),
+            logs,
+        )
 
     def test_a_volume_that_no_longer_exists_only_drops_its_record(self):
-        repo = _repo()
+        # Even when another loop device is attached on the host (forcing
+        # snapshot_devices_attached to call list_snapshots), a missing volume's
+        # "does not exist" error must let release drop the stale record.
+        repo = _repo(attached={"/dev/zvol/tank/a@s1"})
+        list_err = subprocess.CalledProcessError(
+            1, "zfs list", stderr=f"cannot open '{_VOL}': dataset does not exist"
+        )
+        repo.list_snapshots.side_effect = list_err
         error = subprocess.CalledProcessError(1, "zfs get", stderr="dataset does not exist")
         repo.get_property_source.side_effect = error
         zsd.save_exposures({_VOL: _DEFAULT}, self.state_path)

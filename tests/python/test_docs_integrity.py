@@ -1,6 +1,6 @@
 """Tests for MkDocs documentation integrity — nav, links, hooks, anchors,
-AGENTS.md reference integrity (repo-relative paths and branch names), and
-the repository-root litter guard."""
+AGENTS.md reference integrity (repo-relative paths and branch names), the
+glossary's alphabetical order, and the repository-root litter guard."""
 
 import importlib.util
 import os
@@ -81,6 +81,48 @@ _FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
 _PROSE_TOKEN_RE = re.compile(r"(?<![\w/@.~$-])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.+*<>-]+)+)")
 
 _PLACEHOLDER_RE = re.compile(r"[<*[]")
+
+GLOSSARY_MD = os.path.join(REPO_ROOT, "GLOSSARY.md")
+
+# A term of the glossary: a level-2 heading and its text.
+_GLOSSARY_HEADING_RE = re.compile(r"^## (.+?)\s*$")
+
+# Below this many terms the order check would prove little: a changed
+# heading style could empty the list and let the check pass on nothing.
+MIN_GLOSSARY_ENTRIES = 20
+
+
+def _glossary_headings(text):
+    """List the glossary's terms as (line number, term), in file order."""
+    headings = []
+    for line_no, line in enumerate(text.splitlines(), 1):
+        heading = _GLOSSARY_HEADING_RE.match(line)
+        if heading:
+            headings.append((line_no, heading.group(1)))
+    return headings
+
+
+def _glossary_order_errors(text):
+    """List the glossary headings that stand before a term they follow.
+
+    Headings are compared as lower-cased text, the way a reader scanning
+    the page compares them. Every term is held against every later one,
+    not only against its neighbour: a misplaced term can sit several
+    entries from the place it belongs. Each is reported once, with the
+    last term that belongs before it, so the line also says where it goes.
+    """
+    headings = _glossary_headings(text)
+    errors = []
+    for index, (line_no, term) in enumerate(headings):
+        belongs_after = None
+        for later_no, later in headings[index + 1 :]:
+            if later.lower() < term.lower():
+                belongs_after = (later_no, later)
+        if belongs_after is not None:
+            errors.append(
+                f"{line_no}: '{term}' must come after '{belongs_after[1]}' ({belongs_after[0]})"
+            )
+    return errors
 
 
 def _strip_fenced_blocks(text):
@@ -485,6 +527,65 @@ class TestMarkdownListIndentation(unittest.TestCase):
                 "Insufficiently indented nested lists found (will render as "
                 "flattened ordered lists):\n  " + "\n  ".join(failures)
             )
+
+
+class TestGlossary(unittest.TestCase):
+    """GLOSSARY.md is the index that decodes reports.
+
+    A reader finds a term by scanning, so the entries must stand in
+    alphabetical order. The order is checked over the whole list, never
+    over neighbouring pairs alone: ``initramfs`` placed before ``idle
+    bound`` belongs after ``in-place edit``, with ``incomplete dataset``
+    in between, and a neighbour-to-neighbour check cannot see that.
+    """
+
+    def test_entries_are_in_alphabetical_order(self):
+        with open(GLOSSARY_MD, encoding="utf-8") as handle:
+            text = handle.read()
+        headings = _glossary_headings(text)
+        self.assertGreater(
+            len(headings),
+            MIN_GLOSSARY_ENTRIES,
+            "GLOSSARY.md lost its '## <term>' headings; the order check would pass on nothing",
+        )
+        errors = _glossary_order_errors(text)
+        self.assertEqual(
+            errors,
+            [],
+            "GLOSSARY.md entries out of alphabetical order:\n  " + "\n  ".join(errors),
+        )
+
+    def test_order_checker_names_the_term_and_where_it_belongs(self):
+        # "device filter" follows DEL and still belongs later: de-v sorts
+        # after de-p, so the two "dependency" terms come first.
+        text = (
+            "# Glossary\n\n"
+            "## ACL\n\n"
+            "## answer channel\n\n"
+            "## deferred destruction\n\n"
+            "## DEL\n\n"
+            "## device filter\n\n"
+            "## dependency graph\n"
+        )
+        self.assertEqual(
+            _glossary_order_errors(text),
+            ["11: 'device filter' must come after 'dependency graph' (13)"],
+        )
+
+    def test_order_checker_ignores_case_and_other_headings(self):
+        # A term that starts with capitals sorts by its lower-cased text,
+        # and only level-2 headings are terms.
+        text = (
+            "# Glossary\n\n"
+            "### not a term\n\n"
+            "## Hold session\n\n"
+            "## hold tag\n\n"
+            "## holding pool\n\n"
+            "## spike\n\n"
+            "## SSH connection reuse (ControlMaster)\n\n"
+            "## staging copy\n"
+        )
+        self.assertEqual(_glossary_order_errors(text), [])
 
 
 class TestAgentsMdReferences(unittest.TestCase):

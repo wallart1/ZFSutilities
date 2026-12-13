@@ -52,6 +52,7 @@ from gui_helpers import create_dialog, run_dialog
 from logging_config import log_msg
 from pool_migrate import migration_snapshot_bare_name, migration_snapshot_name
 from pool_migrate_dialogs import _root_pool_name, pending_migrations_for
+from zfs_repository import parse_zfs_bytes
 
 # Custom response id, distinct from the Gtk.ResponseType values.
 _RESPONSE_CONTINUE = 41
@@ -254,10 +255,13 @@ def on_rewrite_migrate_handoff(app, datasets: list[dict], reasons: list[str]) ->
 
     pool_free: dict[str, int] = {}
     for row in repository.list_pools_full():
-        try:
-            pool_free[row["name"]] = int(row["free"])
-        except (KeyError, ValueError):
+        name = row.get("name")
+        free_text = row.get("free")
+        if not name or not isinstance(free_text, str):
             continue
+        free_bytes = parse_zfs_bytes(free_text)
+        if free_bytes is not None:
+            pool_free[name] = free_bytes
 
     # A migration of one of these datasets that did not finish gets its way
     # out first, as in Migrate…; unfinished ones of other datasets just stay
@@ -270,13 +274,21 @@ def on_rewrite_migrate_handoff(app, datasets: list[dict], reasons: list[str]) ->
             run_recovery(app, ours[0], choice[0], choice[1])
             return
     held_back = {finding.dataset for finding in findings}
+    selected = [name for name in names if name not in held_back]
+    if not selected:
+        blocked = ", ".join(finding.dataset for finding in ours)
+        log_msg(
+            f"WARN: Rewrite Data cannot copy the selection: resolve the interrupted "
+            f"migration of {blocked} first"
+        )
+        return
 
     facts, _all_names = load_dataset_facts(repository, pool)
     facts = [entry for entry in facts if entry.name not in held_back]
     options, problems = route_options(
         pool=pool,
         facts=facts,
-        selected=names,
+        selected=selected,
         holding_pools=holding_pools,
         pool_free=pool_free,
         root_pool=root_pool,
@@ -285,7 +297,7 @@ def on_rewrite_migrate_handoff(app, datasets: list[dict], reasons: list[str]) ->
         log_msg("WARN: Rewrite Data cannot copy the selection with Migrate: " + "; ".join(problems))
         return
 
-    chosen = confirm_handoff(app, pool, names, reasons, options)
+    chosen = confirm_handoff(app, pool, selected, reasons, options)
     if chosen is None:
         log_msg("INFO: Rewrite Data cancelled; nothing was changed")
         return

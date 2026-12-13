@@ -694,7 +694,6 @@ cmd_journey() {
             if (( rc != 0 )); then
                 itf_step fail "journey $name" "aborted with rc=$rc"
             fi
-            itf_lockprobe_snapshot "journey-main-returned"
             # Verdict-time guest disposition (guest-lib.sh): a green
             # run's own guests are destroyed and their records removed —
             # the lab is spent; --keep/ITF_KEEP_GUESTS retains it for

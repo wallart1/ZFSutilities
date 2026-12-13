@@ -28,7 +28,7 @@
 #                           14400); the sampler also ends when its run's
 #                           process is gone
 
-ITF_LOCKPROBE_PID=""
+ITF_LOCKPROBE_PID="${ITF_LOCKPROBE_PID:-}"
 
 # _itf_lockprobe_cmd <cmd...> — run one bounded probe command; its
 # output is captured by the caller, a failure or timeout yields nothing.
@@ -78,6 +78,10 @@ itf_lockprobe_snapshot() {
         fi
     fi
 
+    # Regex (sed): s/.*| pid \([0-9][0-9]*\) |.*/\1/p
+    # Purpose: Extract the numeric PID recorded between "| pid " and " |" in
+    #          the run lock's first line.
+    # Example: "journey j31 | pid 4321 | started ..." -> "4321"
     hpid="$(printf '%s' "$record" | sed -n 's/.*| pid \([0-9][0-9]*\) |.*/\1/p')"
     if [[ -n "$hpid" ]] && kill -0 "$hpid" 2>/dev/null; then
         alive="yes"
@@ -161,23 +165,40 @@ itf_lockprobe_anomalies() {
 itf_lockprobe_start() {
     local label="${1:-start}"
     [[ -n "${ITF_RUN_DIR:-}" ]] || return 0
+    if [[ -n "${ITF_LOCKPROBE_PID:-}" ]]; then
+        kill "$ITF_LOCKPROBE_PID" 2>/dev/null || true
+        wait "$ITF_LOCKPROBE_PID" 2>/dev/null || true
+        ITF_LOCKPROBE_PID=""
+    fi
     ITF_LOCKPROBE_RUNPID="$$"
     itf_lockprobe_snapshot "$label"
 
     local interval="${ITF_LOCKPROBE_INTERVAL:-5}"
     local max="${ITF_LOCKPROBE_MAX:-14400}"
+    # Regex: ^[0-9]+(\.[0-9]+)?$
+    # Purpose: Validate a non-negative integer or decimal interval in seconds.
+    # Example: "5" or "0.25" -> match; "-1" or "abc" -> fallback to 5
     [[ "$interval" =~ ^[0-9]+(\.[0-9]+)?$ ]] || interval=5
     [[ "$max" =~ ^[0-9]+$ ]] || max=14400
-    # Zero (or 0.0…) disables the sampler.
+    max=$((10#$max))
+    # Regex: ^0+(\.0+)?$
+    # Purpose: Recognize any zero-valued interval ("0", "0.0", "00.00") so the
+    #          background sampler is disabled while phase snapshots remain on.
+    # Example: "0" or "0.0" -> disable sampler; "0.5" -> keep sampler
     if [[ "$interval" =~ ^0+(\.0+)?$ ]]; then
         return 0
     fi
 
     local parent="$$"
     {
+        local _sp=""
+        trap '[[ -n "$_sp" ]] && kill "$_sp" 2>/dev/null; exit 0' TERM
         local deadline=$(( SECONDS + max ))
         while kill -0 "$parent" 2>/dev/null && (( SECONDS < deadline )); do
-            sleep "$interval"
+            sleep "$interval" &
+            _sp=$!
+            wait "$_sp" 2>/dev/null || true
+            _sp=""
             if kill -0 "$parent" 2>/dev/null; then
                 itf_lockprobe_snapshot "sample"
             fi
@@ -199,8 +220,9 @@ itf_lockprobe_report() {
     local n
     n="$(itf_lockprobe_anomalies "$ITF_RUN_DIR/lock-timeline.txt")" || n=0
     if [[ "$n" =~ ^[0-9]+$ ]] && (( n > 0 )); then
-        itf_step info "lock anomaly" \
-            "$n snapshot(s) show the run lock FREE while the run's own process was alive — see lock-timeline.txt" || true
+        local msg="$n snapshot(s) show the run lock FREE while the run's"
+        msg+=" own process was alive — see lock-timeline.txt"
+        itf_step info "lock anomaly" "$msg" || true
     fi
     return 0
 }

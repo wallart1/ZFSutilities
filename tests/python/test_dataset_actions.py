@@ -3172,6 +3172,23 @@ class TestRollbackVolumeSnapshot(unittest.TestCase):
         mock_confirm.assert_called_once()
         repo.rollback.assert_called_once_with("tank/vm-100-disk-0@snap-1")
 
+    def test_unreadable_loop_state_refuses_rollback(self):
+        da = self._import_under_mock()
+        app = MagicMock()
+        app.ctx.zfs_repository = MagicMock()
+        app.ctx.zfs_repository.loop_find.side_effect = FileNotFoundError("losetup")
+        with (
+            patch.object(da, "get_tree_selection_items", return_value=[self._snap_item()]),
+            patch.object(da, "_confirm_yes_no", return_value=True) as mock_confirm,
+            patch.object(da, "refresh_datasets_page"),
+            patch.object(da, "log_msg") as mock_log,
+            patch.object(da, "zlm"),
+        ):
+            da.on_datasets_rollback(app)
+        mock_confirm.assert_not_called()
+        app.ctx.zfs_repository.rollback.assert_not_called()
+        self.assertTrue(any("attached to a loop device" in str(c) for c in mock_log.call_args_list))
+
 
 class TestVolumeLoopActions(unittest.TestCase):
     """Mount/Unmount/Browse for zvol loop devices and their partitions."""
@@ -3381,7 +3398,10 @@ class TestVolumeLoopActions(unittest.TestCase):
         app = self._make_app()
         app.ctx.zfs_repository.kernel_messages.return_value = [
             "loop0: detected capacity change from 0 to 100",
-            "BTRFS error (device loop0p1): level verify failed on logical 5 mirror 1 wanted 2 found 1",
+            (
+                "BTRFS error (device loop0p1): level verify failed on logical 5 "
+                "mirror 1 wanted 2 found 1"
+            ),
             "EXT4-fs (loop1): unable to read superblock",
         ]
 
@@ -4190,6 +4210,48 @@ class TestVolumeLoopActions(unittest.TestCase):
         run.log.assert_any_call(f"VERB: {self._SNAP} is not loop-attached; nothing to unmount")
         run.refresh.assert_called_once()
 
+    def test_unmount_volume_snapshot_lock_conflict_logs_fatal(self):
+        da = self._import_under_mock()
+        app = self._make_app()
+        with (
+            patch.object(
+                da,
+                "get_tree_selection_items",
+                return_value=[self._snapshot_item(mounted=True)],
+            ),
+            patch.object(da, "release_volume_snapshots") as mock_release,
+            patch.object(da, "log_msg") as mock_log,
+            patch.object(da, "update_mounted_states") as mock_refresh,
+            patch.object(da, "zlm") as mock_zlm,
+        ):
+            mock_zlm.lock.side_effect = RuntimeError("held by backup")
+            da.on_datasets_unmount(app)
+        mock_release.assert_not_called()
+        mock_refresh.assert_not_called()
+        mock_log.assert_any_call(f"FATAL: cannot unmount {self._SNAP}: held by backup")
+
+    def test_unmount_volume_snapshot_failed_detach_keeps_exposure_and_row(self):
+        da = self._import_under_mock()
+        app = self._make_app()
+        repo = app.ctx.zfs_repository
+        repo.loop_find.return_value = "/dev/loop1"
+        with (
+            patch.object(
+                da,
+                "get_tree_selection_items",
+                return_value=[self._snapshot_item(mounted=True)],
+            ),
+            patch.object(da, "_detach_loop_device", return_value=(False, None)),
+            patch.object(da, "release_volume_snapshots") as mock_release,
+            patch.object(da, "reload_row_children") as mock_reload,
+            patch.object(da, "update_mounted_states"),
+            patch.object(da, "log_msg"),
+            patch.object(da, "zlm"),
+        ):
+            da.on_datasets_unmount(app)
+        mock_release.assert_not_called()
+        mock_reload.assert_not_called()
+
     def test_snapshot_partition_mounts_under_the_snapshot_directory(self):
         da = self._import_under_mock()
         app = self._make_app()
@@ -4299,6 +4361,23 @@ class TestMountLiveDiskOfRunningVm(unittest.TestCase):
         run.refresh.assert_not_called()
         run.log.assert_any_call(f"WARN: {self._VOL} is the live disk of running VM 101")
         self.assertEqual(run.warn.call_args[0][2], f"• {self._REFUSAL}")
+        run.create.return_value.destroy.assert_called_once()
+
+    def test_live_disk_dialog_is_destroyed_even_if_run_dialog_raises(self):
+        da = self._import_under_mock()
+        app = MagicMock()
+        app.ctx.zfs_repository = MagicMock()
+        app.ctx.zfs_repository.newest_snapshot.return_value = self._SNAP
+        with (
+            patch.object(da, "get_tree_selection_items", return_value=[self._volume_item()]),
+            patch.object(da, "_running_vm", return_value="101"),
+            patch.object(da, "create_dialog") as mock_create,
+            patch.object(da, "run_dialog", side_effect=RuntimeError("boom")),
+            patch.object(da, "log_msg"),
+            self.assertRaises(RuntimeError),
+        ):
+            da.on_datasets_mount(app)
+        mock_create.return_value.destroy.assert_called_once()
 
     def test_the_dialog_offers_the_newest_snapshot_as_its_default(self):
         da = self._import_under_mock()

@@ -163,6 +163,7 @@ from zfs_repository import (
     build_pool_set_command,
     build_recursive_snapshot_command,
     build_release_holds_command,
+    parse_zfs_bytes,
     valid_rate_limit,
 )
 
@@ -2244,11 +2245,16 @@ def on_migrate(app, preselected_datasets: list[str] | None = None) -> None:
     pool_alloc: dict[str, int] = {}
     pool_free: dict[str, int] = {}
     for row in repository.list_pools_full():
-        try:
-            pool_alloc[row["name"]] = int(row["alloc"])
-            pool_free[row["name"]] = int(row["free"])
-        except (KeyError, ValueError):
+        name = row.get("name")
+        alloc_text = row.get("alloc")
+        free_text = row.get("free")
+        if not name or not isinstance(alloc_text, str) or not isinstance(free_text, str):
             continue
+        alloc_bytes = parse_zfs_bytes(alloc_text)
+        free_bytes = parse_zfs_bytes(free_text)
+        if alloc_bytes is not None and free_bytes is not None:
+            pool_alloc[name] = alloc_bytes
+            pool_free[name] = free_bytes
 
     datasets_by_pool: dict[str, list[str]] = {}
     for pool_name in pools_all:

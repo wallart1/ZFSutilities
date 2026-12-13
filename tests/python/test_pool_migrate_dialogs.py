@@ -1599,6 +1599,37 @@ class TestHandlerGuards(unittest.TestCase):
         finally:
             stack.close()
 
+    def test_on_migrate_parses_human_scaled_pool_sizes_and_skips_malformed(self):
+        pmd = _import_dialogs()
+        app = _make_app(pools=("pool1", "pool2"))
+        app.ctx.zfs_repository.list_pools_full.return_value = [
+            {
+                "name": "pool1",
+                "size": "40T",
+                "alloc": "1.20G",
+                "free": "39.5T",
+                "freeing": "0",
+                "ckpoint": "-",
+                "frag": "0%",
+                "cap": "3%",
+                "health": "ONLINE",
+            },
+            {"name": "pool2", "alloc": "-", "free": "10T"},
+            {"name": "bad", "alloc": "1G", "free": None},
+            {"alloc": "1G", "free": "1G"},
+        ]
+        captured = {}
+
+        def _capture_dialog(_app, state, *_args, **_kwargs):
+            captured["alloc"] = dict(state.pool_alloc)
+            captured["free"] = dict(state.pool_free)
+
+        with patch.object(pmd, "show_migrate_dialog", side_effect=_capture_dialog):
+            pmd.on_migrate(app)
+
+        self.assertEqual(captured["alloc"], {"pool1": pmd.parse_zfs_bytes("1.20G")})
+        self.assertEqual(captured["free"], {"pool1": pmd.parse_zfs_bytes("39.5T")})
+
     def test_no_pools_warns(self):
         pmd = _import_dialogs()
         app = _make_app(pools=("pool1",))

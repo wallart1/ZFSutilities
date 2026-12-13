@@ -22,7 +22,10 @@ from mount_diagnostics import (
 # attached, mounted, read, and detached while the kernel logged tree errors.
 _ATTACH = "loop0: detected capacity change from 0 to 104857600"
 _PARTSCAN = " loop0: p1 p2 p3"
-_BTREE = "BTRFS error (device loop0p3): level verify failed on logical 24171937792 mirror 1 wanted 2 found 1"
+_BTREE = (
+    "BTRFS error (device loop0p3): level verify failed on logical "
+    "24171937792 mirror 1 wanted 2 found 1"
+)
 _BCLEANUP = (
     "BTRFS warning (device loop0p3): unable to release extent buffer 23740416 "
     "owner 3 gen 1087375 refs 4 flags 0x5"

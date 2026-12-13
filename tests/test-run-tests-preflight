@@ -599,10 +599,10 @@ stop_run_lock_holder() {
 
 # A scratch repository holding a byte copy of the real harness and two
 # fixture suites, so a run that names no suite can be exercised for real
-# without running this tree's suites. Echoes the scratch tests directory.
+# without running this tree's suites. Built under $1/repo so the caller's
+# rm -rf "$tmpdir" reaps it with the rest of the test's temp files.
 make_run_lock_scratch() {
-    local scratch
-    scratch=$(mktemp -d)
+    local scratch="$1/repo"
     mkdir -p "$scratch/tests"
     cp "$RUN_TESTS" "$scratch/tests/run-tests"
     printf '# no suite in this scratch tree needs a capability\n' \
@@ -770,7 +770,7 @@ test_full_run_leaves_lock_free_despite_leftover_child() {
     local tmpdir lock scratch rc=0 out orphan_pid ok=1
     tmpdir=$(mktemp -d)
     lock="$tmpdir/full-suite.lock"
-    scratch=$(make_run_lock_scratch)
+    scratch=$(make_run_lock_scratch "$tmpdir")
     out=$(run_scratch_full_run "$scratch" "$lock" "$tmpdir" 0) || rc=$?
     orphan_pid=$(cat "$tmpdir/orphan.pid" 2>/dev/null || true)
     # The verdict is read while the leftover child is still alive.
@@ -802,7 +802,7 @@ test_full_run_refuses_and_runs_nothing_while_lock_is_held() {
     local tmpdir lock scratch line out rc=0 ok=1
     tmpdir=$(mktemp -d)
     lock="$tmpdir/full-suite.lock"
-    scratch=$(make_run_lock_scratch)
+    scratch=$(make_run_lock_scratch "$tmpdir")
     line="full suite | pid 4242 | started 2026-01-01 00:00:00 EST | /home/dev/lane-b"
     if ! start_run_lock_holder "$lock" "$LOCK_TEST_LONG" "$line"; then
         stop_run_lock_holder
@@ -823,6 +823,7 @@ test_full_run_refuses_and_runs_nothing_while_lock_is_held() {
         ok=0
         echo "    holder line changed to '$(run_lock_holder "$lock")'"
     fi
+    stop_scratch_orphan "$tmpdir"
     rm -rf "$tmpdir"
     if [[ $ok == 1 ]]; then test_pass; else test_fail "$out"; fi
 }
@@ -832,7 +833,7 @@ test_full_run_waits_for_the_active_run_then_starts() {
     local tmpdir lock scratch line out rc=0 ok=1
     tmpdir=$(mktemp -d)
     lock="$tmpdir/full-suite.lock"
-    scratch=$(make_run_lock_scratch)
+    scratch=$(make_run_lock_scratch "$tmpdir")
     line="full suite | pid 4242 | started 2026-01-01 00:00:00 EST | /home/dev/lane-b"
     if ! start_run_lock_holder "$lock" "$LOCK_TEST_BRIEF" "$line"; then
         stop_run_lock_holder
@@ -891,6 +892,65 @@ test_named_run_takes_no_lock() {
     fi
     rm -rf "$tmpdir"
     if [[ $ok == 1 ]]; then test_pass; else test_fail "$out"; fi
+}
+
+test_run_lock_clamps_wait_step_handles_octal_and_closes_fd9() {
+    test_start "run_lock_acquire clamps non-multiple waits, tolerates 08/09, closes fd 9"
+    local tmpdir lock line out1 out2 out3 rc1=0 rc2=0 rc3=0 ok=1
+    tmpdir=$(mktemp -d)
+    lock="$tmpdir/full-suite.lock"
+    line="full suite | pid 4242 | started 2026-01-01 00:00:00 EST | /home/dev/lane-b"
+    if ! start_run_lock_holder "$lock" "$LOCK_TEST_LONG" "$line"; then
+        stop_run_lock_holder
+        rm -rf "$tmpdir"
+        test_fail "the holder never took the lock"
+        return
+    fi
+    # Non-multiple wait (3s budget, 2s heartbeat) must stop at 3s, not 4s,
+    # and close fd 9 before returning 1.
+    out1=$( (
+        set -euo pipefail
+        repo_root=/home/dev/lane-a
+        r=0
+        run_lock_acquire "$lock" 3 2 "full suite" || r=$?
+        [[ ! -e "/proc/$BASHPID/fd/9" ]] && echo "FD9=closed" || echo "FD9=open"
+        exit "$r"
+    ) 2>&1 ) || rc1=$?
+    # Leading-zero inputs (00 / 08) must not trigger bash octal errors and
+    # must close fd 9 on immediate refusal.
+    out2=$( (
+        set -euo pipefail
+        repo_root=/home/dev/lane-a
+        r=0
+        run_lock_acquire "$lock" 00 08 "full suite" || r=$?
+        [[ ! -e "/proc/$BASHPID/fd/9" ]] && echo "FD9=closed" || echo "FD9=open"
+        exit "$r"
+    ) 2>&1 ) || rc2=$?
+    # Missing flock refuses cleanly without opening fd 9.
+    out3=$( (
+        # shellcheck disable=SC2123 # intentionally hide flock from PATH
+        PATH=""
+        repo_root=/home/dev/lane-a
+        run_lock_acquire "$lock" 0 30 "full suite"
+    ) 2>&1 ) || rc3=$?
+    stop_run_lock_holder
+    if [[ $rc1 -eq 0 || "$out1" != *"2s elapsed"* \
+        || "$out1" != *"still held after 3s — giving up"* \
+        || "$out1" != *"FD9=closed"* ]]; then
+        ok=0
+        echo "    non-multiple wait failed: rc1=$rc1 out1=$out1"
+    fi
+    if [[ $rc2 -eq 0 || "$out2" != *"refusing now"* \
+        || "$out2" != *"FD9=closed"* ]]; then
+        ok=0
+        echo "    octal refusal failed: rc2=$rc2 out2=$out2"
+    fi
+    if [[ $rc3 -eq 0 || "$out3" != *"flock not found"* ]]; then
+        ok=0
+        echo "    missing flock failed: rc3=$rc3 out3=$out3"
+    fi
+    rm -rf "$tmpdir"
+    if [[ $ok == 1 ]]; then test_pass; else test_fail "lock edge cases failed"; fi
 }
 
 # ---------------------------------------------------------------------------
@@ -1014,6 +1074,7 @@ test_full_run_leaves_lock_free_despite_leftover_child
 test_full_run_refuses_and_runs_nothing_while_lock_is_held
 test_full_run_waits_for_the_active_run_then_starts
 test_named_run_takes_no_lock
+test_run_lock_clamps_wait_step_handles_octal_and_closes_fd9
 
 test_summary
 teardown_test_env

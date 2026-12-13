@@ -344,12 +344,19 @@ itf_runlock_status() {
 # is an itf driver, yet the lock is free (a recycled pid that runs
 # something else stays silent).
 _itf_runlock_status_holder() {
-    local lock="$1" state="$2" hpid fd9="no" target lockreal cmd
-    hpid="$(itf_runlock_holder | sed -n 's/.*| pid \([0-9][0-9]*\) |.*/\1/p')"
+    local lock="$1" state="$2" record="" hpid fd9="no" target lockreal cmd
+    [[ -r "$lock" ]] && record="$(head -n 1 "$lock" 2>/dev/null)" || record=""
+    # Regex (sed): s/.*| pid \([0-9][0-9]*\) |.*/\1/p
+    # Purpose: Extract the numeric PID recorded between "| pid " and " |" in
+    #          the run lock's first line.
+    # Example: "journey j31 | pid 4321 | started ..." -> "4321"
+    hpid="$(printf '%s' "$record" | sed -n 's/.*| pid \([0-9][0-9]*\) |.*/\1/p')"
     [[ -n "$hpid" ]] || return 0
-    if ! kill -0 "$hpid" 2>/dev/null; then
-        [[ "$state" == "held" ]] \
-            && echo "  recorded holder pid $hpid is not running (the lock is held by a descendant that inherited fd 9)"
+    if ! kill -0 "$hpid" 2>/dev/null && [[ ! -d "/proc/$hpid" ]]; then
+        if [[ "$state" == "held" ]]; then
+            echo "  recorded holder pid $hpid is not running" \
+                "(the lock is held by a descendant that inherited fd 9)"
+        fi
         return 0
     fi
     target="$(readlink "/proc/$hpid/fd/9" 2>/dev/null)" || target=""
@@ -360,7 +367,14 @@ _itf_runlock_status_holder() {
         return 0
     fi
     cmd="$(ps -o cmd= -p "$hpid" 2>/dev/null)" || cmd=""
-    if [[ "$cmd" == *itf* ]]; then
+    # Regex: (^|[[:space:]/])itf([[:space:]-]|$)
+    # Purpose: Match the itf driver executable name (or test itf-* holder) at a
+    #          token or path boundary without matching unrelated commands whose
+    #          names contain "itf" (e.g. gitflow, bitfield).
+    # Example: "bash tests/integrated/itf journey run j31" -> match
+    #          "itf-holder 30" -> match
+    #          "vim /tmp/bitfield.txt" -> no match
+    if [[ "$cmd" =~ (^|[[:space:]/])itf([[:space:]-]|$) ]]; then
         echo "  ANOMALY: lock free, yet recorded holder pid $hpid is alive" \
             "(fd 9 is the lock file: $fd9) — see lock-timeline.txt in its run dir"
     fi

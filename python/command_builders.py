@@ -612,12 +612,13 @@ def resolve_rsync_rate(source, dest, activity_rate="", repository=None):
 def build_send_receive_command(source, dest, variables, parent_dir, nextsnap, dryrun=False):
     """Build the bash command string for a zfs send/receive step."""
     v = variables
+    autoproceed = (str(v.get("autoproceed") or "").strip()) or "Y"
     var_assignments = (
         f"{_dryrun_assignments(dryrun)}"
         f'sourcefs="{source}"; destfs="{dest}"; nextsnap="{nextsnap}"; '
         f'doincrementals="{v.get("doincrementals", "Y")}"; '
         f'dointermediates="{v.get("dointermediates", "Y")}"; '
-        f'autoproceed="{v.get("autoproceed", "Y")}"; '
+        f'autoproceed="{autoproceed}"; '
         f'allow_destructive="{v.get("allow_destructive", "N")}"; '
         f'receive_F_option="{v.get("receive_F_option", "F")}"; '
         f'releaseholds="{v.get("releaseholds", "N")}"; '

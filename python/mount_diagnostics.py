@@ -39,22 +39,43 @@ _NON_FILESYSTEM_SIGNATURES = {
 _LVM_SIGNATURES = ("LVM1_member", "LVM2_member")
 _RAID_MEMBER_SUFFIX = "_raid_member"
 
-# Error-level words a kernel line carries when it reports trouble. The
-# informational mount and unmount lines ("first mount of filesystem", "p1 p2
-# p3", "mounted filesystem") carry none of them.
+# Regex: \berrors?\b|warning|critical|alert|corrupt|failed|failure|unable to|
+#        i/o error|shutdown|mismatch|verify failed (case-insensitive)
+# Purpose: Match error-level words a kernel line carries when it reports
+#          trouble on a loop device or partition. Informational mount and
+#          unmount lines ("first mount of filesystem", "p1 p2 p3", "mounted
+#          filesystem") carry none of them and stay out of error reviews.
+# Example: "EXT4-fs error (device loop0p1): ..." -> match
+#          "EXT4-fs (loop0p1): mounted filesystem" -> no match
 _ERROR_WORDS = re.compile(
     r"\berrors?\b|warning|critical|alert|corrupt|failed|failure|"
     r"unable to|i/o error|shutdown|mismatch|verify failed",
     re.IGNORECASE,
 )
 
-# Kernel message → the family it belongs to. The first matching row wins, so
+# Kernel message -> the family it belongs to. The first matching row wins, so
 # the specific signatures come before the general ones. The families drive the
 # headline and the next step; "cleanup" lines are bookkeeping, not errors.
 _KERNEL_SIGNATURES: tuple[tuple[re.Pattern, str], ...] = (
+    # btrfs teardown noise logged during unmount/release ("unable to release
+    # extent buffer"); not a mount or read failure.
     (re.compile(r"unable to release extent buffer"), "cleanup"),
+    # ext3/ext4 dirty-journal refusal on plain read-only mount ("INFO: recovery
+    # required on readonly filesystem", "EXT4-fs (loop0p1): mounting with
+    # noload" hint printed alongside the refusal).
     (re.compile(r"recovery required on readonly filesystem|mounting with noload"), "journal"),
+    # XFS / f2fs dirty-log refusal on plain read-only mount ("XFS (loop0p1):
+    # Filesystem has valuable metadata changes in a log which needs to be
+    # replayed" / "recovery", or "mounting with norecovery").
     (re.compile(r"XFS.*recovery|mounting with norecovery", re.IGNORECASE), "journal"),
+    # Metadata/tree inconsistency across filesystems when a live disk changes
+    # under a read-only reader:
+    # - btrfs: "level verify failed", "bad tree block", "bad node type",
+    #   "parent transid verify failed", "checksum error", "unexpected mirror",
+    #   "invalid extent"
+    # - ext4/jbd2: "EXT4-fs error", "aborted journal"
+    # - xfs/f2fs: "corrupt", "forced shutdown" (XFS message text) and
+    #   "force_shutdown" (XFS/f2fs function-name log lines)
     (
         re.compile(
             r"verify failed|bad tree block|bad node type|parent transid|checksum error|"
@@ -64,6 +85,9 @@ _KERNEL_SIGNATURES: tuple[tuple[re.Pattern, str], ...] = (
         ),
         "tree",
     ),
+    # Block-layer, SCSI, and device-mapper read errors ("I/O error",
+    # "blk_update_request" / newer kernel "blk_print_req_error", "medium
+    # error", "critical target error", "device offline").
     (
         re.compile(
             r"i/o error|blk_update_request|blk_print_req_error|medium error|"
@@ -72,6 +96,9 @@ _KERNEL_SIGNATURES: tuple[tuple[re.Pattern, str], ...] = (
         ),
         "io",
     ),
+    # Unreadable or missing filesystem superblock ("unable to read superblock",
+    # "can't find ext4 filesystem" / "can't find <fs> filesystem", "bad
+    # superblock", "unknown filesystem type", "wrong fs type").
     (
         re.compile(
             r"unable to read superblock|can't find \w+ filesystem|bad superblock|"

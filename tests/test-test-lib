@@ -1,6 +1,7 @@
 #!/usr/bin/bash
-# test-test-lib — Verify test-lib.sh reporting helpers and the zfs mock's
-# dataset-listing semantics (root filtering, receive persistence).
+# test-test-lib — Verify test-lib.sh reporting helpers, the mock state
+# directory's lifecycle, and the zfs mock's dataset-listing semantics (root
+# filtering, receive persistence).
 
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/test-lib.sh"
 
@@ -55,6 +56,8 @@ test_late_failure_counts_as_failure() {
 
 # Run a child suite that sources test-lib.sh and reports its PID, so the
 # parent can locate the child's per-PID /tmp artifacts. Prints "PID=<pid>".
+# The child is named for the test that started it, so a log it leaves
+# behind says which test it served.
 _child_suite() {
     local libdir
     libdir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -62,16 +65,63 @@ _child_suite() {
         source '${libdir}/test-lib.sh'
         echo \"PID=\$\$\"
         $1
-    " 2>&1
+    " "${FUNCNAME[1]}" 2>&1
+}
+
+# Remove the log of a child that failed on purpose (it printed "PID=<pid>"
+# first). A failing suite keeps its log by design; the log of a child
+# started to fail holds nothing to investigate and would only collect.
+_reap_child_log() {
+    local pid
+    pid=$(sed -n 's/^PID=//p' <<<"$1")
+    [[ -n "$pid" ]] && rm -f "/tmp/zfsutilities-test-${pid}.log"
+}
+
+# The mock state directory a suite of the given pid owns, and the lock
+# file that keeps it live while the suite runs.
+_state_dir_of() { echo "/tmp/mock_zfs_state_$1"; }
+_state_lock_of() { echo "/tmp/.mock_zfs_state_$1.lock"; }
+
+# Start a child suite that sources test-lib.sh and then waits, so its state
+# directory stays live for as long as a test needs; _end_live_suite ends
+# it. Sets _live_suite_pid once the child has sourced the library (the
+# child reports it on a pipe, read with a bound). No sleep is involved: the
+# child waits on a pipe that never delivers data, and USR1 ends it.
+_start_live_suite() {
+    local libdir
+    libdir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    _live_suite_pid=""
+    exec {_live_suite_fd}< <(bash -c "
+        trap 'exit 0' USR1
+        source '${libdir}/test-lib.sh' >/dev/null 2>&1
+        echo \"\$\$\"
+        exec {fd}<> <(:)
+        read -t 30 -u \"\$fd\" _
+        exit 0
+    " 2>/dev/null)
+    read -t 10 -u "$_live_suite_fd" _live_suite_pid
+}
+
+# End the child _start_live_suite started, and wait (with a bound) for its
+# exit: the pipe it reported on delivers end-of-file then. The child ends
+# without test_summary, so by design it retains its (empty) log; this reaps
+# that log.
+_end_live_suite() {
+    [[ -n "${_live_suite_pid:-}" ]] && kill -USR1 "$_live_suite_pid" 2>/dev/null
+    local _ended=""
+    read -t 10 -u "$_live_suite_fd" _ended
+    exec {_live_suite_fd}<&-
+    [[ -n "${_live_suite_pid:-}" ]] && rm -f "/tmp/zfsutilities-test-${_live_suite_pid}.log"
 }
 
 test_green_suite_removes_its_tmp_artifacts() {
-    test_start "green suite removes its log and mock-state dir at exit"
+    test_start "green suite removes its log, state dir and lock at exit"
     local out pid
     out=$(_child_suite 'test_summary')
     pid=$(sed -n 's/^PID=//p' <<<"$out")
     if [[ ! -e "/tmp/zfsutilities-test-${pid}.log" \
-          && ! -e "/tmp/mock_zfs_state_${pid}" ]]; then
+          && ! -e "/tmp/mock_zfs_state_${pid}" \
+          && ! -e "/tmp/.mock_zfs_state_${pid}.lock" ]]; then
         test_pass
     else
         test_fail "Artifacts for PID ${pid} were not removed at suite exit"
@@ -79,12 +129,13 @@ test_green_suite_removes_its_tmp_artifacts() {
 }
 
 test_failed_suite_retains_log_but_removes_state_dir() {
-    test_start "failed suite retains its log and removes the mock-state dir"
+    test_start "failed suite retains its log and removes the state dir and lock"
     local out pid
     out=$(_child_suite 'test_start "inner"; test_fail "boom"; test_summary')
     pid=$(sed -n 's/^PID=//p' <<<"$out")
     local log="/tmp/zfsutilities-test-${pid}.log"
-    if [[ -f "$log" && ! -e "/tmp/mock_zfs_state_${pid}" ]] \
+    if [[ -f "$log" && ! -e "/tmp/mock_zfs_state_${pid}" \
+          && ! -e "/tmp/.mock_zfs_state_${pid}.lock" ]] \
         && grep -q "retained for post-mortem" <<<"$out"; then
         test_pass
     else
@@ -109,6 +160,7 @@ test_summary_fails_a_defined_test_that_never_ran() {
     local out rc
     out=$(bash -c "
         source '$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/test-lib.sh'
+        echo \"PID=\$\$\"
         test_ran() { test_start 'ran'; test_pass; }
         test_forgot_to_call() { test_start 'never'; test_pass; }
         test_ran
@@ -116,6 +168,7 @@ test_summary_fails_a_defined_test_that_never_ran() {
         test_summary
     " 2>&1)
     rc=$?
+    _reap_child_log "$out"
     # The defined test is named and the run one is not.
     if [[ $rc -ne 0 && "$out" == *"Defined but never run: test_forgot_to_call"* \
         && "$out" != *"Defined but never run: test_ran"* ]]; then
@@ -132,6 +185,7 @@ test_summary_ends_when_a_suite_left_a_mocked_read_behind() {
     local out rc
     out=$(timeout 30 bash -c "
         source '$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/test-lib.sh'
+        echo \"PID=\$\$\"
         read() { return 0; }
         test_ran() { test_start 'ran'; test_pass; }
         test_never_called() { test_start 'never'; test_pass; }
@@ -139,6 +193,7 @@ test_summary_ends_when_a_suite_left_a_mocked_read_behind() {
         test_summary
     " 2>&1)
     rc=$?
+    _reap_child_log "$out"
     # 124 is timeout's own status: the summary did not end.
     if [[ $rc -eq 1 && "$out" == *"Defined but never run: test_never_called"* ]]; then
         test_pass
@@ -206,19 +261,28 @@ test_suite_exit_status_preserved_through_cleanup() {
 }
 
 test_source_reaps_orphaned_state_dirs() {
-    test_start "sourcing test-lib reaps orphaned (dead-pid) state dirs"
-    # A suite killed through an untrapped signal cannot run its EXIT-trap
-    # cleanup; the next suite to source test-lib must reap that leftover.
-    local dead_pid orphan out
-    dead_pid=$(bash -c 'echo $$')
-    orphan="/tmp/mock_zfs_state_${dead_pid}"
-    mkdir -p "$orphan"
-    : > "$orphan/marker"
-    out=$(_child_suite 'test_summary')
-    if [[ -e "$orphan" ]]; then
-        rm -rf "$orphan"
-        test_fail "Orphaned state dir for dead pid ${dead_pid} survived a" \
-            "re-source. Child output: $out"
+    test_start "sourcing test-lib reaps the state dir of a signal-killed suite"
+    # A suite killed through an untrapped signal (a harness interrupt)
+    # cannot run its EXIT-trap cleanup, so its directory and lock file
+    # survive it; the next suite to source test-lib must reap both, and
+    # the empty log the kill left behind. The child kills itself once it
+    # has sourced the library, as an interrupt would.
+    local libdir killed_pid dir lock log
+    libdir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    killed_pid=$(bash -c 'source "$0" >/dev/null 2>&1; echo $$; kill -KILL $$' \
+        "$libdir/test-lib.sh")
+    dir=$(_state_dir_of "$killed_pid")
+    lock=$(_state_lock_of "$killed_pid")
+    log="/tmp/zfsutilities-test-${killed_pid}.log"
+    if [[ ! -d "$dir" ]]; then
+        rm -rf "$dir" "$lock" "$log"
+        test_fail "The killed suite left no state dir to reap (pid ${killed_pid})"
+        return
+    fi
+    _child_suite 'test_summary' >/dev/null
+    if [[ -e "$dir" || -e "$lock" || -e "$log" ]]; then
+        rm -rf "$dir" "$lock" "$log"
+        test_fail "The killed suite's dir, lock or log survived a re-source"
         return
     fi
     test_pass
@@ -226,49 +290,228 @@ test_source_reaps_orphaned_state_dirs() {
 
 test_source_keeps_live_suite_state_dirs() {
     test_start "the orphan sweep never removes a live suite's state dir"
-    local libdir holder_log holder_pid inner_pid
-    libdir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-    holder_log="$(mktemp)"
-    bash -c "
-        source '${libdir}/test-lib.sh'
-        echo \"\$\$\" > '${holder_log}'
-        sleep 3
-        exit 0
-    " >/dev/null 2>&1 &
-    holder_pid=$!
-    for _ in $(seq 1 50); do
-        [[ -s "$holder_log" ]] && break
-        sleep 0.05
-    done
-    inner_pid="$(cat "$holder_log" 2>/dev/null || true)"
-    if [[ -z "$inner_pid" ]]; then
-        wait "$holder_pid" 2>/dev/null
-        rm -f "$holder_log"
-        test_fail "Holder suite never reported its pid"
+    # A second suite sourcing test-lib runs the sweep while the first is
+    # live; the first's directory and lock must survive it and go only at
+    # its exit.
+    local dir lock
+    _start_live_suite
+    if [[ -z "${_live_suite_pid:-}" ]]; then
+        _end_live_suite
+        test_fail "live suite never reported its pid"
         return
     fi
-    # A second suite sourcing test-lib runs the sweep while the holder is
-    # alive; the holder's dir must survive it and vanish only at its exit.
+    dir=$(_state_dir_of "$_live_suite_pid")
+    lock=$(_state_lock_of "$_live_suite_pid")
     _child_suite 'test_summary' >/dev/null
-    if [[ ! -d "/tmp/mock_zfs_state_${inner_pid}" ]]; then
-        kill "$holder_pid" 2>/dev/null
-        wait "$holder_pid" 2>/dev/null
-        rm -f "$holder_log"
-        test_fail "Sweep removed the state dir of live suite pid ${inner_pid}"
+    if [[ ! -d "$dir" || ! -e "$lock" ]]; then
+        _end_live_suite
+        test_fail "Sweep removed the state dir or lock of live suite pid ${_live_suite_pid}"
         return
     fi
-    wait "$holder_pid" 2>/dev/null
-    # The holder exits without test_summary, so by design it retains its
-    # (empty) log — reap it here like the exit-status test does.
-    rm -f "/tmp/zfsutilities-test-${inner_pid}.log"
-    if [[ -e "/tmp/mock_zfs_state_${inner_pid}" ]]; then
-        rm -rf "/tmp/mock_zfs_state_${inner_pid}"
-        rm -f "$holder_log"
-        test_fail "Holder suite pid ${inner_pid} did not clean up its own dir"
+    _end_live_suite
+    if [[ -e "$dir" || -e "$lock" ]]; then
+        rm -rf "$dir" "$lock"
+        test_fail "Live suite pid ${_live_suite_pid} did not remove its dir and lock"
         return
     fi
-    rm -f "$holder_log"
     test_pass
+}
+
+test_source_keeps_a_live_dir_from_a_sweep_that_cannot_see_its_pid() {
+    test_start "a sweep that cannot see a live suite's pid keeps its state dir"
+    # Liveness is read from the lock, never from the pid in the directory's
+    # name: a sweeper whose pid probe answers "gone" for the holder must
+    # still leave a live suite's directory alone. The kill override is scoped
+    # to the holder pid so sibling suites running in parallel are untouched.
+    local libdir dir lock verdict
+    libdir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    _start_live_suite
+    if [[ -z "${_live_suite_pid:-}" ]]; then
+        _end_live_suite
+        test_fail "live suite never reported its pid"
+        return
+    fi
+    dir=$(_state_dir_of "$_live_suite_pid")
+    lock=$(_state_lock_of "$_live_suite_pid")
+    bash -c "
+        kill() {
+            [[ \"\${2:-}\" == \"${_live_suite_pid}\" ]] && return 1
+            builtin kill \"\$@\"
+        }
+        source '${libdir}/test-lib.sh' >/dev/null 2>&1
+        test_summary >/dev/null 2>&1
+    "
+    if [[ -d "$dir" && -e "$lock" ]]; then verdict=kept; else verdict=removed; fi
+    _end_live_suite
+    assert_equals kept "$verdict"
+}
+
+test_source_under_strict_mode_with_live_lock() {
+    test_start "sourcing test-lib under set -euo pipefail tolerates live locks"
+    # A strict caller sourcing test-lib while another suite holds its lock
+    # must not abort when flock -n returns 1 during the sweep.
+    local libdir dir lock rc=0
+    libdir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    _start_live_suite
+    if [[ -z "${_live_suite_pid:-}" ]]; then
+        _end_live_suite
+        test_fail "live suite never reported its pid"
+        return
+    fi
+    dir=$(_state_dir_of "$_live_suite_pid")
+    lock=$(_state_lock_of "$_live_suite_pid")
+    bash -euc "
+        source '${libdir}/test-lib.sh' >/dev/null 2>&1
+        test_summary >/dev/null 2>&1
+    " || rc=$?
+    local kept="no"
+    [[ -d "$dir" && -e "$lock" ]] && kept="yes"
+    _end_live_suite
+    assert_equals "0:yes" "${rc}:${kept}"
+}
+
+test_subshell_re_source_keeps_the_state_dir() {
+    test_start "a subshell that re-sources the library keeps the suite's state dir"
+    # Suites re-source test-lib.sh in subshells for fresh mocks; the claim
+    # the suite's own shell made stands there. The child reports its pid,
+    # then the directory before and after a re-source.
+    local libdir out
+    local -a lines=()
+    libdir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    out=$(bash -c '
+        source "$0" >/dev/null 2>&1
+        echo "$$"
+        echo "$_mock_zfs_state_dir"
+        echo "$(source "$0" >/dev/null 2>&1; echo "$_mock_zfs_state_dir")"
+        test_summary >/dev/null 2>&1
+    ' "$libdir/test-lib.sh")
+    mapfile -t lines <<<"$out"
+    assert_equals "/tmp/mock_zfs_state_${lines[0]}" "${lines[1]}"
+    assert_equals "${lines[1]}" "${lines[2]}"
+}
+
+test_live_suite_holds_its_state_dir_lock() {
+    test_start "a live suite holds its state dir's lock for its whole run"
+    # What the sweep reads: the lock the suite holds, so no other process
+    # can take it while the suite runs.
+    local lock verdict
+    _start_live_suite
+    if [[ -z "${_live_suite_pid:-}" ]]; then
+        _end_live_suite
+        test_fail "live suite never reported its pid"
+        return
+    fi
+    lock=$(_state_lock_of "$_live_suite_pid")
+    if flock -n "$lock" true 2>/dev/null; then
+        verdict=free
+        rm -f "$lock"
+    else
+        verdict=held
+    fi
+    _end_live_suite
+    assert_equals held "$verdict"
+}
+
+test_source_judges_a_lockless_dir_by_age() {
+    test_start "a state dir without a lock goes only after an idle hour"
+    # No lock file: a directory from before the lock existed, or one whose
+    # creation was interrupted. Fresh, it is left alone (a suite may be
+    # creating it right now); it is reaped once it has stood unchanged for
+    # an hour. A name this library did not make is never touched.
+    local dead_pid dir foreign fresh idle kept
+    dead_pid=$(bash -c 'echo $$')
+    dir="/tmp/mock_zfs_state_${dead_pid}"
+    foreign="/tmp/mock_zfs_state_${dead_pid}notes"
+    mkdir -p "$dir" "$foreign"
+    touch -d '90 minutes ago' "$foreign"
+    _child_suite 'test_summary' >/dev/null
+    fresh=$([[ -d "$dir" ]] && echo there || echo gone)
+    touch -d '90 minutes ago' "$dir"
+    _child_suite 'test_summary' >/dev/null
+    idle=$([[ -e "$dir" ]] && echo there || echo gone)
+    kept=$([[ -d "$foreign" ]] && echo there || echo gone)
+    rm -rf "$dir" "$foreign"
+    assert_equals there "$fresh"
+    assert_equals gone "$idle"
+    assert_equals there "$kept"
+}
+
+test_suite_starts_with_an_empty_state_dir() {
+    test_start "a suite starts with an empty state dir, whatever it finds there"
+    # Nothing live can own this pid's name, so a directory found under it is
+    # the leftover of a suite that died with this pid: mock data that must
+    # not leak into the new suite.
+    local libdir
+    libdir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    local out
+    out=$(bash -c '
+        leftover="/tmp/mock_zfs_state_$$/leftover"
+        mkdir -p "/tmp/mock_zfs_state_$$"
+        echo stale > "$leftover"
+        source "$0" >/dev/null 2>&1
+        [[ -e "$leftover" ]] && echo kept || echo gone
+        test_summary >/dev/null 2>&1
+    ' "$libdir/test-lib.sh")
+    assert_equals gone "$out"
+}
+
+test_taken_name_gets_a_private_state_dir() {
+    test_start "a name another live process holds gets a private state dir"
+    # Two processes never share a directory: when the lock for this pid's
+    # name is held elsewhere, the suite claims one of its own, and a
+    # subshell that re-sources the library keeps that name. The child
+    # waits for "go" before it sources the library, so the lock can be
+    # taken first; the fifo is opened for reading and writing, which never
+    # blocks, and every wait on it has a bound.
+    # Regex: ^/tmp/mock_zfs_state_[0-9]+\.[A-Za-z0-9]+$
+    # Purpose: The private name — the pid, a dot, and the suffix mktemp
+    #          adds — and not the pid's own name, which is taken.
+    # Example: "/tmp/mock_zfs_state_4321.aB3dEf6h" -> match
+    #          "/tmp/mock_zfs_state_4321" -> no match (the taken name)
+    local libdir child go out_file lock primary marker failed=0
+    local -a lines=()
+    libdir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    go="$(mktemp -u)"
+    out_file="$(mktemp)"
+    mkfifo "$go"
+    bash -c '
+        read -t 20 -r _
+        source "$0" >/dev/null 2>&1
+        echo "$_mock_zfs_state_dir"
+        echo "$(source "$0" >/dev/null 2>&1; echo "$_mock_zfs_state_dir")"
+    ' "$libdir/test-lib.sh" < "$go" > "$out_file" 2>/dev/null &
+    child=$!
+    exec {go_fd}<>"$go"
+    lock=$(_state_lock_of "$child")
+    primary=$(_state_dir_of "$child")
+    mkdir -p "$primary"
+    marker="$primary/owner.marker"
+    echo alive > "$marker"
+    exec {held_fd}>"$lock"
+    flock -n "$held_fd"
+    echo go >&"$go_fd"
+    wait "$child" 2>/dev/null
+    exec {go_fd}>&- {held_fd}>&-
+    mapfile -t lines < "$out_file"
+    local primary_ok="no"
+    [[ -f "$marker" ]] && primary_ok="yes"
+    # The child ends without test_summary: its (empty) log is retained by
+    # design, and reaped here.
+    rm -rf "$primary" "$lock" "$go" "$out_file" "/tmp/zfsutilities-test-${child}.log"
+    if [[ ${#lines[@]} -ne 2 ]]; then
+        test_fail "The child reported ${#lines[@]} lines, not its dir twice"
+        return
+    fi
+    [[ "$primary_ok" == "yes" ]] \
+        || { failed=1; echo "    the taken primary dir's contents were disturbed"; }
+    [[ "${lines[0]}" =~ ^/tmp/mock_zfs_state_${child}\.[A-Za-z0-9]+$ ]] \
+        || { failed=1; echo "    not a private name: ${lines[0]}"; }
+    [[ "${lines[1]}" == "${lines[0]}" ]] \
+        || { failed=1; echo "    a re-source changed it to: ${lines[1]}"; }
+    [[ ! -e "${lines[0]}" && ! -e "/tmp/.${lines[0]##*/}.lock" ]] \
+        || { failed=1; echo "    the private dir or its lock outlived the suite"; }
+    rm -rf "${lines[0]}" "/tmp/.${lines[0]##*/}.lock"
+    if [[ $failed -eq 0 ]]; then test_pass; else test_fail "private state dir mishandled"; fi
 }
 
 test_rooted_listing_filters_to_the_requested_root() {
@@ -379,6 +622,13 @@ test_summary_fails_when_the_last_test_never_finished
 test_suite_exit_status_preserved_through_cleanup
 test_source_reaps_orphaned_state_dirs
 test_source_keeps_live_suite_state_dirs
+test_source_keeps_a_live_dir_from_a_sweep_that_cannot_see_its_pid
+test_source_under_strict_mode_with_live_lock
+test_live_suite_holds_its_state_dir_lock
+test_subshell_re_source_keeps_the_state_dir
+test_source_judges_a_lockless_dir_by_age
+test_suite_starts_with_an_empty_state_dir
+test_taken_name_gets_a_private_state_dir
 test_rooted_listing_filters_to_the_requested_root
 test_rooted_listing_of_unknown_root_fails
 test_rooted_listing_knows_root_from_existence_model

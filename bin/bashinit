@@ -18,12 +18,17 @@ function __zfsutilities_log_maintenance {
         "" | "0") ;;
         *) return 0 ;;
     esac
-    local stamp="${ZFSUTILITIES_LOG_DIR}/.log-maintenance"
+    local log_dir="${ZFSUTILITIES_LOG_DIR:-}"
+    [[ -n "$log_dir" ]] || return 0
+    local stamp="${log_dir}/.log-maintenance"
     # find prints the stamp only when it exists and is under a day old.
     [[ -n "$(find "${stamp}" -mmin -1440 2>/dev/null)" ]] && return 0
-    mkdir -p "${ZFSUTILITIES_LOG_DIR}" 2>/dev/null && touch "${stamp}" 2>/dev/null || return 0
     local helper
-    helper=$(find_zfsutility_script log_maintenance.py 2>/dev/null) || return 0
+    # Clear ZFSUTILITIES_LOG_FILE in the subshell so a missing helper never
+    # appends a sibling-not-found WARN to the caller's session log.
+    helper=$(ZFSUTILITIES_LOG_FILE="" find_zfsutility_script log_maintenance.py \
+        2>/dev/null) || return 0
+    mkdir -p "${log_dir}" 2>/dev/null && touch "${stamp}" 2>/dev/null || return 0
     timeout 60 python3 "${helper}" >/dev/null 2>&1 || true
 }
 
@@ -404,11 +409,16 @@ function append_exit_trap {
     trap "_run_exit_traps $BASHPID" EXIT
 }
 function _run_exit_traps {
-    # Args (the arming shell's BASHPID) are ignored; they exist so the armed
-    # handler string records which shell installed the trap.
     # Capture $? before any other statement: handlers may read it to inspect
     # the exit status (plain `trap fn EXIT` semantics).
     local rc=$?
+    # Guard against Bash 5.2 firing an inherited EXIT trap in a subshell
+    # terminated (e.g. by SIGTERM right after fork, as in zfshold's detached
+    # timer) before bash clears inherited traps: $1 carries the arming
+    # shell's BASHPID, so any other process exits without running handlers.
+    if [[ -n "${1:-}" && "$1" != "$BASHPID" ]]; then
+        return "$rc"
+    fi
     local handler
     # Handlers may read $? to inspect the exit status (plain `trap fn EXIT`
     # semantics), and a failing handler must not abort the remaining ones.

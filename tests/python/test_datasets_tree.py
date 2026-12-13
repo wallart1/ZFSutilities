@@ -130,6 +130,34 @@ class TestDatasetRowExpansion(unittest.TestCase):
         self.assertFalse(store.get_value(child, 8))
         self.assertEqual(store.get_value(child, 9), UNMOUNTED_FG)
 
+    def test_expansion_handles_failing_loop_listing_as_unmounted(self):
+        """A failing losetup listing (returning None) renders volume rows unmounted."""
+        repo = ZfsRepository(sudo=False)
+
+        def _run(cmd, check=True, timeout=None):
+            cmd_str = " ".join(cmd)
+            if cmd_str == LOOP_LIST_CMD:
+                return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="")
+            if cmd_str == f"{DATASET_CMD} threeamigos/proxmox":
+                out = (
+                    "threeamigos/proxmox\t2025-01-01\tfilesystem\t100G\t500G\t50G\t-\t-\tyes\n"
+                    "threeamigos/proxmox/vm-100\t2025-01-01\tvolume\t5G\t-\t5G\t-\t-\t-\n"
+                )
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=out, stderr="")
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        repo._run = _run
+        store, view, ds = self._tree_with_dataset()
+        view._zfs_repo = repo
+        on_row_expanded(view, ds, store.get_path(ds))
+
+        child = store.iter_children(ds)
+        while child and store.get_value(child, 2) != "volume":
+            child = store.iter_next(child)
+        self.assertIsNotNone(child)
+        self.assertFalse(store.get_value(child, 8))
+        self.assertEqual(store.get_value(child, 9), UNMOUNTED_FG)
+
     def test_expansion_untints_loop_attached_volume_child(self):
         """A volume whose device has a loop device attached renders mounted.
 
@@ -803,6 +831,27 @@ class TestVolumeSnapshotLoopExpansion(unittest.TestCase):
         self.assertEqual(item["snapshot"], "snap1")
         self.assertEqual(item["fstype"], "swap")
         self.assertFalse(item["has_filesystem"])
+
+    def test_expansion_lists_partitions_before_holds_and_classifies_holds(self):
+        store, view, snap = _tree_with_volume_snapshot()
+        view._zfs_repo = _make_repo(
+            {
+                self._SNAP_FIND_CMD: "/dev/loop1: []: (/dev/zvol/threeamigos/vm-100@snap1)\n",
+                self._SNAP_LSBLK_CMD: self._SNAP_LSBLK,
+                f"zfs holds -H {self._SNAP}": (
+                    f"{self._SNAP}\toffsite-dest\tMon Jan  1 00:00 2025\n"
+                ),
+            }
+        )
+        on_row_expanded(view, snap, store.get_path(snap))
+
+        self.assertEqual(self._names(store, snap), ["loop1p1", "loop1p2", "offsite-dest"])
+        selection = view.get_selection()
+        hold_iter = list(_children(store, snap))[2]
+        selection.get_selected_rows = lambda: (store, [store.get_path(hold_iter)])
+        item = get_tree_selection_items(view)[0]
+        self.assertEqual(item["type"], "hold")
+        self.assertEqual(item["tag"], "offsite-dest")
 
     def test_selection_item_for_a_volume_partition_signature(self):
         store, view, vol = _tree_with_volume()

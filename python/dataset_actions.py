@@ -398,7 +398,8 @@ def _delete_snapshots(app, snaps, selected_holds=None):
         full = f"{s['dataset']}@{s['name']}"
         if s.get("parent_type") == "volume" and _snapshot_loop_attached(repo, full):
             log_msg(
-                f"WARN: {full} is attached to a loop device — unmount it on the Datasets page first."
+                f"WARN: {full} is attached to a loop device — "
+                "unmount it on the Datasets page first."
             )
             return
 
@@ -1087,8 +1088,10 @@ def _refuse_live_disk(app, dataset, vmid):
     )
     dialog.get_content_area().add(message)
     dialog.show_all()
-    response = run_dialog(dialog)
-    dialog.destroy()
+    try:
+        response = run_dialog(dialog)
+    finally:
+        dialog.destroy()
     if response != _RESPONSE_MOUNT_SNAPSHOT:
         return f"{dataset}: live disk of running VM {vmid}; mount one of its snapshots"
     if newest is None:

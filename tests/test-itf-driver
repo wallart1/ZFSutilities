@@ -485,7 +485,8 @@ test_status_shows_run_lock_section() {
     fi
     run_out=""
     run_rc=0
-    run_out=$(ITF_RUN_LOCK="$lk" ITF_SITE_CONFIG="$tmp_dir/site.conf" \
+    run_out=$(ITF_RUN_LOCK="$lk" ITF_RUNS_DIR="$ITF_RUNS_FIXTURE" \
+        ITF_SITE_CONFIG="$tmp_dir/site.conf" \
         bash "$ITF_DRIVER" status 2>"$tmp_dir/run.err") || run_rc=$?
     kill "$hpid" 2>/dev/null; wait "$hpid" 2>/dev/null
     assert_rc 0 "$run_rc"
@@ -513,7 +514,8 @@ _lockprobe_sh() {
 # _lockprobe_holder <lock> <desc> <log> <tail-cmd...> — background holder:
 # acquires the fence, runs <tail-cmd> (setup between acquire and exec) and
 # finally execs `sleep 30`, so the holder pid is the sleeping process
-# itself and killing it frees the lock. Echoes the pid.
+# itself and killing it frees the lock. Assigns _lockprobe_holder_pid in the
+# caller's shell (no $(...) subshell, so wait "$hpid" genuinely reaps it).
 _lockprobe_holder() {
     local lock="$1" desc="$2" log="$3" pre="$4"
     ITF_RUN_LOCK="$lock" bash -c '
@@ -523,7 +525,7 @@ _lockprobe_holder() {
         echo ready
         exec -a itf-holder sleep 30
     ' _ "$ITF_DRIVER" "$desc" > "$log" 2>&1 &
-    echo $!
+    _lockprobe_holder_pid=$!
 }
 
 # _wait_cmdline <pid> <argv0> — bounded poll until the pid's argv[0] is
@@ -543,18 +545,22 @@ test_lockprobe_snapshot_held_then_free() {
     test_start "lock timeline: HELD with fd 9 on the lock while held, FREE once the holder dies"
     local lk="$tmp_dir/lp-held.lock" rd="$tmp_dir/lp-held-run" hpid out tl
     mkdir -p "$rd"
-    hpid=$(_lockprobe_holder "$lk" "journey run probe-holder" "$tmp_dir/lp-held.log" ":")
+    _lockprobe_holder "$lk" "journey run probe-holder" "$tmp_dir/lp-held.log" ":"
+    hpid="$_lockprobe_holder_pid"
     if ! _wait_cmdline "$hpid" "itf-holder"; then
         kill "$hpid" 2>/dev/null; wait "$hpid" 2>/dev/null
         test_fail "holder never reached its steady state"
         return
     fi
-    ITF_LOCKPROBE_RUNPID="$hpid" _lockprobe_sh "$lk" "$rd" \
-        'itf_lockprobe_snapshot while-held; echo "anomalies=$(itf_lockprobe_anomalies "$ITF_RUN_DIR/lock-timeline.txt")"' \
+    local snap_cmd
+    snap_cmd='itf_lockprobe_snapshot while-held;'
+    snap_cmd+=' echo "anomalies=$(itf_lockprobe_anomalies "$ITF_RUN_DIR/lock-timeline.txt")"'
+    ITF_LOCKPROBE_RUNPID="$hpid" _lockprobe_sh "$lk" "$rd" "$snap_cmd" \
         > "$tmp_dir/lp-held.out"
     kill "$hpid" 2>/dev/null; wait "$hpid" 2>/dev/null
-    ITF_LOCKPROBE_RUNPID="$hpid" _lockprobe_sh "$lk" "$rd" \
-        'itf_lockprobe_snapshot after-death; echo "anomalies=$(itf_lockprobe_anomalies "$ITF_RUN_DIR/lock-timeline.txt")"' \
+    snap_cmd='itf_lockprobe_snapshot after-death;'
+    snap_cmd+=' echo "anomalies=$(itf_lockprobe_anomalies "$ITF_RUN_DIR/lock-timeline.txt")"'
+    ITF_LOCKPROBE_RUNPID="$hpid" _lockprobe_sh "$lk" "$rd" "$snap_cmd" \
         > "$tmp_dir/lp-free.out"
     tl="$(cat "$rd/lock-timeline.txt" 2>/dev/null)"
     assert_contains "$tl" "label=while-held"
@@ -574,18 +580,22 @@ test_lockprobe_free_while_holder_alive_is_an_anomaly() {
     local lk="$tmp_dir/lp-anom.lock" rd="$tmp_dir/lp-anom-run" hpid out
     mkdir -p "$rd"
     # The holder lets go of fd 9 but keeps running — the contradiction.
-    hpid=$(_lockprobe_holder "$lk" "journey run anomaly-holder" \
-        "$tmp_dir/lp-anom.log" "exec 9>&-")
+    _lockprobe_holder "$lk" "journey run anomaly-holder" \
+        "$tmp_dir/lp-anom.log" "exec 9>&-"
+    hpid="$_lockprobe_holder_pid"
     if ! _wait_cmdline "$hpid" "itf-holder"; then
         kill "$hpid" 2>/dev/null; wait "$hpid" 2>/dev/null
         test_fail "holder never reached its steady state"
         return
     fi
-    out="$(ITF_LOCKPROBE_RUNPID="$hpid" _lockprobe_sh "$lk" "$rd" \
-        'itf_lockprobe_snapshot anomalous; echo "anomalies=$(itf_lockprobe_anomalies "$ITF_RUN_DIR/lock-timeline.txt")"')"
+    local snap_cmd
+    snap_cmd='itf_lockprobe_snapshot anomalous;'
+    snap_cmd+=' echo "anomalies=$(itf_lockprobe_anomalies "$ITF_RUN_DIR/lock-timeline.txt")"'
+    out="$(ITF_LOCKPROBE_RUNPID="$hpid" _lockprobe_sh "$lk" "$rd" "$snap_cmd")"
     run_out=""
     run_rc=0
-    run_out=$(ITF_RUN_LOCK="$lk" ITF_SITE_CONFIG="$tmp_dir/site.conf" \
+    run_out=$(ITF_RUN_LOCK="$lk" ITF_RUNS_DIR="$ITF_RUNS_FIXTURE" \
+        ITF_SITE_CONFIG="$tmp_dir/site.conf" \
         bash "$ITF_DRIVER" status 2>"$tmp_dir/run.err") || run_rc=$?
     kill "$hpid" 2>/dev/null; wait "$hpid" 2>/dev/null
     assert_contains "$out" "anomalies=1"
@@ -647,10 +657,24 @@ test_lockprobe_sampler_never_holds_the_lock_and_ends_with_its_run() {
             sleep 0.1
         done
         echo "sampler=$ITF_LOCKPROBE_PID"
-        if [[ -e /proc/$ITF_LOCKPROBE_PID/fd/9 ]]; then echo "fd9=open"; else echo "fd9=closed"; fi
+        if [[ -z "$ITF_LOCKPROBE_PID" ]] || ! kill -0 "$ITF_LOCKPROBE_PID" 2>/dev/null; then
+            echo "sampler-alive=no"
+        else
+            echo "sampler-alive=yes"
+            if [[ -e /proc/$ITF_LOCKPROBE_PID/fd/9 ]]; then
+                echo "fd9=open"
+            else
+                echo "fd9=closed"
+            fi
+        fi
     ')"
+    assert_contains "$out" "sampler-alive=yes"
     assert_contains "$out" "fd9=closed"
     spid="$(printf '%s\n' "$out" | sed -n 's/^sampler=//p')"
+    if [[ -z "$spid" ]]; then
+        test_fail "sampler pid was empty; out=$out"
+        return
+    fi
     for _ in $(seq 1 50); do
         kill -0 "$spid" 2>/dev/null || break
         sleep 0.1
@@ -665,15 +689,88 @@ test_lockprobe_sampler_never_holds_the_lock_and_ends_with_its_run() {
     assert_contains "$tl" "label=run-start"
     assert_contains "$tl" "label=sample"
     assert_contains "$tl" "label=sampler-end"
-    # A run that stops its sampler leaves no process behind either.
-    out="$(ITF_LOCKPROBE_INTERVAL=0.1 _lockprobe_sh "$lk" "$rd" '
+    # A run that stops its sampler leaves neither the sampler nor its sleep behind.
+    out="$(ITF_LOCKPROBE_INTERVAL=30 _lockprobe_sh "$lk" "$rd" '
+        set -euo pipefail
+        itf_lockprobe_start first
+        p1=$ITF_LOCKPROBE_PID
+        for _ in $(seq 1 30); do
+            s1=$(pgrep -P "$p1" 2>/dev/null || true)
+            [[ -n "$s1" ]] && break
+            sleep 0.05
+        done
         itf_lockprobe_start second
-        spid=$ITF_LOCKPROBE_PID
+        p2=$ITF_LOCKPROBE_PID
+        for _ in $(seq 1 30); do
+            s2=$(pgrep -P "$p2" 2>/dev/null || true)
+            [[ -n "$s2" ]] && break
+            sleep 0.05
+        done
         itf_lockprobe_stop stopped
-        if kill -0 "$spid" 2>/dev/null; then echo alive; else echo reaped; fi
+        [[ -n "$p1" && -n "$p2" && "$p1" != "$p2" ]] && echo "pids=distinct"
+        if kill -0 "$p1" 2>/dev/null || { [[ -n "$s1" ]] && kill -0 "$s1" 2>/dev/null; }; then
+            echo "first=leaked"
+        else
+            echo "first=reaped"
+        fi
+        if kill -0 "$p2" 2>/dev/null || { [[ -n "$s2" ]] && kill -0 "$s2" 2>/dev/null; }; then
+            echo "second=leaked"
+        else
+            echo "second=reaped"
+        fi
     ')"
-    assert_equals "reaped" "$out"
+    assert_contains "$out" "pids=distinct"
+    assert_contains "$out" "first=reaped"
+    assert_contains "$out" "second=reaped"
     assert_contains "$(cat "$rd/lock-timeline.txt")" "label=stopped"
+}
+
+test_lockprobe_zero_interval_and_octal_max() {
+    test_start "lock timeline: INTERVAL=0.0 skips sampler; MAX=08 parses base-10 in strict mode"
+    local lk="$tmp_dir/lp-zero.lock" rd="$tmp_dir/lp-zero-run" out
+    mkdir -p "$rd"
+    out="$(ITF_LOCKPROBE_INTERVAL=0.0 ITF_LOCKPROBE_MAX=08 _lockprobe_sh "$lk" "$rd" '
+        set -euo pipefail
+        itf_lockprobe_start zero-only
+        echo "pid=${ITF_LOCKPROBE_PID:-EMPTY}"
+    ')"
+    assert_contains "$out" "pid=EMPTY"
+    assert_contains "$(cat "$rd/lock-timeline.txt")" "label=zero-only"
+}
+
+test_runlock_status_holder_reads_lock_arg_proc_fallback_and_itf_boundary() {
+    test_start "runlock status reads passed lock, uses /proc fallback, ignores substring-only cmd"
+    local lk="$tmp_dir/rl-arg.lock" out1 out2 out3
+    # Start a non-itf process whose argv[0] contains "itf" as a substring.
+    bash -c 'exec -a bitfield sleep 30' &
+    local non_itf_pid=$!
+    _wait_cmdline "$non_itf_pid" "bitfield" || true
+    printf 'journey j99 | pid %s | started now | /tmp\n' "$non_itf_pid" > "$lk"
+    # Unset ITF_RUN_LOCK so _itf_runlock_status_holder must read its $1 arg.
+    out1="$(ITF_RUN_LOCK="$tmp_dir/other.lock" bash -c '
+        source "$(dirname "$1")/lib/runlock-lib.sh"
+        _itf_runlock_status_holder "$2" free
+    ' _ "$ITF_DRIVER" "$lk" 2>&1)"
+    # Simulate EPERM from kill -0 while /proc/$pid exists (cross-user holder).
+    out2="$(ITF_RUN_LOCK="$tmp_dir/other.lock" bash -c '
+        source "$(dirname "$1")/lib/runlock-lib.sh"
+        kill() { return 1; }
+        _itf_runlock_status_holder "$2" held
+    ' _ "$ITF_DRIVER" "$lk" 2>&1)"
+    kill "$non_itf_pid" 2>/dev/null; wait "$non_itf_pid" 2>/dev/null || true
+    # Dead PID on a held lock names the descendant-inherited-fd-9 explanation.
+    printf 'journey j99 | pid %s | started now | /tmp\n' "$non_itf_pid" > "$lk"
+    out3="$(ITF_RUN_LOCK="$tmp_dir/other.lock" bash -c '
+        source "$(dirname "$1")/lib/runlock-lib.sh"
+        _itf_runlock_status_holder "$2" held
+    ' _ "$ITF_DRIVER" "$lk" 2>&1)"
+    if [[ "$out1" == *"ANOMALY"* ]]; then
+        test_fail "substring-only 'bitfield' triggered false ANOMALY: $out1"
+        return
+    fi
+    assert_contains "$out2" "recorded holder pid $non_itf_pid is alive"
+    assert_contains "$out3" "recorded holder pid $non_itf_pid is not running"
+    assert_contains "$out3" "inherited fd 9"
 }
 
 test_lockprobe_is_inert_without_a_run_dir() {
@@ -1694,6 +1791,8 @@ test_lockprobe_snapshot_held_then_free
 test_lockprobe_free_while_holder_alive_is_an_anomaly
 test_lockprobe_anomaly_counter_needs_the_runs_own_pid
 test_lockprobe_sampler_never_holds_the_lock_and_ends_with_its_run
+test_lockprobe_zero_interval_and_octal_max
+test_runlock_status_holder_reads_lock_arg_proc_fallback_and_itf_boundary
 test_lockprobe_is_inert_without_a_run_dir
 test_lockprobe_report_notes_timeline_and_only_real_anomalies
 test_orphan_fence_refuses_naming_leftover_and_both_recoveries

@@ -281,10 +281,12 @@ run_lock_holder() {
 # repo_root, so the preflight suite can point it at a private lock file.
 run_lock_acquire() {
     local lock="$1" max_wait="$2" hb="$3" desc="$4"
-    local waited=0 holder
+    local waited=0 holder rem step
 
     [[ "$max_wait" =~ ^[0-9]+$ ]] || max_wait=3600
     [[ "$hb" =~ ^[0-9]+$ ]] || hb=30
+    max_wait=$((10#$max_wait))
+    hb=$((10#$hb))
     # A heartbeat coarser than the whole wait budget would overshoot it.
     if (( max_wait > 0 && hb > max_wait )); then
         hb=$max_wait
@@ -312,20 +314,24 @@ run_lock_acquire() {
         echo "run-tests: run will not start until that one finishes." >&2
         if (( max_wait == 0 )); then
             echo "run-tests: refusing now (ZFSUTILITIES_RUNLOCK_WAIT=0)." >&2
+            exec 9>&-
             return 1
         fi
         echo "run-tests: waiting up to ${max_wait}s (ZFSUTILITIES_RUNLOCK_WAIT)," >&2
         echo "run-tests: a heartbeat every ${hb}s; the run starts once the lock frees." >&2
         while :; do
-            if flock -w "$hb" 9; then
+            rem=$(( max_wait - waited ))
+            step=$(( rem < hb ? rem : hb ))
+            if flock -w "$step" 9; then
                 echo "run-tests: run lock acquired after ${waited}s." >&2
                 break
             fi
-            waited=$(( waited + hb ))
+            waited=$(( waited + step ))
             if (( waited >= max_wait )); then
                 echo "run-tests: run lock still held after ${waited}s — giving up" >&2
                 echo "run-tests: (ZFSUTILITIES_RUNLOCK_WAIT). Holder at timeout:" >&2
                 echo "run-tests: $(run_lock_holder "$lock")" >&2
+                exec 9>&-
                 return 1
             fi
             echo "run-tests: still waiting for the active run (${waited}s elapsed)..." >&2
@@ -613,9 +619,10 @@ if [[ ${#suites_to_run[@]} -gt 0 ]]; then
         trap 'kill "$xargs_pid" 2>/dev/null; pkill -P "$xargs_pid" 2>/dev/null; exit 130' INT TERM
         # The single-quoted child command is intentional: run_bash_suite is an
         # exported function expanded in the xargs child shell, not here.
+        # 9>&-: neither pipeline stage nor its bash -c workers may inherit fd 9.
         # shellcheck disable=SC2016
-        printf '%s\0' "${suites_to_run[@]}" | xargs -0 -r -P "$jobs" -n1 \
-            bash -c 'run_bash_suite "$1"' _ &
+        printf '%s\0' "${suites_to_run[@]}" 9>&- | xargs -0 -r -P "$jobs" -n1 \
+            bash -c 'run_bash_suite "$1"' _ 9>&- &
         xargs_pid=$!
         wait "$xargs_pid" 2>/dev/null || true
         trap - INT TERM

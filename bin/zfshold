@@ -62,6 +62,16 @@ function _zfshold_kernel_wait() {
     echo "${_wchan:-unknown}"
 }
 
+# Print the epoch second now, or nothing when the clock cannot be read.
+function _zfshold_now() {
+    local _now
+    _now=$(date +%s 2>/dev/null) || return 0
+    if [[ "$_now" =~ ^[0-9]+$ ]]; then
+        printf '%s\n' "$_now"
+    fi
+    return 0
+}
+
 # Print what is loading the pool a slow hold waits on, one finding per
 # line.  Transfers and scans name their pid and command, as a lock
 # conflict names its holder.  With neither running, the hold process
@@ -108,8 +118,10 @@ function _zfshold_log_findings {
 # resolves a lock conflict.  Interactive: a prompt with the findings and a
 # choice.  Otherwise: a bounded wait (ZFSLOCK_HEADLESS_WAIT_SECONDS, the
 # lock manager's own knob), the findings logged when the wait starts and
-# again before giving up, then a FATAL abort.  Returns 0 to keep waiting
-# (REPLY holds the seconds to wait first), 2 to skip this hold, 1 to abort.
+# again before giving up, then a FATAL abort.  A clock that cannot be read
+# ends the wait at once: without it the wait has no end.  Returns 0 to keep
+# waiting (REPLY holds the seconds to wait first), 2 to skip this hold, 1
+# to abort.
 function _zfshold_resolve {
     local _tag="$1" _snap="$2" _hold_pid="$3" _waited="$4"
     local -a _findings=()
@@ -168,20 +180,34 @@ function _zfshold_resolve {
     [[ "$_headless_wait" =~ ^[0-9]+$ ]] || _headless_wait=0
     # Fixed at the hold's first resolve: taken again at each later one, the
     # wait would never run out.
+    local _now="" _unbounded=0
     if [[ -z "$_zfshold_headless_deadline" && "$_headless_wait" -gt 0 ]]; then
-        _zfshold_headless_deadline=$(($(date +%s) + _headless_wait))
+        _now=$(_zfshold_now)
+        [[ -n "$_now" ]] && _zfshold_headless_deadline=$((_now + _headless_wait))
     fi
-    if [[ -n "$_zfshold_headless_deadline" ]] \
-            && (( $(date +%s) < _zfshold_headless_deadline )); then
-        if (( _log_initial )); then
-            _zfshold_log_findings INFO "$_snap" "${_findings[@]}"
+    if [[ "$_headless_wait" -gt 0 && -z "$_zfshold_headless_deadline" ]]; then
+        # The deadline could not be set: the clock did not answer.
+        _unbounded=1
+    elif [[ -n "$_zfshold_headless_deadline" ]]; then
+        _now=$(_zfshold_now)
+        if [[ -z "$_now" ]]; then
+            _unbounded=1
+        elif (( _now < _zfshold_headless_deadline )); then
+            if (( _log_initial )); then
+                _zfshold_log_findings INFO "$_snap" "${_findings[@]}"
+            fi
+            REPLY="$_interval"
+            return 0
         fi
-        REPLY="$_interval"
-        return 0
     fi
     _zfshold_log_findings WARN "$_snap" "${_findings[@]}"
-    log_msg "FATAL: Hold on '$_snap' did not complete in non-interactive mode;" \
-        "waited ${_waited}s. Aborting."
+    if (( _unbounded )); then
+        log_msg "FATAL: Hold on '$_snap' did not complete in non-interactive mode;" \
+            "the clock cannot be read, so the wait has no end. Aborting."
+    else
+        log_msg "FATAL: Hold on '$_snap' did not complete in non-interactive mode;" \
+            "waited ${_waited}s. Aborting."
+    fi
     _zfshold_abort=1
     return 1
 }

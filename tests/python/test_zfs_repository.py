@@ -1984,9 +1984,9 @@ class TestLoopDeviceOperations(unittest.TestCase):
         repo = self._repo_with(stdout="")
         self.assertEqual(repo.loop_attached_backing_ids(), set())
 
-    def test_loop_attached_backing_ids_empty_on_error(self):
+    def test_loop_attached_backing_ids_none_on_error(self):
         repo = self._repo_with(returncode=1, stdout="")
-        self.assertEqual(repo.loop_attached_backing_ids(), set())
+        self.assertIsNone(repo.loop_attached_backing_ids())
 
     def test_loop_detach_returns_true_on_success(self):
         repo = self._repo_with()
@@ -2079,6 +2079,26 @@ class TestLoopDeviceOperations(unittest.TestCase):
 
     def test_kernel_messages_empty_on_journal_error(self):
         repo = self._repo_with(returncode=1, stdout=self._KERNEL_JSON_LINES)
+        self.assertEqual(repo.kernel_messages(), [])
+
+    def test_kernel_messages_passes_timeout_and_returns_empty_on_timeout(self):
+        captured = []
+        repo = ZfsRepository(sudo=False)
+
+        def _run_ok(cmd, check=True, timeout=None):
+            captured.append((list(cmd), check, timeout))
+            return subprocess.CompletedProcess(
+                args=cmd, returncode=0, stdout=self._KERNEL_JSON_LINES, stderr=""
+            )
+
+        repo._run = _run_ok
+        self.assertEqual(repo.kernel_messages(), list(self._KERNEL_MESSAGES))
+        self.assertEqual(captured[0][2], 15)
+
+        def _run_timeout(cmd, check=True, timeout=None):
+            raise subprocess.TimeoutExpired(cmd, timeout or 15)
+
+        repo._run = _run_timeout
         self.assertEqual(repo.kernel_messages(), [])
 
     def test_kernel_messages_empty_when_journalctl_is_missing(self):
