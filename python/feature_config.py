@@ -68,6 +68,7 @@ def save_backup_config(config, backup_data):
 OFFSITE_DEFAULTS = {
     "variables": {
         "applyholds": "Y",
+        "autoproceed": "Y",
         "doincrementals": "Y",
         "dointermediates": "N",
         "allow_destructive": "N",
@@ -114,6 +115,7 @@ RESTORE_DEFAULTS = {
         "excludes": "",
         "startwith": "",
         "endwith": "",
+        "autoproceed": "N",
         "verify_after_transfer": "Y",
         "replay_properties": "Y",
         "receive_encryption": "N",

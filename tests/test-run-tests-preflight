@@ -1,6 +1,9 @@
 #!/usr/bin/bash
 # test-run-tests-preflight — Unit tests for the run-tests harness (preflight,
-# list mode, cleanup, -h/--help).
+# list mode, the full-run lock, cleanup, -h/--help).
+# test-budget: 20s
+# The budget is stated because the full-run lock tests wait on real lock
+# holders: a refused run, a wait bound that runs out, a lock that frees.
 # shellcheck disable=SC1090,SC2034,SC2154,SC2016
 
 # The preflight functions in tests/run-tests are extracted by name with sed
@@ -30,7 +33,7 @@ load_helper_from_run_tests() {
 
 for helper in detect_gi detect_pv detect_zfs detect_root detect_test_pools \
               load_requirements_manifest missing_requirements pytest_jobs_auto \
-              is_skipped_soak suite_budget; do
+              is_skipped_soak suite_budget run_lock_holder run_lock_acquire; do
     load_helper_from_run_tests "$helper"
 done
 
@@ -545,6 +548,352 @@ test_cleanup_completes_when_pytest_dies_under_term() {
 }
 
 # ---------------------------------------------------------------------------
+# Full-run lock
+# ---------------------------------------------------------------------------
+#
+# A full run (no suite named) takes a machine-wide lock before anything
+# starts. These tests cover the two functions on their own and the real
+# harness through a scratch tree. Every test uses a private lock file under
+# its own scratch directory — never the machine-wide default, which a live
+# full run may be holding right now (this suite runs inside one).
+#
+# Timing knobs (seconds), env-overridable.
+LOCK_TEST_TICK="${ZFSUTILITIES_TEST_LOCK_TICK:-0.1}"          # poll interval
+LOCK_TEST_POLLS="${ZFSUTILITIES_TEST_LOCK_POLLS:-200}"        # poll bound
+LOCK_TEST_BRIEF="${ZFSUTILITIES_TEST_LOCK_BRIEF:-2}"          # holder lets go
+LOCK_TEST_LONG="${ZFSUTILITIES_TEST_LOCK_LONG:-60}"           # outlives a bound
+LOCK_TEST_ORPHAN="${ZFSUTILITIES_TEST_LOCK_ORPHAN_LIFE:-60}"  # fixture leftover
+
+# Hold the lock from a separate process for $2 seconds with $3 as its holder
+# line; leaves the pid in holder_pid. Fails when the holder line has not
+# appeared within the poll bound.
+start_run_lock_holder() {
+    local lock="$1" life="$2" line="$3"
+    (
+        exec 9>>"$lock"
+        flock -n 9 || exit 1
+        printf '%s\n' "$line" > "$lock"
+        # The pause child starts without fd 9, so the TERM trap below frees
+        # the lock at once rather than when the pause ends.
+        trap 'kill "$child" 2>/dev/null; exit 0' TERM
+        sleep "$life" 9>&- &
+        child=$!
+        wait "$child"
+    ) &
+    holder_pid=$!
+    local polls=0
+    while [[ "$(run_lock_holder "$lock")" != "$line" ]]; do
+        (( ++polls < LOCK_TEST_POLLS )) || return 1
+        sleep "$LOCK_TEST_TICK"
+    done
+    return 0
+}
+
+# Stop the holder started by start_run_lock_holder (no-op when there is none).
+stop_run_lock_holder() {
+    [[ -n "${holder_pid:-}" ]] || return 0
+    kill -TERM "$holder_pid" 2>/dev/null || true
+    wait "$holder_pid" 2>/dev/null || true
+    holder_pid=""
+}
+
+# A scratch repository holding a byte copy of the real harness and two
+# fixture suites, so a run that names no suite can be exercised for real
+# without running this tree's suites. Echoes the scratch tests directory.
+make_run_lock_scratch() {
+    local scratch
+    scratch=$(mktemp -d)
+    mkdir -p "$scratch/tests"
+    cp "$RUN_TESTS" "$scratch/tests/run-tests"
+    printf '# no suite in this scratch tree needs a capability\n' \
+        > "$scratch/tests/requirements.manifest"
+    # Records that it ran, then leaves a child behind when it exits.
+    cat > "$scratch/tests/test-fixture-leaves-child" <<'EOF'
+#!/usr/bin/env bash
+printf 'ran\n' > "$LOCK_FIXTURE_MARKER"
+sleep "$LOCK_FIXTURE_ORPHAN_LIFE" &
+printf '%s\n' "$!" > "$LOCK_FIXTURE_ORPHAN_PIDFILE"
+echo "Total:   1"
+echo "Passed:  1"
+echo "Failed:  0"
+EOF
+    cat > "$scratch/tests/test-fixture-plain" <<'EOF'
+#!/usr/bin/env bash
+printf 'ran\n' > "$LOCK_FIXTURE_MARKER"
+echo "Total:   1"
+echo "Passed:  1"
+echo "Failed:  0"
+EOF
+    echo "$scratch/tests"
+}
+
+# Run the scratch harness with no suite named — a full run, in list mode so it
+# is short. $1 = scratch tests directory, $2 = lock file, $3 = directory for
+# the fixture marker and pidfile, $4 = seconds to wait for the lock. Prints
+# the harness output; its exit status is the harness's.
+run_scratch_full_run() {
+    local scratch="$1" lock="$2" tmpdir="$3" wait_s="$4"
+    LOCK_FIXTURE_MARKER="$tmpdir/ran.marker" \
+    LOCK_FIXTURE_ORPHAN_PIDFILE="$tmpdir/orphan.pid" \
+    LOCK_FIXTURE_ORPHAN_LIFE="$LOCK_TEST_ORPHAN" \
+    ZFSUTILITIES_RUN_LOCK="$lock" \
+    ZFSUTILITIES_RUNLOCK_WAIT="$wait_s" \
+    ZFSUTILITIES_RUNLOCK_HEARTBEAT=1 \
+        bash "$scratch/run-tests" --list 2>&1
+}
+
+# Stop the child the scratch run's fixture suite left behind.
+stop_scratch_orphan() {
+    local tmpdir="$1" orphan_pid
+    orphan_pid=$(cat "$tmpdir/orphan.pid" 2>/dev/null || true)
+    [[ -n "$orphan_pid" ]] || return 0
+    kill -TERM "$orphan_pid" 2>/dev/null || true
+    return 0
+}
+
+test_run_lock_acquire_records_the_holder() {
+    test_start "run_lock_acquire takes a free lock and records its holder"
+    local tmpdir lock out rc=0 pid line ok=1
+    tmpdir=$(mktemp -d)
+    lock="$tmpdir/full-suite.lock"
+    export -f run_lock_holder run_lock_acquire
+    out=$(bash -c '
+        repo_root=$2
+        run_lock_acquire "$1" 0 30 "full suite" || exit 1
+        echo "PID=$$"
+    ' bash "$lock" "/home/dev/lane-a" 2>&1) || rc=$?
+    pid=$(sed -n 's/^PID=//p' <<<"$out")
+    line=$(run_lock_holder "$lock")
+    if [[ $rc -ne 0 ]]; then ok=0; echo "    rc=$rc"; fi
+    if [[ -z "$pid" ]]; then ok=0; echo "    the holder's pid was not reported"; fi
+    if [[ "$line" != "full suite | pid $pid | started "*" | /home/dev/lane-a" ]]; then
+        ok=0
+        echo "    holder line: '$line'"
+    fi
+    # The lock lived exactly as long as the process that took it.
+    if ! flock -n "$lock" true 2>/dev/null; then
+        ok=0
+        echo "    lock still held after the holder exited"
+    fi
+    rm -rf "$tmpdir"
+    if [[ $ok == 1 ]]; then test_pass; else test_fail "$out"; fi
+}
+
+test_run_lock_acquire_refuses_at_once_naming_the_holder() {
+    test_start "run_lock_acquire refuses at once (wait 0) and names the holder"
+    local tmpdir lock line out rc=0 ok=1
+    tmpdir=$(mktemp -d)
+    lock="$tmpdir/full-suite.lock"
+    line="full suite | pid 4242 | started 2026-01-01 00:00:00 EST | /home/dev/lane-b"
+    if ! start_run_lock_holder "$lock" "$LOCK_TEST_LONG" "$line"; then
+        stop_run_lock_holder
+        rm -rf "$tmpdir"
+        test_fail "the holder never took the lock"
+        return
+    fi
+    out=$( (repo_root=/home/dev/lane-a; run_lock_acquire "$lock" 0 30 "full suite") \
+        2>&1 ); rc=$?
+    stop_run_lock_holder
+    if [[ $rc -eq 0 ]]; then ok=0; echo "    rc=0 (expected a refusal)"; fi
+    if [[ "$out" != *"$line"* ]]; then ok=0; echo "    the refusal omits the holder"; fi
+    if [[ "$out" != *"refusing now"* ]]; then ok=0; echo "    no refusal line"; fi
+    # A refused attempt must leave the holder's record untouched.
+    if [[ "$(run_lock_holder "$lock")" != "$line" ]]; then
+        ok=0
+        echo "    holder line changed to '$(run_lock_holder "$lock")'"
+    fi
+    rm -rf "$tmpdir"
+    if [[ $ok == 1 ]]; then test_pass; else test_fail "$out"; fi
+}
+
+test_run_lock_acquire_gives_up_at_the_wait_bound() {
+    test_start "run_lock_acquire gives up when the wait bound runs out"
+    local tmpdir lock line out rc=0 ok=1
+    tmpdir=$(mktemp -d)
+    lock="$tmpdir/full-suite.lock"
+    line="full suite | pid 4242 | started 2026-01-01 00:00:00 EST | /home/dev/lane-b"
+    if ! start_run_lock_holder "$lock" "$LOCK_TEST_LONG" "$line"; then
+        stop_run_lock_holder
+        rm -rf "$tmpdir"
+        test_fail "the holder never took the lock"
+        return
+    fi
+    out=$( (repo_root=/home/dev/lane-a; run_lock_acquire "$lock" 2 1 "full suite") \
+        2>&1 ); rc=$?
+    stop_run_lock_holder
+    if [[ $rc -eq 0 ]]; then ok=0; echo "    rc=0 (expected to give up)"; fi
+    if [[ "$out" != *"giving up"* ]]; then ok=0; echo "    no give-up line"; fi
+    if [[ "$out" != *"$line"* ]]; then ok=0; echo "    the give-up omits the holder"; fi
+    if [[ "$(run_lock_holder "$lock")" != "$line" ]]; then
+        ok=0
+        echo "    holder line changed to '$(run_lock_holder "$lock")'"
+    fi
+    rm -rf "$tmpdir"
+    if [[ $ok == 1 ]]; then test_pass; else test_fail "$out"; fi
+}
+
+test_run_lock_acquire_waits_then_takes_the_lock() {
+    test_start "run_lock_acquire waits for the active holder, then takes the lock"
+    local tmpdir lock line out rc=0 ok=1
+    tmpdir=$(mktemp -d)
+    lock="$tmpdir/full-suite.lock"
+    line="full suite | pid 4242 | started 2026-01-01 00:00:00 EST | /home/dev/lane-b"
+    if ! start_run_lock_holder "$lock" "$LOCK_TEST_BRIEF" "$line"; then
+        stop_run_lock_holder
+        rm -rf "$tmpdir"
+        test_fail "the holder never took the lock"
+        return
+    fi
+    out=$( (repo_root=/home/dev/lane-a; run_lock_acquire "$lock" 30 1 "full suite") \
+        2>&1 ); rc=$?
+    stop_run_lock_holder
+    if [[ $rc -ne 0 ]]; then ok=0; echo "    rc=$rc"; fi
+    if [[ "$out" != *"another full run is active"* ]]; then
+        ok=0
+        echo "    the active run was not announced"
+    fi
+    if [[ "$out" != *"run lock acquired after"* ]]; then
+        ok=0
+        echo "    no acquired line"
+    fi
+    if [[ "$(run_lock_holder "$lock")" != \
+        "full suite | pid "*" | started "*" | /home/dev/lane-a" ]]; then
+        ok=0
+        echo "    holder line: '$(run_lock_holder "$lock")'"
+    fi
+    rm -rf "$tmpdir"
+    if [[ $ok == 1 ]]; then test_pass; else test_fail "$out"; fi
+}
+
+test_full_run_leaves_lock_free_despite_leftover_child() {
+    test_start "a full run leaves the lock free though a suite left a child behind"
+    local tmpdir lock scratch rc=0 out orphan_pid ok=1
+    tmpdir=$(mktemp -d)
+    lock="$tmpdir/full-suite.lock"
+    scratch=$(make_run_lock_scratch)
+    out=$(run_scratch_full_run "$scratch" "$lock" "$tmpdir" 0) || rc=$?
+    orphan_pid=$(cat "$tmpdir/orphan.pid" 2>/dev/null || true)
+    # The verdict is read while the leftover child is still alive.
+    if [[ $rc -ne 0 ]]; then ok=0; echo "    harness rc=$rc"; fi
+    if [[ -z "$orphan_pid" ]] || ! kill -0 "$orphan_pid" 2>/dev/null; then
+        ok=0
+        echo "    the fixture left no live child (orphan_pid='$orphan_pid')"
+    fi
+    if ! flock -n "$lock" true 2>/dev/null; then
+        ok=0
+        echo "    lock still held after the harness exited"
+    fi
+    if [[ "$(run_lock_holder "$lock")" != \
+        "full suite list | pid "*" | started "*" | $(dirname "$scratch")" ]]; then
+        ok=0
+        echo "    holder line: '$(run_lock_holder "$lock")'"
+    fi
+    if [[ ! -e "$tmpdir/ran.marker" ]]; then
+        ok=0
+        echo "    the fixture suites did not run"
+    fi
+    stop_scratch_orphan "$tmpdir"
+    rm -rf "$tmpdir"
+    if [[ $ok == 1 ]]; then test_pass; else test_fail "$out"; fi
+}
+
+test_full_run_refuses_and_runs_nothing_while_lock_is_held() {
+    test_start "a full run refuses with exit 2 and runs nothing while the lock is held"
+    local tmpdir lock scratch line out rc=0 ok=1
+    tmpdir=$(mktemp -d)
+    lock="$tmpdir/full-suite.lock"
+    scratch=$(make_run_lock_scratch)
+    line="full suite | pid 4242 | started 2026-01-01 00:00:00 EST | /home/dev/lane-b"
+    if ! start_run_lock_holder "$lock" "$LOCK_TEST_LONG" "$line"; then
+        stop_run_lock_holder
+        rm -rf "$tmpdir"
+        test_fail "the holder never took the lock"
+        return
+    fi
+    out=$(run_scratch_full_run "$scratch" "$lock" "$tmpdir" 0) || rc=$?
+    stop_run_lock_holder
+    if [[ $rc -ne 2 ]]; then ok=0; echo "    rc=$rc (expected 2)"; fi
+    if [[ "$out" != *"$line"* ]]; then ok=0; echo "    the refusal omits the holder"; fi
+    if [[ "$out" != *"no tests ran"* ]]; then ok=0; echo "    no refusal line"; fi
+    if [[ -e "$tmpdir/ran.marker" ]]; then
+        ok=0
+        echo "    a fixture suite ran although the run was refused"
+    fi
+    if [[ "$(run_lock_holder "$lock")" != "$line" ]]; then
+        ok=0
+        echo "    holder line changed to '$(run_lock_holder "$lock")'"
+    fi
+    rm -rf "$tmpdir"
+    if [[ $ok == 1 ]]; then test_pass; else test_fail "$out"; fi
+}
+
+test_full_run_waits_for_the_active_run_then_starts() {
+    test_start "a full run waits for the active run, then starts"
+    local tmpdir lock scratch line out rc=0 ok=1
+    tmpdir=$(mktemp -d)
+    lock="$tmpdir/full-suite.lock"
+    scratch=$(make_run_lock_scratch)
+    line="full suite | pid 4242 | started 2026-01-01 00:00:00 EST | /home/dev/lane-b"
+    if ! start_run_lock_holder "$lock" "$LOCK_TEST_BRIEF" "$line"; then
+        stop_run_lock_holder
+        rm -rf "$tmpdir"
+        test_fail "the holder never took the lock"
+        return
+    fi
+    out=$(run_scratch_full_run "$scratch" "$lock" "$tmpdir" 30) || rc=$?
+    stop_run_lock_holder
+    if [[ $rc -ne 0 ]]; then ok=0; echo "    harness rc=$rc"; fi
+    if [[ "$out" != *"another full run is active"* ]]; then
+        ok=0
+        echo "    the active run was not announced"
+    fi
+    if [[ "$out" != *"run lock acquired after"* ]]; then
+        ok=0
+        echo "    no acquired line"
+    fi
+    if [[ ! -e "$tmpdir/ran.marker" ]]; then
+        ok=0
+        echo "    the run did not start after the wait"
+    fi
+    if [[ "$(run_lock_holder "$lock")" != \
+        "full suite list | pid "*" | started "*" | $(dirname "$scratch")" ]]; then
+        ok=0
+        echo "    holder line: '$(run_lock_holder "$lock")'"
+    fi
+    stop_scratch_orphan "$tmpdir"
+    rm -rf "$tmpdir"
+    if [[ $ok == 1 ]]; then test_pass; else test_fail "$out"; fi
+}
+
+test_named_run_takes_no_lock() {
+    test_start "a run that names a suite takes no lock while a full run holds it"
+    local tmpdir lock line out rc=0 ok=1
+    tmpdir=$(mktemp -d)
+    lock="$tmpdir/full-suite.lock"
+    line="full suite | pid 4242 | started 2026-01-01 00:00:00 EST | /home/dev/lane-b"
+    if ! start_run_lock_holder "$lock" "$LOCK_TEST_LONG" "$line"; then
+        stop_run_lock_holder
+        rm -rf "$tmpdir"
+        test_fail "the holder never took the lock"
+        return
+    fi
+    out=$(ZFSUTILITIES_RUN_LOCK="$lock" ZFSUTILITIES_RUNLOCK_WAIT=0 \
+        bash "$RUN_TESTS" --list test-paths 2>&1) || rc=$?
+    stop_run_lock_holder
+    if [[ $rc -ne 0 ]]; then ok=0; echo "    harness rc=$rc"; fi
+    if [[ "$out" != *"test-paths: "* ]]; then
+        ok=0
+        echo "    the named suite did not run"
+    fi
+    if [[ "$out" == *"another full run is active"* ]]; then
+        ok=0
+        echo "    the named run waited on the lock"
+    fi
+    rm -rf "$tmpdir"
+    if [[ $ok == 1 ]]; then test_pass; else test_fail "$out"; fi
+}
+
+# ---------------------------------------------------------------------------
 # -h / --help
 # ---------------------------------------------------------------------------
 
@@ -655,5 +1004,16 @@ test_run_tests_help_beats_log_and_runs_nothing
 test_run_python_tests_help_prints_wrapper_usage
 
 test_suite_budget_stated_in_the_suite_header
+
+# Full-run lock
+test_run_lock_acquire_records_the_holder
+test_run_lock_acquire_refuses_at_once_naming_the_holder
+test_run_lock_acquire_gives_up_at_the_wait_bound
+test_run_lock_acquire_waits_then_takes_the_lock
+test_full_run_leaves_lock_free_despite_leftover_child
+test_full_run_refuses_and_runs_nothing_while_lock_is_held
+test_full_run_waits_for_the_active_run_then_starts
+test_named_run_takes_no_lock
+
 test_summary
 teardown_test_env

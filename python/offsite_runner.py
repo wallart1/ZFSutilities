@@ -209,7 +209,7 @@ def build_offsite_step_command(
         f'label="@offsite"; '
         f'doincrementals="{v.get("doincrementals", "Y")}"; '
         f'dointermediates="{v.get("dointermediates", "N")}"; '
-        f'autoproceed="Y"; '
+        f'autoproceed="{v.get("autoproceed", "Y")}"; '
         f'allow_destructive="{v.get("allow_destructive", "N")}"; '
         f'receive_F_option="{v.get("receive_F_option", "F")}"; '
         f'verify_after_transfer="{v.get("verify_after_transfer", "Y")}"; '

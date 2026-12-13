@@ -54,11 +54,39 @@ from profile_dialogs import (
 )
 from runner_factory import new_dataset_action_runner
 from workload_profiles import ZFS_GET_PROPERTIES, match_profile
-from zfs_repository import find_mount_order_problems, zvol_device_path
+from zfs_repository import block_device_id, find_mount_order_problems, zvol_device_path
+from zvol_snapshot_devices import load_exposures, release_volume_snapshots
 
 # ---------------------------------------------------------------------------
 # Page builder
 # ---------------------------------------------------------------------------
+
+# Set once the first tree refresh has released the volumes an earlier GUI
+# session left with exposed snapshot devices: one pass per GUI start.
+_snapshot_devices_released = False
+
+
+def _release_stale_snapshot_devices(app):
+    """Hide the snapshot devices an earlier GUI session left exposed.
+
+    A volume keeps its snapshot devices only while one of its snapshots is
+    loop-attached. A GUI that crashed with one attached leaves the volume
+    exposed and recorded (zvol_snapshot_devices); the first tree refresh of
+    the next session releases every recorded volume with no snapshot attached.
+    """
+    global _snapshot_devices_released
+    if _snapshot_devices_released:
+        return
+    _snapshot_devices_released = True
+    repo = app.ctx.zfs_repository
+    for volume in load_exposures():
+        try:
+            with zlm.lock(volume, "w", f"hide snapshot devices {volume}"):
+                reason = release_volume_snapshots(repo, volume)
+        except RuntimeError as exc:
+            reason = f"could not lock {volume} ({exc})"
+        if reason:
+            log_msg(f"WARN: Could not hide the snapshot devices of {volume}: {reason}")
 
 
 def create_datasets_page(app):
@@ -276,6 +304,7 @@ def _append_root_dataset_row(app, pool):
 
 def refresh_datasets_page(app, pool_filter=None):
     """Refresh dataset tree: load root datasets for each pool; children load on demand."""
+    _release_stale_snapshot_devices(app)
     expanded = get_expanded_rows(app.datasets_store, app.datasets_view)
 
     # Remember vertical scroll offset so the view does not jump to top.
@@ -503,17 +532,29 @@ def _on_ds_selection_changed(selection, app):
     update_ds_button_sensitivity(app)
 
 
+def loop_mounted_key(item):
+    """Return a volume or volume-snapshot row's key in the loop-attached map, or None.
+
+    A volume is mounted through a loop device on its own device; one of its
+    snapshots through a loop device on ``/dev/zvol/<volume>@<snapshot>``. Both
+    keys are what ``zvol_device_path()`` turns into a device path.
+    """
+    if item["type"] in ("pool", "dataset") and item.get("zfs_type") == "volume":
+        return item["name"]
+    if item["type"] == "snapshot" and item.get("parent_type") == "volume":
+        return f"{item['dataset']}@{item['name']}"
+    return None
+
+
 def _is_mountable(item, volume_loop_attached, canmount_off, lock_fenced):
     """Return True if the Mount action applies to *item* right now."""
     if item["type"] == "volume-partition":
         return item.get("has_filesystem", False) and not item.get("mounted", False)
-    if item["type"] in ("pool", "dataset") and item.get("zfs_type") == "volume":
-        # Volumes have no zfs "mounted" property; loop-attach state decides.
-        return not volume_loop_attached.get(item["name"], False)
-    if item["type"] == "snapshot" and item.get("parent_type") == "volume":
-        # Snapshots of volumes have no .zfs path and no block device of their
-        # own; there is nothing to mount.
-        return False
+    key = loop_mounted_key(item)
+    if key is not None:
+        # Volumes and their snapshots have no zfs "mounted" property;
+        # loop-attach state decides.
+        return not volume_loop_attached.get(key, False)
     if item["type"] in ("pool", "dataset") and item["name"] in canmount_off:
         # canmount=off filesystems can never be mounted by ZFS.
         return False
@@ -525,8 +566,9 @@ def _is_mountable(item, volume_loop_attached, canmount_off, lock_fenced):
 
 def _is_unmountable(item, volume_loop_attached):
     """Return True if the Unmount action applies to *item* right now."""
-    if item["type"] in ("pool", "dataset") and item.get("zfs_type") == "volume":
-        return volume_loop_attached.get(item["name"], False)
+    key = loop_mounted_key(item)
+    if key is not None:
+        return volume_loop_attached.get(key, False)
     return item.get("mounted", False)
 
 
@@ -601,16 +643,18 @@ def update_ds_button_sensitivity(app):
 
     all_browsable = bool(items) and all(i["type"] in browsable_types for i in items)
 
-    # Volume items report mounted='-' from ZFS, so ask losetup whether a loop
-    # device is attached to decide which of Mount/Unmount applies.
+    # Volumes and their snapshots report mounted='-' from ZFS, so ask losetup
+    # whether a loop device is attached to decide which of Mount/Unmount applies.
     volume_loop_attached = {}
     for i in items:
-        if i["type"] in ("pool", "dataset") and i.get("zfs_type") == "volume":
-            try:
-                attached = repo.loop_find(zvol_device_path(i["name"])) is not None
-            except (subprocess.CalledProcessError, FileNotFoundError):
-                attached = False
-            volume_loop_attached[i["name"]] = attached
+        key = loop_mounted_key(i)
+        if key is None:
+            continue
+        try:
+            attached = repo.loop_find(zvol_device_path(key)) is not None
+        except (subprocess.CalledProcessError, FileNotFoundError):
+            attached = False
+        volume_loop_attached[key] = attached
 
     # Filesystem rows with canmount=off can never be mounted by ZFS, so they
     # never enable Mount. Only unmounted rows need the check: an off dataset
@@ -636,14 +680,15 @@ def update_ds_button_sensitivity(app):
             if not zlm.check_local(i["name"], "w"):
                 lock_fenced.add(i["name"])
 
-    # A loop-attached volume row reports mounted=True, but Browse has no
-    # target for the volume itself; its partition rows are the browsable
-    # leaves, so the volume row keeps Browse disabled.
-    can_browse = single_mounted and not (
-        single is not None
-        and single["type"] in ("pool", "dataset")
-        and single.get("zfs_type") == "volume"
+    # A loop-attached volume row — or a volume snapshot row, which mounts the
+    # same way — reports mounted=True, but Browse has no target for the row
+    # itself; its partition rows are the browsable leaves, so the row keeps
+    # Browse disabled.
+    is_loop_row = single is not None and (
+        (single["type"] in ("pool", "dataset") and single.get("zfs_type") == "volume")
+        or (single["type"] == "snapshot" and single.get("parent_type") == "volume")
     )
+    can_browse = single_mounted and not is_loop_row
     can_mount = all_browsable and any(
         _is_mountable(i, volume_loop_attached, canmount_off, lock_fenced) for i in items
     )
@@ -669,13 +714,13 @@ def update_ds_button_sensitivity(app):
     can_migrate = any(i["type"] == "dataset" for i in items)
 
     can_apply_profile = len(items) == 1 and _is_tunable(items[0])
-    can_rewrite = (
-        bool(items)
-        and all(
-            i["type"] in ("pool", "dataset") and (i.get("zfs_type") or "filesystem") == "filesystem"
-            for i in items
-        )
-        and app.ctx.zfs_caps.supports("zfs_rewrite")
+    # Rewrite Data falls back to the Migrate copy-and-swap where zfs rewrite
+    # cannot run (old OpenZFS, no physical_rewrite, volumes), so it needs
+    # no capability here: the action itself says what it will do instead.
+    can_rewrite = bool(items) and all(
+        i["type"] in ("pool", "dataset")
+        and (i.get("zfs_type") or "filesystem") in ("filesystem", "volume")
+        for i in items
     )
 
     for attr, sensitive in [
@@ -700,16 +745,11 @@ def update_ds_button_sensitivity(app):
             btn.set_sensitive(sensitive)
 
     # Explain the Mount-disabled cases that otherwise look like a bug:
-    # snapshots of volumes (no .zfs path, no block device of their own),
     # filesystems with canmount=off (ZFS refuses to mount them), and
     # filesystems fenced by a running operation's dataset lock.
     mount_btn = getattr(app, "_ds_mount_btn", None)
     if mount_btn is not None:
-        if not can_mount and any(
-            i["type"] == "snapshot" and i.get("parent_type") == "volume" for i in items
-        ):
-            set_action_tooltip(mount_btn, "Snapshots of ZFS volumes cannot be mounted")
-        elif not can_mount and canmount_off:
+        if not can_mount and canmount_off:
             set_action_tooltip(mount_btn, "Datasets with canmount=off cannot be mounted")
         elif not can_mount and lock_fenced:
             set_action_tooltip(
@@ -792,9 +832,22 @@ def on_datasets_apply_profile(app):
 
 
 def on_datasets_rewrite_data(app):
-    """Rewrite data on the selected filesystem datasets using zfs rewrite."""
+    """Rewrite data on the selected datasets using zfs rewrite.
+
+    Where zfs rewrite cannot run, the selection goes to the Migrate
+    copy-and-swap (``rewrite_handoff``) after the user confirms.
+    """
+    # Imported here: rewrite_handoff reaches this module through
+    # dataset_migrate_dialogs, so a top-level import would be circular.
+    from rewrite_handoff import on_rewrite_migrate_handoff
+
     datasets, _skipped = _selected_tunable_datasets(app)
-    on_rewrite_data(app, datasets, refresh=lambda: _profile_refresh(app))
+    on_rewrite_data(
+        app,
+        datasets,
+        refresh=lambda: _profile_refresh(app),
+        fallback=lambda blocked, reasons: on_rewrite_migrate_handoff(app, blocked, reasons),
+    )
 
 
 def on_datasets_manage_profiles(app):
@@ -1029,6 +1082,21 @@ def on_datasets_sever_clone(app):
 # ---------------------------------------------------------------------------
 
 
+def _holds_loop_partitions(store, parent_iter):
+    """Return True when loop-partition rows sit under *parent_iter*.
+
+    That is a volume row, or a snapshot row of a volume — a mounted volume
+    snapshot lists its partitions exactly as a mounted volume does.
+    """
+    parent_type = store.get_value(parent_iter, 2)
+    if parent_type == "volume":
+        return True
+    if parent_type == "snapshot":
+        volume_iter = store.iter_parent(parent_iter)
+        return volume_iter is not None and store.get_value(volume_iter, 2) == "volume"
+    return False
+
+
 def update_mounted_states(app):
     """Refresh the mounted flag and foreground color of every visible tree row.
 
@@ -1041,17 +1109,19 @@ def update_mounted_states(app):
     store = app.datasets_store
     mounted_snaps = get_mounted_snapshots()
 
-    # Loop-attach state for volume rows, fetched once on first need.
+    # Loop-attach state for volume rows, fetched once on first need. The
+    # listing is matched by device id: losetup names the resolved /dev/zd
+    # device, not the /dev/zvol path the page attached.
     loop_attached = None
 
-    def _volume_attached(full_name):
+    def _loop_attached(device):
         nonlocal loop_attached
         if loop_attached is None:
             try:
-                loop_attached = repo.loop_attached_paths()
+                loop_attached = repo.loop_attached_backing_ids()
             except (subprocess.CalledProcessError, FileNotFoundError):
                 loop_attached = set()
-        return zvol_device_path(full_name) in loop_attached
+        return block_device_id(device) in loop_attached
 
     def _walk(tree_iter):
         while tree_iter:
@@ -1064,8 +1134,13 @@ def update_mounted_states(app):
                 if parent_iter is not None:
                     dataset = build_full_dataset_name(store, parent_iter)
                     snap_name = name.lstrip("@")
-                    mounted = f"{dataset}@{snap_name}" in mounted_snaps
-            elif parent_iter is not None and store.get_value(parent_iter, 2) == "volume":
+                    full_snap = f"{dataset}@{snap_name}"
+                    if store.get_value(parent_iter, 2) == "volume":
+                        # A volume snapshot is mounted through its loop device.
+                        mounted = _loop_attached(zvol_device_path(full_snap))
+                    else:
+                        mounted = full_snap in mounted_snaps
+            elif parent_iter is not None and _holds_loop_partitions(store, parent_iter):
                 # Loop partition row: mounted means the partition is mounted.
                 try:
                     mounted = repo.device_mountpoint(f"/dev/{name}") is not None
@@ -1074,7 +1149,9 @@ def update_mounted_states(app):
             elif ds_type == "volume":
                 # Volumes have no zfs "mounted" property; loop-attach state
                 # decides, matching the Mount/Unmount button logic.
-                mounted = _volume_attached(build_full_dataset_name(store, tree_iter))
+                mounted = _loop_attached(
+                    zvol_device_path(build_full_dataset_name(store, tree_iter))
+                )
             elif ds_type in ("filesystem", "pool"):
                 full_name = build_full_dataset_name(store, tree_iter)
                 try:

@@ -352,6 +352,24 @@ class TestCollectRestoreConfig(unittest.TestCase):
         # from this list; the combo branch renders it as a Y/N pair.
         self.assertIn("replay_properties", rp.RESTORE_ADVANCED_VARIABLES)
 
+    def test_autoproceed_is_a_y_n_advanced_variable_defaulting_to_n(self):
+        # Part one of the restore has always asked once before copying.
+        self.assertIn("autoproceed", rp.RESTORE_ADVANCED_VARIABLES)
+        self.assertIn("autoproceed", rp.RESTORE_YN_VARIABLES)
+        self.assertEqual(rp.RESTORE_DEFAULTS["variables"]["autoproceed"], "N")
+
+    def test_collects_autoproceed_combo(self):
+        app = _restore_app()
+        app.restore_var_widgets = {"autoproceed": _FakeComboBoxText("Y")}
+        cfg = rp.collect_restore_config(app)
+        self.assertEqual(cfg["variables"]["autoproceed"], "Y")
+
+    def test_an_unanswered_autoproceed_combo_collects_the_default(self):
+        app = _restore_app()
+        app.restore_var_widgets = {"autoproceed": _FakeComboBoxText(None)}
+        cfg = rp.collect_restore_config(app)
+        self.assertEqual(cfg["variables"]["autoproceed"], "N")
+
 
 class TestLoadRestoreConfig(unittest.TestCase):
     """Tests for load_restore_config."""

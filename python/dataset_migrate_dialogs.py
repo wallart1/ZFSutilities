@@ -676,12 +676,13 @@ def show_swap_gate(app, request: DatasetMigrationRequest, entry) -> str:
         fate = f"The original is renamed to {kept} and keeps its snapshots."
     else:
         fate = "The original is discarded with its snapshots."
-    dialog, content = create_dialog(
+    dialog = create_dialog(
         "Swap in the rewritten copy",
         app,
         [("Not now", Gtk.ResponseType.CANCEL)],
         size=(560, -1),
     )
+    content = dialog.get_content_area()
     swap_btn = dialog.add_button("Swap in", _RESPONSE_SWAP)
     swap_btn.set_tooltip_text(
         "Put the verified copy under the original name now (the dataset must be out of use)"
@@ -891,12 +892,13 @@ def show_recovery_dialog(app, finding: InterruptedMigration, more_count: int = 0
     take the kept copy too. *more_count* names how many further
     interrupted migrations were found on the pool.
     """
-    dialog, content = create_dialog(
+    dialog = create_dialog(
         "Interrupted migration",
         app,
         [("Not now", Gtk.ResponseType.CANCEL)],
         size=(560, -1),
     )
+    content = dialog.get_content_area()
     finish_btn = dialog.add_button("Finish", _RESPONSE_FINISH)
     finish_btn.set_tooltip_text(
         "Put the verified copy in place now (the dataset must be out of use)"

@@ -25,6 +25,7 @@ CONFIG_PATH = os.environ.get("ZFSUTILITIES_CONFIG_PATH", get_config_path())
 BACKUP_DEFAULTS = {
     "variables": {
         "autoresume": "Y",
+        "autoproceed": "Y",
         "includes": "",
         "excludes": "",
         "startwith": "",

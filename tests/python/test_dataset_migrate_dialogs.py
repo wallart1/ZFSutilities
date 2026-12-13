@@ -461,7 +461,7 @@ class TestDialogs(unittest.TestCase):
                 dialog = MagicMock()
                 labels, fake_label = self._labels()
                 with (
-                    patch.object(self.dmd, "create_dialog", return_value=(dialog, MagicMock())),
+                    patch.object(self.dmd, "create_dialog", return_value=dialog),
                     patch.object(self.dmd, "run_dialog", return_value=response) as run,
                     patch.object(self.dmd.Gtk, "Label", side_effect=fake_label),
                 ):
@@ -480,7 +480,7 @@ class TestDialogs(unittest.TestCase):
         labels, fake_label = self._labels()
         dialog = MagicMock()
         with (
-            patch.object(self.dmd, "create_dialog", return_value=(dialog, MagicMock())) as create,
+            patch.object(self.dmd, "create_dialog", return_value=dialog) as create,
             patch.object(self.dmd, "run_dialog", return_value=self.dmd._RESPONSE_LATER),
             patch.object(self.dmd.Gtk, "Label", side_effect=fake_label),
         ):
@@ -527,7 +527,7 @@ class TestDialogs(unittest.TestCase):
 
         dialog.add_button.side_effect = add_button
         with (
-            patch.object(self.dmd, "create_dialog", return_value=(dialog, MagicMock())) as create,
+            patch.object(self.dmd, "create_dialog", return_value=dialog) as create,
             patch.object(self.dmd, "run_dialog", return_value=self.dmd._RESPONSE_FINISH),
             patch.object(self.dmd.Gtk, "Label", side_effect=self._labels()[1]),
             patch.object(self.dmd.Gtk, "CheckButton", return_value=MagicMock()),
@@ -542,7 +542,7 @@ class TestDialogs(unittest.TestCase):
         dialog.add_button.reset_mock()
         buttons.clear()
         with (
-            patch.object(self.dmd, "create_dialog", return_value=(dialog, MagicMock())),
+            patch.object(self.dmd, "create_dialog", return_value=dialog),
             patch.object(self.dmd, "run_dialog", return_value=self.dmd._RESPONSE_ROLLBACK),
             patch.object(self.dmd.Gtk, "Label", side_effect=self._labels()[1]),
             patch.object(self.dmd.Gtk, "CheckButton", return_value=MagicMock()),
@@ -565,7 +565,7 @@ class TestDialogs(unittest.TestCase):
 
         dialog.add_button.side_effect = add_button
         with (
-            patch.object(self.dmd, "create_dialog", return_value=(dialog, MagicMock())),
+            patch.object(self.dmd, "create_dialog", return_value=dialog),
             patch.object(
                 self.dmd,
                 "run_dialog",
@@ -581,7 +581,7 @@ class TestDialogs(unittest.TestCase):
         # Finish is offered for a copy the engine can resume from.
         dialog.add_button.reset_mock()
         with (
-            patch.object(self.dmd, "create_dialog", return_value=(dialog, MagicMock())),
+            patch.object(self.dmd, "create_dialog", return_value=dialog),
             patch.object(self.dmd, "run_dialog", return_value=self.dmd._RESPONSE_FINISH),
             patch.object(self.dmd.Gtk, "Label", side_effect=self._labels()[1]),
             patch.object(self.dmd.Gtk, "CheckButton", return_value=MagicMock()),
@@ -598,9 +598,7 @@ class TestDialogs(unittest.TestCase):
         check = MagicMock()
         check.get_active.return_value = True
         common = {
-            "create_dialog": patch.object(
-                self.dmd, "create_dialog", return_value=(dialog, MagicMock())
-            ),
+            "create_dialog": patch.object(self.dmd, "create_dialog", return_value=dialog),
             "label": patch.object(self.dmd.Gtk, "Label", side_effect=self._labels()[1]),
             "checkbutton": patch.object(self.dmd.Gtk, "CheckButton", return_value=check),
         }

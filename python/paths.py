@@ -125,6 +125,16 @@ def get_surface_test_state_path() -> str:
     return os.path.join(get_state_dir(), "surface_test_state.json")
 
 
+def get_snapshot_device_exposure_path() -> str:
+    """Return the path to the record of volumes whose snapshot devices are exposed.
+
+    The Datasets page exposes a volume's snapshot devices (``snapdev=visible``)
+    only while one of its snapshots is mounted; the file holds each such
+    volume's own setting, so it can be restored after a GUI crash.
+    """
+    return os.path.join(get_state_dir(), "snapshot_device_exposures.json")
+
+
 def get_offsite_snapfile_path() -> str:
     """Return the path to the offsite next-snapshot file."""
     return os.path.join(get_state_dir(), "nextsnap_offsite")

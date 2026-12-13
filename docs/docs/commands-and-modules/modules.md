@@ -71,7 +71,7 @@ rootcheck
 
 | Function                 | Purpose                                                                                                                                                                                    |
 | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `bashinit`               | Sets `$mydir` to the caller's directory and auto-creates a session log for CLI scripts                                                                                                     |
+| `bashinit`               | Sets `$mydir` to the caller's directory and auto-creates a session log for CLI scripts; as root, at most once a day, it also runs `log_maintenance.py` (prune old session logs, converge the logrotate drop-in), skipped when `ZFSUTILITIES_DISABLE_MIGRATION` is set |
 | `log_msg`                | Logs messages with `file:line:` prefix to stderr and to the session log (stored lines carry a `[hostname]` tag after the timestamp); a set `ZFSUTILITIES_MSG_LEVEL` gate can hold a message off the terminal ([gate](../developer-guide/architecture.md#terminal-message-level-gate)) |
 | `log_verb`               | Logs one `VERB:`-level message that stays off the terminal by default (the session log keeps it); an explicitly set gate always wins — the single-message mirror of `with_msg_level`        |
 | `log_debug`              | Logs one `DEBUG:`-level message that stays off the terminal by default (the session log keeps it); only a `DEBUG` gate reveals it — `log_verb`'s sibling one level down |
@@ -1310,6 +1310,7 @@ backstore → device):**
 | Mounted in this namespace       | `mounted=yes`; holders listed as `PID:command` via `fuser -m` |
 | Mounted in another namespace    | `/proc/*/mounts` scan (container-held mounts — invisible to `fuser`) |
 | Automounted snapshots           | `findmnt` snapshot mounts under `.zfs/snapshot`             |
+| Loop device                     | `losetup -j` on the zvol's device and on each snapshot's device (the Datasets page's read-only mounts) |
 | iSCSI export                    | Every block backstore's device (`targetcli`, or the configfs `udev_path` tree without it); the zvol is matched by device, any backstore name |
 | Referencing VMs                 | `list-vm-disks --gather-vm-info` records (VM\|target:lun\|vmid\|name\|key) plus per-VM run state |
 
@@ -1318,7 +1319,9 @@ nothing-found retry offer → transfer wait → leftover export unplug (no VM
 affected) → stopped-VM detach + unplug → running-VM menu (unplug now with the
 VM running / shut the VM down first, the tool does it and waits / do nothing)
 → hold-tag release (leftovers only) or deferred `zfs destroy -d` → snapshot
-automount unmount → namespace mounts reported, never touched → interrupted
+automount unmount → loop-device unmount and detach (the volume and
+volume-snapshot mounts of the Datasets page) → namespace mounts reported,
+never touched → interrupted
 receive abort on explicit confirmation. Product hold tags are never released
 automatically; nothing is ever killed.
 
@@ -2194,6 +2197,15 @@ non-interactive mode (stdin is not a TTY) the dataset is skipped with a warning
 instead of waiting for input. The same rules apply when a resume token cannot
 be validated and the user would otherwise be asked whether to abort the token
 and retry.
+
+`$autoproceed` governs one thing in the engine itself: the *Press enter to
+continue* confirmation after the "About to copy the following datasets" list.
+Once that is answered (or skipped), the engine sets `$autoproceed='Y'` for the
+rest of the run, so the rollback, token-abort and other automatic choices
+above apply from then on. The Backup, Offsite and Restore tabs expose the
+variable under **Advanced**. In a dry run nothing is created, so a source
+dataset with no snapshots is planned as the full copy the real run would
+make; the full-copy question is not asked.
 
 `$sourcefs`, `$destfs`, `$doincrementals`, and `$nextsnap` are saved on entry
 and restored on exit so callers do not need to save/restore them between

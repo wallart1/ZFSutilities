@@ -632,6 +632,17 @@ class TestBuildSendReceiveCommand(unittest.TestCase):
         self.assertTrue(step.fatal)
         golden.check(self, step.command)
 
+    def test_autoproceed_defaults_to_y(self):
+        step = command_builders.build_send_receive_command("src", "dst", {}, "/bin", "@snap")
+        self.assertIn('autoproceed="Y"', step.command[2])
+
+    def test_autoproceed_follows_the_variable(self):
+        step = command_builders.build_send_receive_command(
+            "src", "dst", {"autoproceed": "N"}, "/bin", "@snap"
+        )
+        self.assertIn('autoproceed="N"', step.command[2])
+        self.assertNotIn('autoproceed="Y"', step.command[2])
+
     def test_includes_array(self):
         variables = {"includes": "foo bar"}
         step = command_builders.build_send_receive_command("src", "dst", variables, "/bin", "@snap")

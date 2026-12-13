@@ -1632,7 +1632,9 @@ daily self-truncation (`rsync`), like the cron log.
 A **success-rate summary** appears above the log list (e.g. *"Success rate (30 days): 95 % (19 / 20)"*). It is computed from the backup history file and updates automatically every time the log list refreshes.
 
 A **Retention (days)** spin button above the log list sets how long logs are kept. The default is **30 days**. Old files are pruned automatically
-when the GUI starts and whenever a scheduled run starts; they can also be
+when the GUI starts, whenever a scheduled run starts, and once a day when
+any command-line tool runs as root (so a host that runs only the command-line
+tools, such as a compute node, prunes too); they can also be
 removed manually via the **Prune Old** action button.
 
 !!! warning "Setting retention to 0"
@@ -2942,7 +2944,7 @@ recommended self-test polling time). The test:
 | ------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------- |
 | Read-only Disks views                                                          | 2.1+                                                                                                  |
 | Apply Profile (live property changes)                                          | 2.1+                                                                                                  |
-| Rewrite Data                                                                   | 2.3.4+/2.4+ (`zfs rewrite`), plus the pool's `physical_rewrite` feature                               |
+| Rewrite Data                                                                   | 2.3.4+/2.4+ (`zfs rewrite`), plus the pool's `physical_rewrite` feature; older systems copy with Migrate instead |
 | Create Pool                                                                    | 2.1+ (standard `zpool create`; no separate feature gate)                                              |
 | Add Data Vdev / Expand Vdev (mirror tasks) / Replace / Detach / Add Infra Vdev | 2.1+ (standard `zpool add`/`attach`/`replace`/`detach`; no separate feature gate)                     |
 | RAIDZ expansion (Expand Vdev on a raidz group)                                 | 2.3+                                                                                                  |
@@ -3196,9 +3198,11 @@ The **Origin / Clones** column shows:
 
 Unmounted filesystems and snapshots are shown in **teal** text so you can spot
 at a glance which items are not currently browseable; a small legend at the
-bottom of the page restates this. Volumes are tinted the same way while no loop
+bottom of the page restates this. Volumes and volume snapshots are tinted the
+same way while no loop
 device is attached (see [Mounting ZFS volumes](#mounting-zfs-volumes-zvols)
-below), so an untinted volume row always has **Unmount** rather than **Mount**
+below), so an untinted volume or volume-snapshot row always has **Unmount**
+rather than **Mount**
 available. Each snapshot has its own
 mount indicator; the parent dataset's mount state is shown separately on the
 parent row.
@@ -3211,14 +3215,14 @@ Action buttons are enabled or disabled based on what is selected.
 | Button                         | Enabled when                                                                                                                          | Behavior                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | **Snapshot**                   | One or more dataset or pool-root rows (filesystems or volumes) selected; snapshots, holds, and volume partitions disable it             | Creates a new snapshot on each selected dataset (prompts once for a name; suggests `manual-YYYY-mm-ddTHH:MM`). With multiple datasets selected, the dialog lists them and the snapshot is created on each in turn; per-dataset success and failure are logged, and a failure (e.g. the name already exists on that dataset) does not stop the remaining datasets.                                                                                                                                                     |
-| **Delete**                     | Only datasets, snapshots, and/or holds selected                                                                                       | Destroys the selected datasets (`zfs destroy`, with their snapshots and holds listed in the confirmation dialog). Releases the selected hold tags, then destroys the selected snapshots. If a selected snapshot still has holds that were not selected, the operation is aborted and the unselected hold tags are listed so you can select them as well. If a destroy is refused with "dataset is busy", the job log shows what holds it (an exported VM disk, a hold tag, a leftover transfer, a mounted snapshot folder), and the job panel's answer box offers one plain-language remedy at a time — for an exported VM disk, for example: unplug it now while the VM keeps running, shut the VM down for me first, or do nothing. Scheduled (unattended) jobs print the findings only and keep today's skip-or-fail behavior.                                                                                                                                                           |
+| **Delete**                     | Only datasets, snapshots, and/or holds selected                                                                                       | Destroys the selected datasets (`zfs destroy`, with their snapshots and holds listed in the confirmation dialog). Releases the selected hold tags, then destroys the selected snapshots. If a selected snapshot still has holds that were not selected, the operation is aborted and the unselected hold tags are listed so you can select them as well. A volume snapshot that is attached to a loop device is refused with a logged warning; unmount it on the Datasets page first. If a destroy is refused with "dataset is busy", the job log shows what holds it (an exported VM disk, a hold tag, a leftover transfer, a mounted snapshot folder, a loop device), and the job panel's answer box offers one plain-language remedy at a time — for an exported VM disk, for example: unplug it now while the VM keeps running, shut the VM down for me first, or do nothing. Scheduled (unattended) jobs print the findings only and keep today's skip-or-fail behavior. |
 | **Add Hold**                   | At least one snapshot selected                                                                                                        | Prompts for a tag (default `keep`) and applies it to each selected snapshot                                                                                                                                                                                                                                                                                                                                                                      |
-| **Rollback**                   | Exactly one snapshot selected                                                                                                         | Rolls the dataset back to that snapshot (destroys newer snapshots and data updates)                                                                                                                                                                                                                                                                                                                                                              |
-| **Browse**                     | Exactly one mounted filesystem, snapshot, or volume partition selected                                                                | Opens the selected item in the default file manager. Filesystems (including pool root datasets) open at their ZFS mountpoint; snapshots open via `.zfs/snapshot/<name>`; volume partitions open at their loop-mount directory. Nothing launches silently: a filesystem that is not mounted — or a snapshot whose parent dataset is not mounted — is refused with a logged warning, and so is a dataset whose mountpoint path does not exist even though it reports mounted (an orphaned or shadowed mount); that warning points at the Dashboard's **Repair Mount Order**.                                                                                                                                                                                                                   |
-| **Mount**                      | One or more mountable filesystems, snapshots, or volumes selected                                                                     | Mounts each selected filesystem (`sudo zfs mount`) or triggers ZFS auto-mount for each selected snapshot. Unmounted ancestor datasets are mounted first so the target's mountpoint is not hidden. Ancestors with `canmount=off` are skipped — they cannot be mounted, and ZFS creates their mountpoint directory automatically when the target mounts. Filesystems with `canmount=off` (including pool roots) can never be mounted either: Mount is disabled for them with an explanatory tooltip, and when a mixed selection is mounted they are skipped with the same gated-skip message as ancestors. Mount is also disabled while a running operation (backup, offsite transfer, or send/receive) holds a conflicting dataset lock on every mountable selected filesystem — the tooltip says so — and any selected item that still cannot be mounted (a lock conflict with a running operation, a failed mount command, or a `canmount=off` filesystem in a mixed selection) is reported in one warning dialog naming the blocking lock holder, never silently dropped. If a selected snapshot's parent dataset is unmounted, a dialog first lists the unmounted parent datasets and the snapshots they block and offers to mount them all: confirming mounts the parents root-first and then the snapshots; cancelling skips the mounts, and the snapshots report the parent-not-mounted warning. A selected volume is attached to a read-only loop device and its partitions are listed under the volume's entry (see below). Partitions labeled `No filesystem` cannot be mounted. Snapshots of volumes cannot be mounted; Mount is disabled for them with an explanatory tooltip. A dataset that is not mounted while its children are mounted beneath it is refused the same way: mounting it would cover them. The reason names the children and points at the Dashboard's **Repair Mount Order**. Disabled for holds.                                         |
-| **Unmount**                    | One or more mounted filesystems, snapshots, volume partitions, or loop-attached volumes selected                                      | Unmounts each selected filesystem (`sudo zfs unmount`) or snapshot (`sudo umount` on its `.zfs/snapshot/<name>` path). Pool root datasets can be unmounted. Unmounting a filesystem also unmounts its mounted children (see the note below). Unmounting a volume detaches its loop device after unmounting its mounted partitions. If processes are still using an item, a warning dialog lists them and asks you to close them before retrying. Unreachable (orphaned or shadowed) mounts are recovered automatically (see the note below). |
+| **Rollback**                   | Exactly one snapshot selected                                                                                                         | Rolls the dataset back to that snapshot (destroys newer snapshots and data updates). A volume snapshot that is attached to a loop device is refused with a logged warning until it is unmounted                                                                                                                                                                                                                                                  |
+| **Browse**                     | Exactly one mounted filesystem, snapshot, or volume partition selected                                                                | Opens the selected item in the default file manager. Filesystems (including pool root datasets) open at their ZFS mountpoint; snapshots open via `.zfs/snapshot/<name>`; volume partitions — of a volume or of one of its snapshots — open at their loop-mount directory. Nothing launches silently: a filesystem that is not mounted — or a snapshot whose parent dataset is not mounted — is refused with a logged warning, and so is a dataset whose mountpoint path does not exist even though it reports mounted (an orphaned or shadowed mount); that warning points at the Dashboard's **Repair Mount Order**. |
+| **Mount**                      | One or more mountable filesystems, snapshots, or volumes selected                                                                     | Mounts each selected filesystem (`sudo zfs mount`) or triggers ZFS auto-mount for each selected snapshot. Unmounted ancestor datasets are mounted first so the target's mountpoint is not hidden. Ancestors with `canmount=off` are skipped — they cannot be mounted, and ZFS creates their mountpoint directory automatically when the target mounts. Filesystems with `canmount=off` (including pool roots) can never be mounted either: Mount is disabled for them with an explanatory tooltip, and when a mixed selection is mounted they are skipped with the same gated-skip message as ancestors. Mount is also disabled while a running operation (backup, offsite transfer, or send/receive) holds a conflicting dataset lock on every mountable selected filesystem — the tooltip says so — and any selected item that still cannot be mounted (a lock conflict with a running operation, a failed mount command, or a `canmount=off` filesystem in a mixed selection) is reported in one warning dialog naming the blocking lock holder, never silently dropped. If a selected snapshot's parent dataset is unmounted, a dialog first lists the unmounted parent datasets and the snapshots they block and offers to mount them all: confirming mounts the parents root-first and then the snapshots; cancelling skips the mounts, and the snapshots report the parent-not-mounted warning. A selected volume is attached to a read-only loop device and its partitions are listed under the volume's entry (see below). Partitions labeled `No filesystem` cannot be mounted, and neither can partitions that hold something other than a filesystem (a swap area, an LVM physical volume, an encrypted container). A selected volume snapshot is attached through a read-only snapshot device, a point-in-time copy (see below). A selected volume whose VM is running is not attached: a dialog explains that a live disk changes while it is read and offers to mount the volume's newest snapshot instead, or to take a snapshot when the volume has none. A refused partition mount shows the kernel's reason and the next step in its dialog (see below). A dataset that is not mounted while its children are mounted beneath it is refused the same way: mounting it would cover them. The reason names the children and points at the Dashboard's **Repair Mount Order**. Disabled for holds. |
+| **Unmount**                    | One or more mounted filesystems, snapshots, volume partitions, or loop-attached volumes selected                                      | Unmounts each selected filesystem (`sudo zfs unmount`) or snapshot (`sudo umount` on its `.zfs/snapshot/<name>` path). Pool root datasets can be unmounted. Unmounting a filesystem also unmounts its mounted children (see the note below). Unmounting a volume — or a volume snapshot — detaches its loop device after unmounting its mounted partitions; kernel errors logged during the attach are reported with their meaning (see below). If processes are still using an item, a warning dialog lists them and asks you to close them before retrying. Unreachable (orphaned or shadowed) mounts are recovered automatically (see the note below). |
 | **Apply Profile…**             | Exactly one pool/dataset row (filesystem or volume) selected; snapshots, holds, volume partitions, and multi-selections disable it | Shows the workload-profile picker for the selected dataset; the list contains only the profiles whose *applies to* includes the dataset's type (filesystem or volume). A preview lists the exact `zfs set` commands; profiles that may be unsafe (e.g. `sync=disabled`) require explicit confirmation. Applying to a pool root sets pool-wide inheritance defaults. See [Workload profiles](#workload-profiles).          |
-| **Rewrite Data**               | Every selected item is a filesystem dataset, and OpenZFS 2.3.4+/2.4+ with the pool's `physical_rewrite` feature                       | Runs `zfs rewrite -P -r -x -v <mountpoint>` on each selected dataset in turn, physically rewriting existing blocks so they match the current compression, checksum, and copies properties (see [Workload profiles](#workload-profiles)). A block size is never changed this way — `zfs rewrite` gives each new block the size of the one it replaces, so use [Migrate…](#selected-datasets) to put existing data into a new block size. Volumes cannot be rewritten. Unmounted datasets are mounted temporarily and returned to their prior state. This may take a long time and cannot be undone. The completion summary states what was actually rewritten — the per-dataset file counts captured from `zfs rewrite -v` — and says "rewrote nothing" when the command finished rc=0 without rewriting any file, never a bare "complete". The list of rewritten files goes to the Rewrite Data log (`/var/log/zfsutilities/rewrite-data.log`, in the Logs tab's Miscellaneous list), not to the Messages panel or the session log; the session log names that log for each dataset. Error lines from `zfs rewrite` stay in the session log and are not counted as rewritten files. A dataset that is not mounted while its children are mounted beneath it refuses the run: the script would have to mount it over them. The warning names the children and points at the Dashboard's **Repair Mount Order**.                   |
+| **Rewrite Data**               | Every selected item is a pool or dataset row. `zfs rewrite` itself needs filesystems, OpenZFS 2.3.4+/2.4+, and the pool's `physical_rewrite` feature; without them the action copies the datasets with Migrate (see below) | Runs `zfs rewrite -P -r -x -v <mountpoint>` on each selected dataset in turn, physically rewriting existing blocks so they match the current compression, checksum, and copies properties (see [Workload profiles](#workload-profiles)). A block size is never changed this way — `zfs rewrite` gives each new block the size of the one it replaces, so use [Migrate…](#selected-datasets) to put existing data into a new block size. Unmounted datasets are mounted temporarily and returned to their prior state. This may take a long time and cannot be undone. The completion summary states what was actually rewritten — the per-dataset file counts captured from `zfs rewrite -v` — and says "rewrote nothing" when the command finished rc=0 without rewriting any file, never a bare "complete". The list of rewritten files goes to the Rewrite Data log (`/var/log/zfsutilities/rewrite-data.log`, in the Logs tab's Miscellaneous list), not to the Messages panel or the session log; the session log names that log for each dataset. Error lines from `zfs rewrite` stay in the session log and are not counted as rewritten files. A dataset that is not mounted while its children are mounted beneath it refuses the run: the script would have to mount it over them. The warning names the children and points at the Dashboard's **Repair Mount Order**. **When `zfs rewrite` cannot run** — the selection holds a volume, the OpenZFS is older than 2.3.4, or the pool lacks `physical_rewrite` — Rewrite Data offers the same job through the Migrate copy-and-swap instead of refusing. A dialog first says why `zfs rewrite` cannot be used and what happens instead (a migration snapshot, a verified copy with the dataset's current settings, a swap under the original name, the old data discarded with its snapshots, the next backup a full copy) and its **Cancel** button, the default, changes nothing. Every Migrate option is preset (no profile, method Rewrite data, pre-migrate copy discarded, no bandwidth limit); the only question is where the copy is built, asked only when both the dataset's own pool and a holding pool have room — the dialog then lists them. The pool name must be typed to enable **Copy with Migrate**. The run is then the one Migrate… performs, with the same swap prompt, in-use refusals, and recovery. The selection must lie in one pool, and a parent dataset needs its children copied first. A selection mixing datasets `zfs rewrite` can handle with ones it cannot is refused, naming the latter; run them separately. |
 | **Sever Clone**                | At least one selected row is a clone dataset — a volume whose Origin column names a snapshot                                            | Runs `sever-vm-clone` on the selected clone dataset(s) only — never on the unselected disks of the same VM. A typed-confirmation dialog names the selected dataset(s), their origin snapshot(s), and the owning VM(s) (derived from the `vm-<id>-disk-<n>` name), and states that severance is a full copy and that the VM(s) must be stopped for the cutover phase. The script's remaining questions (transfer mode, tight-space holding pool, origin-snapshot destruction) appear as prompts in the log panel, and the tree refreshes when the step finishes. See [Severing a Clone](../user-guide/concepts.md#severing-a-clone) for what severance does and why `zfs promote` is not it.                                  |
 | **Migrate…** | At least one selected row is a dataset, and the selected datasets all belong to one pool (a pool root alone is not enough) | Opens the Migrate dialog on its Datasets scope with the selected datasets ticked on their pool (see [Selected datasets](#selected-datasets)). A selection that spans pools is refused with a log line that names the pools. Storage host only in two-node configurations. |
 | **Advanced: Manage Profiles…** | Always                                                                                                                                | Opens the workload profile manager: add, edit, delete, or reset profiles. Built-in profiles can be opened for editing as a starting point but cannot be overwritten — saving requires a new profile name or an existing custom profile (with an overwrite confirmation); they also cannot be deleted. See [Workload profiles](#workload-profiles).                                                                                                        |
@@ -3316,36 +3320,113 @@ scanning (`losetup --find --show --partscan --read-only`). The attach is
 read-only because these volumes are often live VM disks (in use via iSCSI) or
 active backup targets; a read-write attach could corrupt them.
 
+#### Live volume or snapshot
+
+The volume row and its snapshot rows mount through the same steps, but they
+attach different devices:
+
+- **A volume row** attaches the volume's live device. Its contents change
+  whenever something writes to the volume.
+- **A snapshot row** attaches a read-only snapshot device: a point-in-time
+  copy that nothing can change.
+
+A snapshot device exists only while the volume's `snapdev` property is
+`visible`. **Mount** on a snapshot row sets that property and records the
+volume's own setting in `snapshot_device_exposures.json`, in the state
+directory. When the last attached snapshot of the volume detaches, **Unmount**
+restores the recorded setting and the snapshot devices disappear. A GUI that
+closes with a snapshot attached leaves the property set. The first tree
+refresh of the next GUI start restores every recorded volume that has no
+snapshot attached.
+
+A live disk changes while it is read, so its filesystems may refuse to mount
+or read inconsistently. **Mount** therefore never attaches the live disk of a
+running VM. A dialog names the VM and offers to mount the volume's newest
+snapshot instead. When the volume has no snapshot, the dialog offers to take
+one and mount it. The GUI asks for the VM's status on the compute host in
+two-node mode, and locally otherwise. A volume whose VM cannot be asked about
+is attached as a live device.
+
+#### Rows and mount state
+
 The volume row's mount state follows the loop device: while no loop device is
 attached the row is drawn in teal like an unmounted filesystem (volumes report
 no ZFS `mounted` property of their own), and attaching via **Mount** clears
-the tint — detaching via **Unmount** restores it. The row's state and the
+the tint — detaching via **Unmount** restores it. A volume snapshot row
+follows its own loop device the same way. The row's state and the
 Mount/Unmount buttons always agree, since both ask the same loop-device
 listing.
 
 Once attached, the volume's entry in the Datasets tree lists what the loop
-device contains. The GUI runs `udevadm settle` after the attach, so the
+device contains. A mounted volume snapshot lists its partitions under its own
+row, above its holds. The GUI runs `udevadm settle` after the attach, so the
 partition filesystem types are known before the rows are listed:
 
 - **Partitioned volume** — one row per partition (`loop0p1`, …). The row's
-  Type column shows the filesystem (`ext4`, `xfs`, …). Each partition with a
-  filesystem can be mounted with **Mount** (read-only, `mount -o ro`, under
-  `/mnt/zfsutilities/<volume-path>/<partition>`) and then browsed with
-  **Browse**. A partition without a filesystem is listed with Type
-  `No filesystem` and cannot be mounted or browsed.
+  Type column shows the filesystem (`ext4`, `xfs`, …) or the signature found
+  there (`swap`, `LVM2_member`, …). Each partition with a filesystem can be
+  mounted with **Mount** (read-only) and then browsed with **Browse**. A
+  partition without a filesystem is listed with Type `No filesystem` and
+  cannot be mounted or browsed. A partition that holds a signature instead of
+  a filesystem is listed with that signature and cannot be mounted either.
 - **Whole-device filesystem** — if the volume has no partition table but does
   have a filesystem, the loop device itself (`loop0`) is listed as a single
   mountable/browseable row.
 
+A volume's partitions mount under
+`/mnt/zfsutilities/<volume-path>/<partition>`. A snapshot's partitions mount
+under `/mnt/zfsutilities/<volume-path>/@<snapshot>/<partition>`.
+
 Partition rows are views of the read-only loop device, not ZFS objects:
-**Delete** never applies to them. Snapshots of volumes cannot be mounted — a
-volume snapshot has no `.zfs/snapshot` path and no block device of its own —
-so **Mount** stays disabled for those rows (hover the button for the
-explanation).
+**Delete** never applies to them.
+
+#### Read-only mount options
+
+Each partition mounts with `mount -o ro`. A journal or log is never replayed,
+because the kernel refuses a plain read-only mount of a filesystem with
+unreplayed changes. A snapshot of a running VM's disk always has such
+changes. The GUI adds the option that skips the replay:
+
+- `ext3` and `ext4` mount as type `ext4` with `ro,noload`.
+- `xfs` mounts with `ro,norecovery`.
+- `f2fs` mounts with `ro,norecovery`.
+- Every other filesystem mounts with `ro`, and the kernel detects the type.
+
+A clean filesystem mounts the same way with these options as without them.
+
+Skipping the replay has a price. The view shows the filesystem as it was
+last written to its main data area, not as it was in its last seconds of
+use. Changes made shortly before the snapshot was taken can be missing. A
+cleanly shut-down VM's disk shows everything.
+
+#### When the kernel refuses or reports errors
+
+When `mount` refuses a partition, the GUI reads the kernel messages logged
+for that attempt. The warning dialog then shows three things:
+
+- a cause in plain words, such as "the filesystem reported inconsistent
+  metadata";
+- a next step, such as unmounting and mounting a snapshot of the volume;
+- the kernel's own lines, quoted.
+
+When a volume or a volume snapshot detaches, the GUI reviews the kernel
+messages logged since the loop device was attached. It reports the errors it
+finds with a count and a next step. The lines `unable to release extent
+buffer` follow earlier errors: the kernel frees memory that those errors left
+behind, and nothing was written to the volume.
+
+#### Unmounting
 
 Unmounting a mounted partition row releases just that partition. Unmounting
 the volume row itself unmounts every mounted partition and then detaches the
 loop device (`losetup -d`), removing the partition rows from the tree.
+Unmounting a volume snapshot row does the same for its loop device. When it
+was the volume's last attached snapshot, the volume's `snapdev` setting is
+restored.
+
+**Delete** and **Rollback** refuse a volume snapshot while it is attached to
+a loop device. The logged warning says to unmount it on the Datasets page
+first.
 
 The unmount commands name the device, not the mountpoint, so exactly that
 device's mount comes off. A filesystem stacked on the same mountpoint is
@@ -3476,6 +3557,7 @@ which fields have been changed from their defaults.
 | ------------------------- | ------------------------ | ---- | --------------------------------------------------------------------------------------------------- |
 | **label**                 | Backup, Offsite, Restore | text | Snapshot label for matching and bucket assignment (e.g. `dailybackup`, `offsite`).                  |
 | **autoresume**            | Backup                   | Y/N  | `'Y'` = allow resumable-receive tokens to be picked up (`zfs receive -s`).                          |
+| **autoproceed**           | Backup, Offsite, Restore | Y/N  | `'Y'` = copy without the *Press enter to continue* confirmation after the list of datasets to copy; `'N'` = ask once per step before copying (an unattended run continues). It gates that one confirmation only; the full-copy and rollback questions are separate. Default `'Y'` on Backup and Offsite, `'N'` on Restore (its Part 1). A dry run never stops to ask about a dataset with no snapshots; it plans the full copy the real run would make. |
 | **receive_F_option**      | Backup, Offsite          | text | `'F'` = force rollback of destination modifications later than the common snapshot.                 |
 | **releaseholds**          | Backup                   | Y/N  | `'Y'` = release holds on snapshots before destroying rather than refusing.                          |
 | **doincrementals**        | Backup, Offsite          | Y/N  | `'Y'` = incremental send from the most recent common snapshot; `'N'` = full send.                   |

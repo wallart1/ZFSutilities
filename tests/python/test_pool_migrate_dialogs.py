@@ -2011,6 +2011,78 @@ class TestRunningVmsOnPool(unittest.TestCase):
                 {"100": ["threeamigos/proxmox/vm-100-disk-0"]},
             )
 
+    def test_single_volume_reports_its_running_vm(self):
+        pmd = _import_dialogs()
+        with (
+            patch.object(pmd, "node_config", self._node_config()),
+            patch.object(pmd, "_load_pve_zfspool_map", return_value={"live": "pool1"}),
+            mock_subprocess() as sub,
+        ):
+            sub.set_command_handler(
+                r"^qm status 100$", lambda cmd, **kw: sub._completed("status: running\n")
+            )
+            sub.set_command_handler(
+                r"^qm config 100$",
+                lambda cmd, **kw: sub._completed("scsi0: live:vm-100-disk-0,size=32G\n"),
+            )
+            vmid = pmd.running_vm_using_volume("pool1/vm-100-disk-0")
+        self.assertEqual(vmid, "100")
+        self.assertEqual(
+            [c[0] for c in sub.calls], [["qm", "status", "100"], ["qm", "config", "100"]]
+        )
+
+    def test_single_volume_of_a_stopped_vm_reports_nothing(self):
+        pmd = _import_dialogs()
+        with (
+            patch.object(pmd, "node_config", self._node_config()),
+            mock_subprocess() as sub,
+        ):
+            sub.set_command_handler(
+                r"^qm status 100$", lambda cmd, **kw: sub._completed("status: stopped\n")
+            )
+            vmid = pmd.running_vm_using_volume("pool1/vm-100-disk-0")
+        self.assertIsNone(vmid)
+        self.assertEqual([c[0] for c in sub.calls], [["qm", "status", "100"]])
+
+    def test_single_volume_not_named_like_a_vm_disk_is_never_reported(self):
+        pmd = _import_dialogs()
+        with mock_subprocess() as sub:
+            self.assertIsNone(pmd.running_vm_using_volume("pool1/data"))
+        self.assertEqual(sub.calls, [])
+
+    def test_single_volume_backup_copy_is_not_reported(self):
+        pmd = _import_dialogs()
+        with (
+            patch.object(pmd, "node_config", self._node_config()),
+            patch.object(pmd, "_load_pve_zfspool_map", return_value={"live": "pool1"}),
+            mock_subprocess() as sub,
+        ):
+            sub.set_command_handler(
+                r"^qm status 100$", lambda cmd, **kw: sub._completed("status: running\n")
+            )
+            sub.set_command_handler(
+                r"^qm config 100$",
+                lambda cmd, **kw: sub._completed("scsi0: live:vm-100-disk-0,size=32G\n"),
+            )
+            vmid = pmd.running_vm_using_volume("backup/pool1/vm-100-disk-0")
+        self.assertIsNone(vmid)
+
+    def test_single_volume_live_disk_in_two_node_mode(self):
+        pmd = _import_dialogs()
+        backstores = {"/dev/zvol/threeamigos/proxmox/vm-100-disk-0": "vm-100-disk-0"}
+        with (
+            patch.object(
+                pmd, "node_config", self._node_config(two_node=True, compute_host="tweety")
+            ),
+            patch.object(pmd, "_collect_lio_backstores", return_value=backstores),
+            mock_subprocess() as sub,
+        ):
+            sub.set_command_handler(r"^ssh ", lambda cmd, **kw: sub._completed("status: running\n"))
+            live = pmd.running_vm_using_volume("threeamigos/proxmox/vm-100-disk-0")
+            copy = pmd.running_vm_using_volume("backup/threeamigos/proxmox/vm-100-disk-0")
+        self.assertEqual(live, "100")
+        self.assertIsNone(copy)
+
 
 class TestRunningVmsWarning(unittest.TestCase):
     def _run(self, pmd, response, running):

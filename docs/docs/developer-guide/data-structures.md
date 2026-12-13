@@ -497,7 +497,7 @@ Persisted by the GUI Backup tab and read by [zfsdailybackup](../commands-and-mod
 
 | Key                         | Type                              | Purpose                                                                                                                                                                                                                                |
 | --------------------------- | --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `variables`                 | object                            | Bash variable overrides: `label`, `autoresume`, `doincrementals`, `dointermediates`, `allow_destructive`, `receive_F_option`, `releaseholds`, `verify_after_transfer`, `transfer_rate_limit`, `includes`, `excludes`, `startwith`, `endwith` |
+| `variables`                 | object                            | Bash variable overrides: `label`, `autoresume`, `autoproceed`, `doincrementals`, `dointermediates`, `allow_destructive`, `receive_F_option`, `releaseholds`, `verify_after_transfer`, `transfer_rate_limit`, `includes`, `excludes`, `startwith`, `endwith` |
 | `pull_steps`                | array of `{active, source, dest}` | Rsync pull operations                                                                                                                                                                                                                  |
 | `send_receive_steps`        | array of `{active, source, dest}` | ZFS send/receive operations                                                                                                                                                                                                            |
 | `post_steps`                | object                            | `remove_snapfile` (bool), `run_retention` (bool)                                                                                                                                                                                       |
@@ -542,7 +542,7 @@ the software release version. When the config structure changes, bump
 **Migration chain** (`config_migrations.py`):
 
 ```python
-CONFIG_VERSION = 34
+CONFIG_VERSION = 35
 
 MIGRATIONS = [
     _migrate_1_to_2,
@@ -1230,6 +1230,33 @@ or interrupted scrub run.
 
 Because the file lives on `tmpfs`, it is cleared on reboot and a resume after
 reboot starts fresh.
+
+## Snapshot-device exposure record (`/var/lib/zfsutilities/snapshot_device_exposures.json`)
+
+`python/zvol_snapshot_devices.py` records each volume whose snapshot devices
+it exposed so that a snapshot could be mounted from the Datasets page.
+
+```json
+{
+  "volumes": {
+    "pool/vm-100-disk-0": {"value": "hidden", "source": "default"}
+  }
+}
+```
+
+**Lifecycle:**
+
+- `expose_volume_snapshots()` writes a volume's own `snapdev` value and source
+  before it sets the property to `visible`.
+- `release_volume_snapshots()` restores the recorded setting once no snapshot
+  of the volume is attached to a loop device, and removes the entry.
+- The first tree refresh of each GUI start releases every recorded volume with
+  no snapshot attached. A GUI that crashed with a snapshot mounted therefore
+  cannot leave a volume exposed.
+- A missing or malformed file reads as an empty record.
+
+The file is written whole and renamed into place. Every change runs under the
+volume's dataset write lock, so the file has no `flock` of its own.
 
 ## Lock files
 

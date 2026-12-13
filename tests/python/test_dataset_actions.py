@@ -1,6 +1,7 @@
 """Tests for dataset_actions.py — dataset destruction via BackupRunner."""
 
 import os
+import subprocess
 import sys
 import unittest
 from types import SimpleNamespace
@@ -1982,9 +1983,13 @@ class TestMount(unittest.TestCase):
             mock_log.assert_any_call("VERB: Mounted snapshot tank/vm-100@snap1")
             mock_refresh.assert_called_once_with(app)
 
-    def test_rejects_snapshot_of_volume(self):
+    def test_mount_volume_snapshot_attaches_through_a_loop_device(self):
         da = self._import_under_mock()
         app = self._make_app()
+        repo = app.ctx.zfs_repository
+        repo.loop_find.return_value = None
+        repo.wait_for_device.return_value = True
+        repo.loop_attach.return_value = "/dev/loop1"
 
         with (
             patch.object(
@@ -2002,21 +2007,33 @@ class TestMount(unittest.TestCase):
                 ],
             ),
             patch.object(da, "get_snapshot_mountpoint") as mock_mountpoint,
+            # A MagicMock store walked by the real lookup never ends.
+            patch.object(da, "find_tree_iter_by_full_name", return_value=MagicMock()) as mock_find,
+            patch.object(da, "reload_row_children") as mock_reload,
             patch.object(da, "update_mounted_states") as mock_refresh,
             patch.object(da, "log_msg") as mock_log,
             patch.object(da, "create_dialog") as mock_create_dialog,
+            patch.object(da, "expose_volume_snapshots", return_value=None) as mock_expose,
+            patch.object(da, "zlm") as mock_zlm,
         ):
             da.on_datasets_mount(app)
 
-            mock_mountpoint.assert_not_called()
-            mock_log.assert_any_call(
-                "WARN: Cannot mount tank/vm-100-disk-0@snap1: "
-                "snapshots of ZFS volumes cannot be mounted"
-            )
-            # A volume-parent snapshot is excluded from the parent-mount
-            # offer, so the dialog must never appear for it.
-            mock_create_dialog.assert_not_called()
-            mock_refresh.assert_not_called()
+        mock_zlm.lock.assert_called_once_with(
+            "tank/vm-100-disk-0", "w", "loop-mount tank/vm-100-disk-0@snap1"
+        )
+        mock_expose.assert_called_once_with(repo, "tank/vm-100-disk-0")
+        repo.wait_for_device.assert_called_once_with("/dev/zvol/tank/vm-100-disk-0@snap1")
+        repo.loop_attach.assert_called_once_with("/dev/zvol/tank/vm-100-disk-0@snap1")
+        mock_find.assert_called_once_with(app.datasets_store, "tank/vm-100-disk-0@snap1")
+        mock_reload.assert_called_once()
+        mock_log.assert_any_call(
+            "INFO: Attached tank/vm-100-disk-0@snap1 to read-only loop device /dev/loop1"
+        )
+        # A volume-parent snapshot has no .zfs path and needs no parent-mount
+        # offer, so the dialog must never appear for it.
+        mock_mountpoint.assert_not_called()
+        mock_create_dialog.assert_not_called()
+        mock_refresh.assert_called_once_with(app)
 
     def test_mounts_multiple_snapshots(self):
         da = self._import_under_mock()
@@ -3046,6 +3063,115 @@ class TestDeleteSnapshots(unittest.TestCase):
         self.assertIn("tank/vm-100", parents)
         self.assertIn("tank/vm-200", parents)
 
+    _LOOP_REFUSAL = (
+        "WARN: tank/vm-100-disk-0@snap-1 is attached to a loop device "
+        "— unmount it on the Datasets page first."
+    )
+
+    def _volume_snapshot(self):
+        return {
+            "dataset": "tank/vm-100-disk-0",
+            "name": "snap-1",
+            "type": "snapshot",
+            "parent_type": "volume",
+        }
+
+    def test_attached_volume_snapshot_is_refused_before_any_hold_is_released(self):
+        da = self._import_under_mock()
+        app = _make_app()
+        snap = self._volume_snapshot()
+        hold = {"dataset": "tank/vm-100-disk-0", "snapshot": "snap-1", "tag": "keep"}
+        app.ctx.zfs_repository.loop_find.return_value = "/dev/loop1"
+        app.ctx.zfs_repository.list_holds.return_value = []
+
+        with (
+            _patch_module(),
+            patch.object(da, "_confirm_yes_no", return_value=True) as mock_confirm,
+        ):
+            da._delete_snapshots(app, [snap], selected_holds=[hold])
+            patched_log = da.log_msg
+
+        app.ctx.zfs_repository.release.assert_not_called()
+        app.ctx.zfs_repository.destroy.assert_not_called()
+        mock_confirm.assert_not_called()
+        app.ctx.zfs_repository.loop_find.assert_called_once_with(
+            "/dev/zvol/tank/vm-100-disk-0@snap-1"
+        )
+        patched_log.assert_called_once_with(self._LOOP_REFUSAL)
+
+    def test_volume_snapshot_with_an_unreadable_loop_listing_is_refused(self):
+        da = self._import_under_mock()
+        app = _make_app()
+        app.ctx.zfs_repository.loop_find.side_effect = FileNotFoundError("losetup")
+
+        with _patch_module():
+            da._delete_snapshots(app, [self._volume_snapshot()])
+            patched_log = da.log_msg
+
+        app.ctx.zfs_repository.destroy.assert_not_called()
+        patched_log.assert_called_once_with(self._LOOP_REFUSAL)
+
+    def test_unattached_volume_snapshot_deletes_like_any_other(self):
+        da = self._import_under_mock()
+        app = _make_app()
+        app.ctx.zfs_repository.loop_find.return_value = None
+        app.ctx.zfs_repository.list_holds.return_value = []
+        app.ctx.zfs_repository.destroy.return_value = True
+
+        with _patch_module(), patch.object(da, "_confirm_yes_no", return_value=True):
+            da._delete_snapshots(app, [self._volume_snapshot()])
+
+        app.ctx.zfs_repository.destroy.assert_called_once_with("tank/vm-100-disk-0@snap-1")
+
+
+class TestRollbackVolumeSnapshot(unittest.TestCase):
+    """Rollback to a volume snapshot refuses while it is attached to a loop device."""
+
+    def _import_under_mock(self):
+        with mock_gtk():
+            return import_gui_fresh("dataset_actions")
+
+    def _snap_item(self):
+        return {
+            "type": "snapshot",
+            "dataset": "tank/vm-100-disk-0",
+            "name": "snap-1",
+            "parent_type": "volume",
+            "zfs_type": "snapshot",
+            "mounted": False,
+        }
+
+    def _rollback(self, loop_device):
+        da = self._import_under_mock()
+        app = MagicMock()
+        app.ctx.zfs_repository = MagicMock()
+        app.ctx.zfs_repository.loop_find.return_value = loop_device
+        with (
+            patch.object(da, "get_tree_selection_items", return_value=[self._snap_item()]),
+            patch.object(da, "_confirm_yes_no", return_value=True) as mock_confirm,
+            patch.object(da, "refresh_datasets_page"),
+            patch.object(da, "log_msg") as mock_log,
+            patch.object(da, "zlm"),
+        ):
+            da.on_datasets_rollback(app)
+        return app.ctx.zfs_repository, mock_confirm, mock_log
+
+    def test_attached_snapshot_is_refused_before_the_confirmation(self):
+        repo, mock_confirm, mock_log = self._rollback("/dev/loop1")
+
+        mock_confirm.assert_not_called()
+        repo.rollback.assert_not_called()
+        mock_log.assert_called_once_with(
+            "WARN: tank/vm-100-disk-0@snap-1 is attached to a loop device "
+            "— unmount it on the Datasets page first."
+        )
+
+    def test_unattached_snapshot_rolls_back_after_the_confirmation(self):
+        repo, mock_confirm, _log = self._rollback(None)
+
+        mock_confirm.assert_called_once()
+        repo.rollback.assert_called_once_with("tank/vm-100-disk-0@snap-1")
+
 
 class TestVolumeLoopActions(unittest.TestCase):
     """Mount/Unmount/Browse for zvol loop devices and their partitions."""
@@ -3093,6 +3219,8 @@ class TestVolumeLoopActions(unittest.TestCase):
 
         with (
             patch.object(da, "get_tree_selection_items", return_value=[self._volume_item()]),
+            # No VM runs on the volume (the check would import the dialog modules).
+            patch.object(da, "_running_vm", return_value=None),
             patch.object(da, "find_tree_iter_by_full_name", return_value=MagicMock()),
             patch.object(da, "reload_row_children") as mock_reload,
             patch.object(da, "update_mounted_states") as mock_refresh,
@@ -3119,6 +3247,7 @@ class TestVolumeLoopActions(unittest.TestCase):
 
         with (
             patch.object(da, "get_tree_selection_items", return_value=[self._volume_item()]),
+            patch.object(da, "_running_vm", return_value=None),
             patch.object(da, "find_tree_iter_by_full_name", return_value=MagicMock()),
             patch.object(da, "reload_row_children") as mock_reload,
             patch.object(da, "update_mounted_states"),
@@ -3165,6 +3294,7 @@ class TestVolumeLoopActions(unittest.TestCase):
 
         with (
             patch.object(da, "get_tree_selection_items", return_value=[self._volume_item()]),
+            patch.object(da, "_running_vm", return_value=None),
             patch.object(da, "reload_row_children") as mock_reload,
             patch.object(da, "update_mounted_states") as mock_refresh,
             patch.object(da, "log_msg") as mock_log,
@@ -3194,7 +3324,7 @@ class TestVolumeLoopActions(unittest.TestCase):
         mountpoint = "/tmp/zm/tank/vm-100-disk-0/loop0p1"
         mock_makedirs.assert_called_once_with(mountpoint, exist_ok=True)
         mock_subprocess.run.assert_called_once_with(
-            ["sudo", "mount", "-o", "ro", "/dev/loop0p1", mountpoint],
+            ["sudo", "mount", "-t", "ext4", "-o", "ro,noload", "/dev/loop0p1", mountpoint],
             capture_output=True,
             text=True,
             errors="replace",
@@ -3202,6 +3332,119 @@ class TestVolumeLoopActions(unittest.TestCase):
         )
         mock_log.assert_any_call(f"INFO: Mounted /dev/loop0p1 at {mountpoint} (read-only)")
         mock_refresh.assert_called_once_with(app)
+
+    def test_mount_partition_of_untyped_filesystem_mounts_plain_ro(self):
+        da = self._import_under_mock()
+        app = self._make_app()
+
+        with (
+            patch.object(
+                da, "get_tree_selection_items", return_value=[self._part_item(fstype="btrfs")]
+            ),
+            patch.object(da.paths, "get_zvol_mount_dir", return_value="/tmp/zm"),
+            patch.object(da.os, "makedirs"),
+            patch.object(da, "update_mounted_states"),
+            patch.object(da, "log_msg"),
+            patch.object(da, "subprocess") as mock_subprocess,
+        ):
+            mock_subprocess.run.return_value = MagicMock(returncode=0, stderr="")
+            da.on_datasets_mount(app)
+
+        self.assertEqual(
+            mock_subprocess.run.call_args[0][0][:6],
+            ["sudo", "mount", "-o", "ro", "/dev/loop0p1", "/tmp/zm/tank/vm-100-disk-0/loop0p1"],
+        )
+
+    def test_mount_partition_of_a_signature_refuses_in_plain_words(self):
+        da = self._import_under_mock()
+        app = self._make_app()
+        item = self._part_item(fstype="swap", has_filesystem=False)
+
+        with (
+            patch.object(da, "get_tree_selection_items", return_value=[item]),
+            patch.object(da, "_warn_busy") as mock_warn,
+            patch.object(da, "update_mounted_states") as mock_refresh,
+            patch.object(da, "log_msg") as mock_log,
+            patch.object(da, "subprocess") as mock_subprocess,
+        ):
+            da.on_datasets_mount(app)
+
+        mock_subprocess.run.assert_not_called()
+        mock_refresh.assert_not_called()
+        mock_log.assert_any_call(
+            "WARN: Cannot mount /dev/loop0p1: holds a swap area, not a filesystem"
+        )
+        self.assertIn("holds a swap area, not a filesystem", mock_warn.call_args[0][2])
+
+    def test_mount_partition_failure_quotes_and_explains_the_kernel_line(self):
+        da = self._import_under_mock()
+        app = self._make_app()
+        app.ctx.zfs_repository.kernel_messages.return_value = [
+            "loop0: detected capacity change from 0 to 100",
+            "BTRFS error (device loop0p1): level verify failed on logical 5 mirror 1 wanted 2 found 1",
+            "EXT4-fs (loop1): unable to read superblock",
+        ]
+
+        with (
+            patch.object(
+                da, "get_tree_selection_items", return_value=[self._part_item(fstype="btrfs")]
+            ),
+            patch.object(da.paths, "get_zvol_mount_dir", return_value="/tmp/zm"),
+            patch.object(da.os, "makedirs"),
+            patch.object(da, "_warn_busy") as mock_warn,
+            patch.object(da, "update_mounted_states") as mock_refresh,
+            patch.object(da, "log_msg") as mock_log,
+            patch.object(da, "subprocess") as mock_subprocess,
+        ):
+            mock_subprocess.run.return_value = MagicMock(
+                returncode=32, stderr="mount: /mnt/x: wrong fs type, bad superblock on /dev/loop0p1"
+            )
+            da.on_datasets_mount(app)
+
+        self.assertEqual(
+            mock_warn.call_args[0][2],
+            "• /dev/loop0p1: the filesystem reported inconsistent metadata\n"
+            "  If the volume is in use, its disk changes while it is read; "
+            "unmount, then mount a snapshot of it instead.\n"
+            "  kernel: BTRFS error (device loop0p1): level verify failed on logical 5 "
+            "mirror 1 wanted 2 found 1",
+        )
+        mock_log.assert_any_call(
+            "WARN: Error mounting /dev/loop0p1: mount: /mnt/x: wrong fs type, "
+            "bad superblock on /dev/loop0p1"
+        )
+        mock_log.assert_any_call(
+            "WARN: kernel: BTRFS error (device loop0p1): level verify failed on logical 5 "
+            "mirror 1 wanted 2 found 1"
+        )
+        mock_log.assert_any_call(
+            "WARN: If the volume is in use, its disk changes while it is read; "
+            "unmount, then mount a snapshot of it instead."
+        )
+        # The kernel log is read for the moment of the attempt only.
+        since = app.ctx.zfs_repository.kernel_messages.call_args.kwargs["since"]
+        self.assertTrue(since)
+        mock_refresh.assert_not_called()
+
+    def test_mount_partition_failure_without_kernel_evidence_quotes_mount(self):
+        da = self._import_under_mock()
+        app = self._make_app()
+        # The repository answers [] when the kernel log cannot be read.
+        app.ctx.zfs_repository.kernel_messages.return_value = []
+
+        with (
+            patch.object(da, "get_tree_selection_items", return_value=[self._part_item()]),
+            patch.object(da.paths, "get_zvol_mount_dir", return_value="/tmp/zm"),
+            patch.object(da.os, "makedirs"),
+            patch.object(da, "_warn_busy") as mock_warn,
+            patch.object(da, "update_mounted_states"),
+            patch.object(da, "log_msg"),
+            patch.object(da, "subprocess") as mock_subprocess,
+        ):
+            mock_subprocess.run.return_value = MagicMock(returncode=32, stderr="mount: no")
+            da.on_datasets_mount(app)
+
+        self.assertEqual(mock_warn.call_args[0][2], "• /dev/loop0p1: mount: no")
 
     def test_mount_partition_without_filesystem_warns(self):
         da = self._import_under_mock()
@@ -3238,6 +3481,7 @@ class TestVolumeLoopActions(unittest.TestCase):
             mock_subprocess.run.return_value = MagicMock(
                 returncode=32, stderr="mount: /dev/loop0p1: unknown filesystem type"
             )
+            app.ctx.zfs_repository.kernel_messages.return_value = []
             da.on_datasets_mount(app)
 
         mock_log.assert_any_call(
@@ -3480,6 +3724,100 @@ class TestVolumeLoopActions(unittest.TestCase):
         mock_reload.assert_called_once()
         mock_refresh.assert_called_once_with(app)
 
+    def _unmount_volume_with_kernel_log(self, kernel_lines):
+        """Detach a volume whose kernel log is *kernel_lines*; return (log, repo)."""
+        from zfs_repository import LoopPartition
+
+        da = self._import_under_mock()
+        app = self._make_app()
+        repo = app.ctx.zfs_repository
+        repo.loop_find.return_value = "/dev/loop0"
+        repo.loop_partitions.return_value = [LoopPartition("/dev/loop0p1", "ext4", "", False)]
+        repo.loop_detach.return_value = True
+        repo.device_mountpoint.return_value = None
+        repo.kernel_messages.return_value = kernel_lines
+
+        with (
+            patch.object(
+                da, "get_tree_selection_items", return_value=[self._volume_item(mounted=True)]
+            ),
+            patch.object(da, "find_tree_iter_by_full_name", return_value=MagicMock()),
+            patch.object(da, "reload_row_children"),
+            patch.object(da, "update_mounted_states"),
+            patch.object(da, "log_msg") as mock_log,
+            patch.object(da, "zlm"),
+            patch.object(da, "subprocess") as mock_subprocess,
+        ):
+            mock_subprocess.run.return_value = MagicMock(returncode=0, stderr="")
+            da.on_datasets_unmount(app)
+        return mock_log, repo
+
+    _ATTACH_LOG = (
+        "loop0: detected capacity change from 0 to 104857600",
+        " loop0: p1 p2 p3",
+        "BTRFS info (device loop0p3): first mount of filesystem d76c2c78",
+    )
+    _TREE_ERROR = (
+        "BTRFS error (device loop0p3): level verify failed on logical 24171937792 "
+        "mirror 1 wanted 2 found 1"
+    )
+    _LEAK_LINE = (
+        "BTRFS warning (device loop0p3): unable to release extent buffer 23740416 "
+        "owner 3 gen 1087375 refs 4 flags 0x5"
+    )
+
+    def test_unmount_volume_reports_the_kernel_errors_of_the_attach(self):
+        lines = list(self._ATTACH_LOG) + [
+            self._TREE_ERROR,
+            self._TREE_ERROR.replace("mirror 1", "mirror 2"),
+            "BTRFS info (device loop0p3): last unmount of filesystem d76c2c78",
+            self._LEAK_LINE,
+        ]
+        mock_log, repo = self._unmount_volume_with_kernel_log(lines)
+
+        logged = [c[0][0] for c in mock_log.call_args_list]
+        self.assertIn(f"WARN: kernel: {self._TREE_ERROR}", logged)
+        self.assertIn(
+            "WARN: /dev/loop0: kernel logged 2 errors while attached. If the volume is in use, "
+            "its disk changes while it is read; unmount, then mount a snapshot of it instead.",
+            logged,
+        )
+        self.assertIn(
+            "INFO: 1 'unable to release extent buffer' lines: the kernel freed memory those "
+            "errors left behind; nothing was written.",
+            logged,
+        )
+        # The bookkeeping lines are not counted as errors and not quoted at WARN.
+        self.assertFalse(any(line == f"WARN: kernel: {self._LEAK_LINE}" for line in logged))
+        self.assertIn("INFO: Detached tank/vm-100-disk-0 from loop device /dev/loop0", logged)
+        # The whole boot is read: the attach time is not known to the GUI.
+        repo.kernel_messages.assert_called_once_with()
+
+    def test_unmount_volume_quotes_no_more_than_three_kernel_errors(self):
+        lines = list(self._ATTACH_LOG) + [f"{self._TREE_ERROR} #{n}" for n in range(5)]
+        mock_log, _repo = self._unmount_volume_with_kernel_log(lines)
+
+        logged = [c[0][0] for c in mock_log.call_args_list]
+        quoted = [line for line in logged if line.startswith("WARN: kernel:")]
+        self.assertEqual(len(quoted), 3)
+        self.assertIn(
+            "WARN: /dev/loop0: kernel logged 5 errors while attached. If the volume is in use, "
+            "its disk changes while it is read; unmount, then mount a snapshot of it instead.",
+            logged,
+        )
+        self.assertFalse(any("'unable to release extent buffer' lines" in line for line in logged))
+
+    def test_unmount_volume_with_a_clean_kernel_log_reports_nothing(self):
+        lines = list(self._ATTACH_LOG) + [
+            "EXT4-fs (loop0p1): mounted filesystem on 17:00 with ordered data mode.",
+            "BTRFS info (device loop0p3): last unmount of filesystem d76c2c78",
+        ]
+        mock_log, _repo = self._unmount_volume_with_kernel_log(lines)
+
+        logged = [c[0][0] for c in mock_log.call_args_list]
+        self.assertFalse(any("kernel" in line for line in logged), logged)
+        self.assertIn("INFO: Detached tank/vm-100-disk-0 from loop device /dev/loop0", logged)
+
     def test_unmount_volume_aborts_detach_when_partition_busy(self):
         from zfs_repository import LoopPartition
 
@@ -3667,6 +4005,436 @@ class TestVolumeLoopActions(unittest.TestCase):
         )
         mock_refresh.assert_not_called()
 
+    _SNAP = "tank/vm-100-disk-0@snap1"
+    _SNAP_DEV = "/dev/zvol/tank/vm-100-disk-0@snap1"
+
+    def _snapshot_item(self, **kw):
+        item = {
+            "type": "snapshot",
+            "dataset": "tank/vm-100-disk-0",
+            "name": "snap1",
+            "parent_type": "volume",
+            "zfs_type": "snapshot",
+            "mounted": False,
+        }
+        item.update(kw)
+        return item
+
+    def _mount_snapshot(self, setup, expose=None, lock_error=None):
+        """Run Mount on a volume snapshot; return the mocks the flow touched."""
+        da = self._import_under_mock()
+        app = self._make_app()
+        repo = app.ctx.zfs_repository
+        setup(repo)
+        with (
+            patch.object(da, "get_tree_selection_items", return_value=[self._snapshot_item()]),
+            # A MagicMock store walked by the real lookup never ends.
+            patch.object(da, "find_tree_iter_by_full_name", return_value=MagicMock()) as mock_find,
+            patch.object(da, "reload_row_children") as mock_reload,
+            patch.object(da, "update_mounted_states") as mock_refresh,
+            patch.object(da, "log_msg") as mock_log,
+            patch.object(da, "_warn_busy") as mock_warn,
+            patch.object(da, "expose_volume_snapshots", return_value=expose) as mock_expose,
+            patch.object(da, "zlm") as mock_zlm,
+        ):
+            if lock_error is not None:
+                mock_zlm.lock.side_effect = lock_error
+            da.on_datasets_mount(app)
+        return SimpleNamespace(
+            repo=repo,
+            find=mock_find,
+            reload=mock_reload,
+            refresh=mock_refresh,
+            log=mock_log,
+            warn=mock_warn,
+            expose=mock_expose,
+            lock=mock_zlm.lock,
+        )
+
+    def _unexposed(self, repo):
+        repo.loop_find.return_value = None
+        repo.wait_for_device.return_value = True
+        repo.loop_attach.return_value = "/dev/loop1"
+
+    def test_mount_volume_snapshot_exposes_devices_before_the_attach(self):
+        run = self._mount_snapshot(self._unexposed)
+
+        run.lock.assert_called_once_with("tank/vm-100-disk-0", "w", f"loop-mount {self._SNAP}")
+        run.expose.assert_called_once_with(run.repo, "tank/vm-100-disk-0")
+        run.repo.wait_for_device.assert_called_once_with(self._SNAP_DEV)
+        run.repo.loop_attach.assert_called_once_with(self._SNAP_DEV)
+        self.assertEqual(run.find.call_args[0][1], self._SNAP)
+        run.reload.assert_called_once()
+        run.refresh.assert_called_once()
+
+    def test_mount_volume_snapshot_skips_expose_when_already_attached(self):
+        run = self._mount_snapshot(
+            lambda repo: setattr(repo.loop_find, "return_value", "/dev/loop1")
+        )
+
+        run.expose.assert_not_called()
+        run.repo.wait_for_device.assert_not_called()
+        run.repo.loop_attach.assert_not_called()
+        run.reload.assert_called_once()
+        run.refresh.assert_called_once()
+
+    def test_mount_volume_snapshot_refused_when_devices_cannot_be_exposed(self):
+        reason = "could not expose the snapshot devices of tank/vm-100-disk-0"
+        run = self._mount_snapshot(self._unexposed, expose=reason)
+
+        run.repo.wait_for_device.assert_not_called()
+        run.repo.loop_attach.assert_not_called()
+        run.reload.assert_not_called()
+        run.refresh.assert_not_called()
+        run.log.assert_any_call(f"WARN: Cannot mount {self._SNAP}: {reason}")
+        self.assertEqual(run.warn.call_args[0][2], f"• {self._SNAP}: {reason}")
+
+    def test_mount_volume_snapshot_refused_when_its_device_never_appears(self):
+        def _setup(repo):
+            self._unexposed(repo)
+            repo.wait_for_device.return_value = False
+
+        run = self._mount_snapshot(_setup)
+
+        run.repo.loop_attach.assert_not_called()
+        run.reload.assert_not_called()
+        run.log.assert_any_call(f"WARN: Cannot mount {self._SNAP}: its device did not appear")
+        self.assertEqual(run.warn.call_args[0][2], f"• {self._SNAP}: its device did not appear")
+
+    def test_mount_volume_snapshot_warns_when_attach_fails(self):
+        def _setup(repo):
+            self._unexposed(repo)
+            repo.loop_attach.return_value = ""
+
+        run = self._mount_snapshot(_setup)
+
+        run.log.assert_any_call(f"WARN: Error attaching {self._SNAP} to a loop device")
+        run.reload.assert_not_called()
+        run.refresh.assert_not_called()
+
+    def test_mount_volume_snapshot_returns_reason_on_lock_conflict(self):
+        run = self._mount_snapshot(lambda repo: None, lock_error=RuntimeError("held by a backup"))
+
+        run.repo.loop_find.assert_not_called()
+        run.log.assert_any_call(
+            f"WARN: cannot attach loop device for {self._SNAP}: held by a backup"
+        )
+        self.assertEqual(run.warn.call_args[0][2], f"• {self._SNAP}: held by a backup")
+
+    def _unmount_snapshot(self, hide=None, loop_attached=True):
+        """Run Unmount on a volume snapshot; return the mocks the flow touched."""
+        from zfs_repository import LoopPartition
+
+        da = self._import_under_mock()
+        app = self._make_app()
+        repo = app.ctx.zfs_repository
+        repo.loop_find.return_value = "/dev/loop1" if loop_attached else None
+        repo.loop_partitions.return_value = [LoopPartition("/dev/loop1p1", "ext4", "", False)]
+        repo.loop_detach.return_value = True
+        repo.device_mountpoint.return_value = None
+        with (
+            patch.object(
+                da,
+                "get_tree_selection_items",
+                return_value=[self._snapshot_item(mounted=True)],
+            ),
+            patch.object(da, "get_busy_processes", return_value=[]),
+            patch.object(da, "find_tree_iter_by_full_name", return_value=MagicMock()) as mock_find,
+            patch.object(da, "reload_row_children") as mock_reload,
+            patch.object(da, "update_mounted_states") as mock_refresh,
+            patch.object(da, "log_msg") as mock_log,
+            patch.object(da, "release_volume_snapshots", return_value=hide) as mock_release,
+            patch.object(da, "zlm") as mock_zlm,
+            patch.object(da, "subprocess") as mock_subprocess,
+        ):
+            da.on_datasets_unmount(app)
+        return SimpleNamespace(
+            repo=repo,
+            find=mock_find,
+            reload=mock_reload,
+            refresh=mock_refresh,
+            log=mock_log,
+            release=mock_release,
+            lock=mock_zlm.lock,
+            run=mock_subprocess.run,
+        )
+
+    def test_unmount_volume_snapshot_detaches_then_hides_devices(self):
+        run = self._unmount_snapshot()
+
+        run.lock.assert_called_once_with("tank/vm-100-disk-0", "w", f"loop-unmount {self._SNAP}")
+        run.repo.loop_find.assert_called_once_with(self._SNAP_DEV)
+        run.repo.loop_detach.assert_called_once_with("/dev/loop1")
+        run.log.assert_any_call(f"INFO: Detached {self._SNAP} from loop device /dev/loop1")
+        run.release.assert_called_once_with(run.repo, "tank/vm-100-disk-0")
+        self.assertEqual(run.find.call_args[0][1], self._SNAP)
+        run.reload.assert_called_once()
+        run.refresh.assert_called_once()
+
+    def test_unmount_volume_snapshot_keeps_devices_exposed_when_hiding_fails(self):
+        reason = "could not restore snapdev on tank/vm-100-disk-0"
+        run = self._unmount_snapshot(hide=reason)
+
+        run.log.assert_any_call(
+            f"WARN: {reason}; the snapshot devices of tank/vm-100-disk-0 stay exposed"
+        )
+        run.reload.assert_called_once()
+        run.refresh.assert_called_once()
+
+    def test_unmount_volume_snapshot_without_loop_is_idempotent_success(self):
+        run = self._unmount_snapshot(loop_attached=False)
+
+        run.repo.loop_detach.assert_not_called()
+        run.release.assert_not_called()
+        run.reload.assert_not_called()
+        run.log.assert_any_call(f"VERB: {self._SNAP} is not loop-attached; nothing to unmount")
+        run.refresh.assert_called_once()
+
+    def test_snapshot_partition_mounts_under_the_snapshot_directory(self):
+        da = self._import_under_mock()
+        app = self._make_app()
+        item = self._part_item(name="loop1p1", device="/dev/loop1p1", snapshot="snap1")
+
+        with (
+            patch.object(da, "get_tree_selection_items", return_value=[item]),
+            patch.object(da.paths, "get_zvol_mount_dir", return_value="/tmp/zm"),
+            patch.object(da.os, "makedirs") as mock_makedirs,
+            patch.object(da, "update_mounted_states"),
+            patch.object(da, "log_msg"),
+            patch.object(da, "subprocess") as mock_subprocess,
+        ):
+            mock_subprocess.run.return_value = MagicMock(returncode=0, stderr="")
+            da.on_datasets_mount(app)
+
+        mountpoint = "/tmp/zm/tank/vm-100-disk-0/@snap1/loop1p1"
+        mock_makedirs.assert_called_once_with(mountpoint, exist_ok=True)
+        self.assertEqual(mock_subprocess.run.call_args[0][0][-2:], ["/dev/loop1p1", mountpoint])
+
+    def test_browse_volume_snapshot_row_points_at_its_partitions(self):
+        da = self._import_under_mock()
+        app = self._make_app()
+
+        with (
+            patch.object(
+                da,
+                "get_tree_selection_items",
+                return_value=[self._snapshot_item(mounted=True)],
+            ),
+            patch.object(da, "log_msg") as mock_log,
+            patch.object(da, "subprocess") as mock_subprocess,
+        ):
+            da.on_datasets_browse(app)
+
+        mock_subprocess.Popen.assert_not_called()
+        mock_log.assert_any_call(f"WARN: Cannot browse {self._SNAP}: browse one of its partitions")
+
+
+class TestMountLiveDiskOfRunningVm(unittest.TestCase):
+    """Mount on the live disk of a running VM offers one of its snapshots instead."""
+
+    _VOL = "tank/vm-100-disk-0"
+    _SNAP = "snap-2026-12-10"
+    _REFUSAL = f"{_VOL}: live disk of running VM 101; mount one of its snapshots"
+
+    def _import_under_mock(self):
+        with mock_gtk():
+            return import_gui_fresh("dataset_actions")
+
+    def _volume_item(self):
+        return {"type": "dataset", "name": self._VOL, "zfs_type": "volume", "mounted": False}
+
+    def _mount_live(
+        self,
+        response,
+        newest=_SNAP,
+        newest_error=None,
+        snapshot_created=True,
+        mount_result=None,
+    ):
+        """Run Mount on a volume that VM 101 runs on; return the mocks the flow touched."""
+        da = self._import_under_mock()
+        app = MagicMock()
+        app.ctx.zfs_repository = MagicMock()
+        repo = app.ctx.zfs_repository
+        repo.newest_snapshot.return_value = newest
+        if newest_error is not None:
+            repo.newest_snapshot.side_effect = newest_error
+        with (
+            patch.object(da, "get_tree_selection_items", return_value=[self._volume_item()]),
+            patch.object(da, "_running_vm", return_value="101"),
+            patch.object(da, "create_dialog") as mock_create,
+            patch.object(da, "run_dialog", return_value=response) as mock_run,
+            patch.object(da, "_mount_one_volume_snapshot", return_value=mount_result) as mock_mount,
+            patch.object(da, "_snapshot_one", return_value=snapshot_created) as mock_snapshot,
+            patch.object(da, "update_mounted_states") as mock_refresh,
+            patch.object(da, "_warn_busy") as mock_warn,
+            patch.object(da, "log_msg") as mock_log,
+            patch.object(da, "zlm") as mock_zlm,
+        ):
+            da.on_datasets_mount(app)
+        return SimpleNamespace(
+            da=da,
+            app=app,
+            repo=repo,
+            create=mock_create,
+            run=mock_run,
+            mount_snapshot=mock_mount,
+            snapshot_one=mock_snapshot,
+            refresh=mock_refresh,
+            warn=mock_warn,
+            log=mock_log,
+            lock=mock_zlm.lock,
+        )
+
+    def _offer_button(self, run):
+        """Return the text of the dialog's non-Cancel button."""
+        return run.create.call_args[0][2][1][0]
+
+    def test_the_live_disk_is_never_attached_when_the_offer_is_declined(self):
+        run = self._mount_live(response=0)
+
+        run.repo.loop_attach.assert_not_called()
+        run.lock.assert_not_called()
+        run.mount_snapshot.assert_not_called()
+        run.refresh.assert_not_called()
+        run.log.assert_any_call(f"WARN: {self._VOL} is the live disk of running VM 101")
+        self.assertEqual(run.warn.call_args[0][2], f"• {self._REFUSAL}")
+
+    def test_the_dialog_offers_the_newest_snapshot_as_its_default(self):
+        da = self._import_under_mock()
+        run = self._mount_live(response=da._RESPONSE_MOUNT_SNAPSHOT)
+
+        title, parent, buttons = run.create.call_args[0]
+        self.assertEqual(title, "Live disk of running VM 101")
+        self.assertIs(parent, run.app)
+        self.assertEqual(
+            buttons,
+            [
+                (da.Gtk.STOCK_CANCEL, da.Gtk.ResponseType.CANCEL),
+                ("Mount newest snapshot", da._RESPONSE_MOUNT_SNAPSHOT),
+            ],
+        )
+        self.assertEqual(
+            run.create.call_args.kwargs["default_response"], da._RESPONSE_MOUNT_SNAPSHOT
+        )
+
+    def test_accepting_mounts_the_newest_snapshot_in_its_place(self):
+        da = self._import_under_mock()
+        run = self._mount_live(response=da._RESPONSE_MOUNT_SNAPSHOT)
+
+        run.repo.loop_attach.assert_not_called()
+        run.snapshot_one.assert_not_called()
+        run.mount_snapshot.assert_called_once_with(
+            {"dataset": self._VOL, "name": self._SNAP}, run.repo, run.app
+        )
+        run.refresh.assert_called_once()
+        run.warn.assert_not_called()
+        run.log.assert_any_call(f"INFO: Expand {self._VOL}@{self._SNAP} to mount its partitions")
+
+    def test_accepting_without_any_snapshot_takes_one_and_mounts_it(self):
+        da = self._import_under_mock()
+        run = self._mount_live(response=da._RESPONSE_MOUNT_SNAPSHOT, newest=None)
+
+        _app, dataset, snap_name = run.snapshot_one.call_args[0]
+        self.assertEqual(dataset, self._VOL)
+        self.assertTrue(snap_name.startswith("manual-"), snap_name)
+        run.mount_snapshot.assert_called_once_with(
+            {"dataset": self._VOL, "name": snap_name}, run.repo, run.app
+        )
+
+    def test_a_volume_without_snapshots_offers_to_take_one(self):
+        da = self._import_under_mock()
+        run = self._mount_live(response=da._RESPONSE_MOUNT_SNAPSHOT, newest=None)
+
+        self.assertEqual(self._offer_button(run), "Snapshot and mount")
+
+    def test_a_snapshot_that_cannot_be_taken_is_reported(self):
+        da = self._import_under_mock()
+        run = self._mount_live(
+            response=da._RESPONSE_MOUNT_SNAPSHOT, newest=None, snapshot_created=False
+        )
+
+        run.mount_snapshot.assert_not_called()
+        self.assertEqual(
+            run.warn.call_args[0][2], f"• {self._VOL}: could not take a snapshot to mount"
+        )
+
+    def test_a_failed_snapshot_mount_is_reported_by_its_reason(self):
+        da = self._import_under_mock()
+        reason = f"{self._VOL}@{self._SNAP}: could not attach a loop device"
+        run = self._mount_live(response=da._RESPONSE_MOUNT_SNAPSHOT, mount_result=reason)
+
+        self.assertEqual(run.warn.call_args[0][2], f"• {reason}")
+
+    def test_an_unreadable_snapshot_list_offers_to_take_a_snapshot(self):
+        da = self._import_under_mock()
+        run = self._mount_live(
+            response=da._RESPONSE_MOUNT_SNAPSHOT,
+            newest_error=subprocess.CalledProcessError(1, "zfs list"),
+        )
+
+        self.assertEqual(self._offer_button(run), "Snapshot and mount")
+        run.log.assert_any_call(
+            f"WARN: Could not list the snapshots of {self._VOL}: "
+            "Command 'zfs list' returned non-zero exit status 1."
+        )
+
+    def test_a_volume_no_vm_runs_on_is_attached_as_before(self):
+        da = self._import_under_mock()
+        app = MagicMock()
+        app.ctx.zfs_repository = MagicMock()
+        repo = app.ctx.zfs_repository
+        repo.loop_find.return_value = None
+        repo.loop_attach.return_value = "/dev/loop0"
+
+        with (
+            patch.object(da, "get_tree_selection_items", return_value=[self._volume_item()]),
+            patch.object(da, "_running_vm", return_value=None),
+            patch.object(da, "create_dialog") as mock_create,
+            patch.object(da, "find_tree_iter_by_full_name", return_value=MagicMock()),
+            patch.object(da, "reload_row_children"),
+            patch.object(da, "update_mounted_states"),
+            patch.object(da, "log_msg"),
+            patch.object(da, "zlm"),
+        ):
+            da.on_datasets_mount(app)
+
+        repo.loop_attach.assert_called_once_with(f"/dev/zvol/{self._VOL}")
+        repo.newest_snapshot.assert_not_called()
+        mock_create.assert_not_called()
+
+    def test_running_vm_returns_the_check_answer(self):
+        da = self._import_under_mock()
+        asked = []
+
+        def _check(volume):
+            asked.append(volume)
+            return "101"
+
+        with patch.dict(
+            sys.modules, {"pool_migrate_dialogs": SimpleNamespace(running_vm_using_volume=_check)}
+        ):
+            self.assertEqual(da._running_vm(self._VOL), "101")
+        self.assertEqual(asked, [self._VOL])
+
+    def test_running_vm_swallows_a_failed_check(self):
+        da = self._import_under_mock()
+
+        def _boom(_volume):
+            raise OSError("qm is unreachable")
+
+        with (
+            patch.dict(
+                sys.modules,
+                {"pool_migrate_dialogs": SimpleNamespace(running_vm_using_volume=_boom)},
+            ),
+            patch.object(da, "log_msg") as mock_log,
+        ):
+            self.assertIsNone(da._running_vm(self._VOL))
+        mock_log.assert_called_once_with(
+            f"WARN: Could not check whether a VM runs on {self._VOL}: qm is unreachable"
+        )
+
 
 class TestVolumeLoopHelpers(unittest.TestCase):
     """Direct unit tests for the single-call-site volume mount helpers."""
@@ -3722,6 +4490,7 @@ class TestVolumeLoopHelpers(unittest.TestCase):
         repo.loop_attach.return_value = "/dev/loop0"
 
         with (
+            patch.object(da, "_running_vm", return_value=None),
             patch.object(da, "find_tree_iter_by_full_name", return_value=MagicMock()),
             patch.object(da, "reload_row_children") as mock_reload,
             patch.object(da, "log_msg") as mock_log,
@@ -3746,6 +4515,7 @@ class TestVolumeLoopHelpers(unittest.TestCase):
         repo.loop_find.return_value = "/dev/loop0"
 
         with (
+            patch.object(da, "_running_vm", return_value=None),
             patch.object(da, "find_tree_iter_by_full_name", return_value=None),
             patch.object(da, "reload_row_children") as mock_reload,
             patch.object(da, "log_msg"),
@@ -3765,6 +4535,7 @@ class TestVolumeLoopHelpers(unittest.TestCase):
         repo.loop_attach.return_value = ""
 
         with (
+            patch.object(da, "_running_vm", return_value=None),
             patch.object(da, "reload_row_children") as mock_reload,
             patch.object(da, "log_msg") as mock_log,
             patch.object(da, "zlm"),
@@ -3793,7 +4564,7 @@ class TestVolumeLoopHelpers(unittest.TestCase):
         mountpoint = "/tmp/zm/tank/vm-100-disk-0/loop0p1"
         mock_makedirs.assert_called_once_with(mountpoint, exist_ok=True)
         mock_subprocess.run.assert_called_once_with(
-            ["sudo", "mount", "-o", "ro", "/dev/loop0p1", mountpoint],
+            ["sudo", "mount", "-t", "ext4", "-o", "ro,noload", "/dev/loop0p1", mountpoint],
             capture_output=True,
             text=True,
             errors="replace",

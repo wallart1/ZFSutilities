@@ -1947,6 +1947,133 @@ def _show_running_vms_warning(app, source_pool: str, running: dict[str, list[str
     return response == Gtk.ResponseType.YES
 
 
+def _vm_running_check_mode() -> tuple[bool, str]:
+    """Return ``(two_node, compute_host)``: where a VM's status is asked.
+
+    An unreadable node configuration reads as single-node: the status check
+    then runs locally, and its own failure is what gets reported.
+    """
+    try:
+        two_node = node_config.is_two_node()
+        compute_host = node_config.load_node_config().get("compute_host") or ""
+    except Exception as exc:  # pragma: no cover - defensive
+        log_msg(f"WARN: Could not read the node configuration: {exc}")
+        return False, ""
+    return two_node, compute_host
+
+
+def _vm_status(vmid: str, two_node: bool, compute_host: str) -> str | None:
+    """Return ``qm status <vmid>`` output, or None when it could not be read.
+
+    The status is asked on the compute host in two-node mode, locally
+    otherwise. Mirrors ``iscsi_check_vm_running`` (lib/iscsi-lib.sh).
+    """
+    if two_node:
+        if not compute_host:
+            log_msg(f"WARN: No compute host configured; skipping the running check for VM {vmid}")
+            return None
+        argv = [
+            "ssh",
+            "-o",
+            "ConnectTimeout=5",
+            "-o",
+            "BatchMode=yes",
+            f"root@{compute_host}",
+            "qm",
+            "status",
+            vmid,
+        ]
+    else:
+        argv = ["qm", "status", vmid]
+    try:
+        result = subprocess.run(
+            argv, capture_output=True, text=True, errors="replace", check=False, timeout=30
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        log_msg(f"WARN: Could not check the status of VM {vmid}: {exc}")
+        return None
+    return result.stdout or ""
+
+
+def _vm_config(vmid: str) -> str:
+    """Return ``qm config <vmid>`` output, or "" when it could not be read."""
+    try:
+        cfg = subprocess.run(
+            ["qm", "config", vmid],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            check=False,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return cfg.stdout if cfg.returncode == 0 and (cfg.stdout or "").strip() else ""
+
+
+def _running_candidates(
+    vms: dict[str, list[str]], two_node: bool, compute_host: str
+) -> dict[str, list[str]]:
+    """Return the entries of *vms* whose VM reports ``status: running``."""
+    running: dict[str, list[str]] = {}
+    for vmid, disks in vms.items():
+        status = _vm_status(vmid, two_node, compute_host)
+        if status is not None and "status: running" in status:
+            running[vmid] = disks
+    return running
+
+
+def _confirm_running_vms(candidates: dict[str, list[str]], two_node: bool) -> dict[str, list[str]]:
+    """Keep the disks each running VM really uses, dropping the rest.
+
+    A running VM is matched to disks by what serves them, never by name: in
+    two-node mode the volume must be a LIO backstore (the compute host mounts
+    it over iSCSI); in single-node mode ``qm config`` must reference it. When
+    neither can be read, the VM is kept for every disk, so a real holder is
+    never missed.
+    """
+    if not candidates:
+        return {}
+    if two_node:
+        backstores = _collect_lio_backstores()
+        confirmed: dict[str, list[str]] = {}
+        for vmid, disks in candidates.items():
+            matched = [d for d in disks if f"/dev/zvol/{d}" in backstores] if backstores else disks
+            if matched:
+                confirmed[vmid] = matched
+        return confirmed
+
+    zfspool_map = _load_pve_zfspool_map()
+    running: dict[str, list[str]] = {}
+    for vmid, disks in candidates.items():
+        config_text = _vm_config(vmid)
+        if config_text:
+            matched = [
+                d for d in disks if _vm_config_references_dataset(config_text, d, zfspool_map)
+            ]
+        else:
+            matched = disks
+        if matched:
+            running[vmid] = matched
+    return running
+
+
+def running_vm_using_volume(volume: str) -> str | None:
+    """Return the ID of the VM running on *volume*, or None.
+
+    The same evidence as :func:`_running_vms_on_pool`, for one volume: the
+    volume's ``vm-<id>-disk-<n>`` name gives the VM, ``qm status`` says
+    whether it runs, and the VM's own attachment confirms it really uses this
+    dataset. A volume that is not named like a VM disk is never reported.
+    """
+    vms = vmids_from_zvols([volume])
+    if not vms:
+        return None
+    two_node, compute_host = _vm_running_check_mode()
+    running = _confirm_running_vms(_running_candidates(vms, two_node, compute_host), two_node)
+    return next(iter(running), None)
+
+
 def _running_vms_on_pool(repository, source_pool: str) -> dict[str, list[str]]:
     """Return ``{vmid: zvols}`` for VMs running on *source_pool*'s zvols.
 
@@ -1961,85 +2088,9 @@ def _running_vms_on_pool(repository, source_pool: str) -> dict[str, list[str]]:
     except Exception as exc:  # pragma: no cover - defensive
         log_msg(f"WARN: Could not list zvols of pool '{source_pool}': {exc}")
         return {}
-    two_node = False
-    compute_host = ""
-    try:
-        two_node = node_config.is_two_node()
-        compute_host = node_config.load_node_config().get("compute_host") or ""
-    except Exception as exc:  # pragma: no cover - defensive
-        log_msg(f"WARN: Could not read the node configuration: {exc}")
-    running_candidates: dict[str, list[str]] = {}
-    for vmid, disks in vmids_from_zvols(zvols).items():
-        try:
-            if two_node:
-                if not compute_host:
-                    log_msg(
-                        f"WARN: No compute host configured; skipping the "
-                        f"running check for VM {vmid}"
-                    )
-                    continue
-                argv = [
-                    "ssh",
-                    "-o",
-                    "ConnectTimeout=5",
-                    "-o",
-                    "BatchMode=yes",
-                    f"root@{compute_host}",
-                    "qm",
-                    "status",
-                    vmid,
-                ]
-            else:
-                argv = ["qm", "status", vmid]
-            result = subprocess.run(
-                argv, capture_output=True, text=True, errors="replace", check=False, timeout=30
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            log_msg(f"WARN: Could not check the status of VM {vmid}: {exc}")
-            continue
-        if "status: running" in (result.stdout or ""):
-            running_candidates[vmid] = disks
-
-    if not running_candidates:
-        return {}
-
-    running: dict[str, list[str]] = {}
-    if two_node:
-        backstores = _collect_lio_backstores()
-        for vmid, disks in running_candidates.items():
-            if backstores:
-                matched = [d for d in disks if f"/dev/zvol/{d}" in backstores]
-            else:
-                matched = disks
-            if matched:
-                running[vmid] = matched
-        return running
-
-    zfspool_map = _load_pve_zfspool_map()
-    for vmid, disks in running_candidates.items():
-        config_text = ""
-        try:
-            cfg = subprocess.run(
-                ["qm", "config", vmid],
-                capture_output=True,
-                text=True,
-                errors="replace",
-                check=False,
-                timeout=30,
-            )
-            if cfg.returncode == 0 and (cfg.stdout or "").strip():
-                config_text = cfg.stdout
-        except (OSError, subprocess.SubprocessError):
-            config_text = ""
-        if config_text:
-            matched = [
-                d for d in disks if _vm_config_references_dataset(config_text, d, zfspool_map)
-            ]
-        else:
-            matched = disks
-        if matched:
-            running[vmid] = matched
-    return running
+    two_node, compute_host = _vm_running_check_mode()
+    candidates = _running_candidates(vmids_from_zvols(zvols), two_node, compute_host)
+    return _confirm_running_vms(candidates, two_node)
 
 
 # ---------------------------------------------------------------------------
@@ -2110,26 +2161,34 @@ def _log_holds_file_preservation(source_pool: str, holds_file: str) -> None:
     )
 
 
-def _pending_migrations(app, state: _MigrateState) -> list[InterruptedMigration]:
-    """Return the migrations of the source pool that did not finish.
+def pending_migrations_for(
+    repository, pool: str, pools: list[str], holding_pools: list[str]
+) -> list[InterruptedMigration]:
+    """Return the migrations of source *pool* that did not finish.
 
-    A leftover copy or state file on any managed pool counts; the datasets
-    concerned are held back from the Datasets scope until the migration is
-    finished, discarded, or rolled back.
+    A leftover copy or state file on any pool of *pools* or *holding_pools*
+    counts; the datasets concerned are held back from the Datasets scope
+    until the migration is finished, discarded, or rolled back.
     """
-    repository = app.ctx.zfs_repository
     dataset_names = sorted(
         name
-        for name in pool_dataset_names(repository, state.pool_name)
-        if name != state.pool_name and not is_transient_copy_name(name)
+        for name in pool_dataset_names(repository, pool)
+        if name != pool and not is_transient_copy_name(name)
     )
     if not dataset_names:
         return []
     existing: set[str] = set()
-    pools = sorted(set(state.pools) | set(state.holding_pools))
-    for pool_name in pools:
+    pool_names = sorted(set(pools) | set(holding_pools))
+    for pool_name in pool_names:
         existing |= pool_dataset_names(repository, pool_name)
-    return find_interrupted_migrations(state.pool_name, dataset_names, existing, pools)
+    return find_interrupted_migrations(pool, dataset_names, existing, pool_names)
+
+
+def _pending_migrations(app, state: _MigrateState) -> list[InterruptedMigration]:
+    """Return the migrations of the dialog's source pool that did not finish."""
+    return pending_migrations_for(
+        app.ctx.zfs_repository, state.pool_name, state.pools, state.holding_pools
+    )
 
 
 def on_datasets_migrate(app) -> None:

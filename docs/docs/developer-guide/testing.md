@@ -100,6 +100,35 @@ state — its adjustment fits its page — instead of a pixel count predicted
 from the font height. The `_settle` helper in
 `disks_dialogs_realized_check.py` shows the pattern.
 
+### Full runs take the machine-wide run lock
+
+A run that names no suite takes a machine-wide run lock before anything
+starts. The lock lets one full run at a time use the dev host. It covers
+the default run and `--list`/`--count`, which execute the bash suites.
+The parallel repo lanes share the machine's cores and memory. Started
+together, two full runs would each take the whole budget and can exhaust
+memory and swap.
+
+- A second full run waits for the active one and prints heartbeats. Its
+  waiting lines name the lane, pid and start time of the holder. The run
+  starts the moment the lock frees.
+- The lock lasts exactly as long as the harness process. An interrupt, a
+  crash or a reboot releases it at once, so nothing needs cleaning up.
+- A run that names suites takes no lock. Iterating on one suite is never
+  blocked by another lane's full run.
+- The lock is separate from the itf run lock. A journey is light on the
+  dev host, so neither waits for the other.
+
+| Knob | Meaning | Default |
+| --- | --- | --- |
+| `ZFSUTILITIES_RUN_LOCK` | Lock file | `/tmp/zfsutilities-run-tests.lock` |
+| `ZFSUTILITIES_RUNLOCK_WAIT` | Seconds to wait for the active run; `0` refuses at once | `3600` |
+| `ZFSUTILITIES_RUNLOCK_HEARTBEAT` | Seconds between heartbeat lines | `30` |
+
+A refusal is not a test failure: the harness exits 2 and no test runs. A
+direct `python3 -m pytest tests/python -n N` call bypasses the harness
+and takes no lock, so start full runs through `tests/run-tests`.
+
 ### Parallel bash runs and per-suite timing
 
 Bash suites run in parallel by default (`--jobs N`; default `nproc - 1`, min 2,
@@ -354,7 +383,7 @@ scheduled nightly job runs `tests/run-tests --with-soak`.
 | `test-rsync-paced-rsh` | `lib/rsync-paced-rsh`, rsync's remote shell with the pacer spliced into both directions: usage errors and a missing pacer exit 2 before any byte moves, the transport's exit status becomes the helper's own, rsync reports a failing remote shell as rc 255, the local transport lands byte-identical copies (including a destination with spaces and parentheses, which a bare exec would miss), a few bytes at `1K` finish at once, a paced copy takes at least as long as its cap allows, and no pacer process outlives the rsync that started it; transfer checks drive the real rsync through the helper's local transport and skip when rsync is absent |
 | `test-rescan-storage` | `rescan-storage` low-device-count warning against the optional `EXPECTED_ISCSI_DEVICES` minimum (set/empty/non-numeric/zero) |
 | `test-restart-iscsi-services` | VM running-state detection before iSCSI target restart and main() helper invocation |
-| `test-run-tests-preflight` | Harness self-test: run-tests environment preflight, manifest requirement skips, soak-suite gating, and the pytest exit-5 rule |
+| `test-run-tests-preflight` | Harness self-test: run-tests environment preflight, manifest requirement skips, soak-suite gating, the pytest exit-5 rule, and the full-run lock (a free lock taken, a refusal that names the holder, the wait bound, a wait that ends in a start, the lock released although a suite left a child behind, named runs unfenced) |
 | `test-sever-vm-clone` | `sever-vm-clone` severance cycle on a file-backed mock ZFS: argument/qm guards, two-phase cutover with pre/post GUID verifies, origin gates (phase 1 refuses a staged copy that is still a clone with nothing destroyed; post-swap backstop fails a still-clone swap), phase-1 engine failure (the parent reaches its rc handler: resume guidance prints, nothing destructive ran, no scratch results file leaks), children-first snapshot sweep (the mock `zfs destroy` refuses datasets with child snapshots), holds lifecycle, name-preserving swap, `--continue` recovery from each crash phase, `--rollback` (impossible after origin destroy), holding-pool mode with space-feasibility gates, two-node storage-entry delegation; the mock `zfs send` enforces argv fidelity (no `-i`/`-I`/`-t` inside option clusters) |
 | `test-safe-iscsi-save` | Degraded-config guard for iSCSI saveconfig and encrypted-backstore boot-config stripping |
 | `test-setup-iscsi-targets` | `setup-iscsi-targets` initial target setup plus the post-restore detection signature (evidence printed) and the reconcile offer — declined leaves the system untouched, accepted runs the reconcile; a fresh install still detects clean |
@@ -374,7 +403,7 @@ started test ends without a verdict (abandoned mid-test, also as the last test);
 | `test-upgrade-zfsutilities` | `upgrade-zfsutilities` end-to-end against a file:// fake GitHub (release tarballs, latest.json) with transport-only ssh/rsync shims that re-execute the real piped library against per-host fake version bases: up-to-date/no-op paths, both consent declines, happy paths clean and with local changes (modification listing, unified diffs, per-host salvage, combined diff), manifest baseline and tarball fallback, untagged no-diff and unverifiable-host consent flow, ssh-failure abort, multi-host deploy groups, and modern node.conf target enumeration with no deploy.conf; switch-version is asserted never executed |
 | `test-validate-guestfs-probe` | `share/dev/validate-guestfs-probe.sh` execution harness: the `--self-check` probe chain (scripted qm runner, no host/root/zfs) passes against the repository python tree — fencing the validator against drift in the `alignment_guestfs` probe internals it consumes — plus `-h` usage (including the live-verdict wording: non-zero exit with reasons when any source comes back empty) and the non-root refusal of a bare run; the root+zfs live path itself is fenced end to end by the itf j06-guest-probe-validator journey |
 | `test-vm-disk-two-node-gate` | Structural checks on the Proxmox (`qm`) gate of the vm-disk family: two-node storage-role exemption, `qm` still demanded elsewhere, `my_host` assigned once before the gate, storage delegation present |
-| `test-zfs-diagnose-busy` | Diagnostic output from `zfs-diagnose-busy` — busy dataset causes |
+| `test-zfs-diagnose-busy` | Diagnostic output from `zfs-diagnose-busy` — busy dataset causes (including a loop device on a volume or its snapshot) and the interactive remedy ladder (including loop-device unmount and detach) |
 | `test-zfs-send-receive-dryrun` | Dry-run logging, space checks, resume-token helpers (including non-existent destination), clone messages, the pacer stage in headless rate-
 limited mode, full-copy lock hand-off, two-step and single-stream full transfers chosen by `dointermediates`, pool-root full-copy fallback; the rollback and resume-token gates
 are wired to `stdin_is_interactive` (no bare terminal test) |
@@ -650,7 +679,13 @@ warnings and Repair Mount Order button for unreachable mounts and unmounted pare
 otherwise, the header tooltip) |
 | `test_dataset_actions` | Datasets tab actions (mount/unmount/destroy/holds) driven through BackupRunner; refused mounts surface in one warning dialog naming the blocking lock
 holders (already-mounted stale rows refresh instead); the mount-order repair engine (plan, unmount order, verification, a hidden orphan beside a reachable sibling); Mount
-refused over children already mounted beneath a dataset, with the check repeated once the locks are held |
+refused over children already mounted beneath a dataset, with the check repeated once the locks are held; volume and volume-snapshot loop
+mounts (snapshot-device exposure before the attach, the kernel review at detach, read-only mount options per filesystem, kernel-explained mount
+refusals, the running-VM refusal that offers a snapshot, the delete and rollback gates) |
+| `test_mount_diagnostics` | `mount_diagnostics.py` — read-only mount options per filesystem, the signatures that are not a filesystem, kernel-message families, the
+explanation of a refused mount, and the kernel-error review of a loop device's attach (time window, partitions, cleanup lines kept apart) |
+| `test_zvol_snapshot_devices` | `zvol_snapshot_devices.py` — the exposure record (round trip, malformed and unwritable file), record-before-set on expose, restore by
+value or by inherit on release, release held while a snapshot is attached, and the reconcile after a GUI crash |
 | `test_datasets_banner_realized` | Realized-window check for the Datasets page mount-order warning banner: spawns `datasets_banner_realized_check.py`, which builds the real
 Datasets page in a realized window (a private Xvfb, never the ambient display) and asserts the banner contract — hidden when the mount state is clean, visible with the affected
 count and the Dashboard pointer, for unreachable mounts and for unmounted parents alike; runs as a child process so real-GTK bindings cannot poison the mock-bound module caches
@@ -663,8 +698,9 @@ and a re-render that leaves no occurrence (`0 matches`, nothing tagged); and the
 text carries no occurrence — the case the forced resync exists for; runs as a child process so real-GTK bindings cannot poison the mock-bound module caches |
 | `test_datasets_page` | Datasets tab UI, dataset tree, and mounted-state refresh; Mount-button sensitivity fenced by local dataset locks (tooltip precedence behind
 canmount=off); the top level lists managed pools only; the mount-order banner wording for each combination of finding kinds, singular and plural; the Migrate action's
-sensitivity (one eligible dataset enables it, a snapshot alone does not) |
-| `test_datasets_tree` | Lazy dataset-tree loading in `gui_helpers` |
+sensitivity (one eligible dataset enables it, a snapshot alone does not); Mount/Unmount/Browse sensitivity and mounted-state refresh for volume
+snapshots; the one-time release of snapshot devices an earlier GUI session left exposed |
+| `test_datasets_tree` | Lazy dataset-tree loading in `gui_helpers`, including a volume row matched to its loop device by device id, the loop partitions of a mounted volume snapshot, and their selection items |
 | `test_dependency_graph` | `share/dev/dependency-graph-snapshot.py` (listing parsing and its refusals, package URL mapping per prerequisite kind, duplicate collapse, the single-node and two-node manifests, run identity from the workflow environment, the command line); repository fences — the checker's real listing equals the expected installer inventory and builds the expected package sets, `requirements-dev.txt` names exactly the expected pip packages with plain resolvable lines, `share/dev/install-test-deps.sh` installs pip packages only through the manifest, `mkdocs` stays below 2 (manifest pin, checker listing, Dependabot `ignore` rule), and the submission workflow and `dependabot.yml` match their contracts |
 | `test_diagnose_zfs_repository` | `diagnose_zfs_repository.py` — diagnostic main() output for pools, datasets, snapshots, and error paths |
 | `test_disk_actions` | `disk_actions.py` — Disks tab SMART-details action and selected-disk path resolution (name/by-id fallback) |
@@ -673,7 +709,7 @@ sensitivity (one eligible dataset enables it, a snapshot alone does not) |
 | `test_disk_wipe` | `disk_wipe.py` — wipe helpers (typed-confirmation target, wipe-block reasons for pool members and their partitions, importable-pool and on-disk-partition warnings, wipe-command construction, the wipe dialog and its disclosures) and the handler flow in `disk_actions` |
 | `test_disks_dialogs_realized` | Realized-window checks for the Disks-page dialogs and panes: spawns `disks_dialogs_realized_check.py`, which builds the real disk picker shared by the pool-growth dialogs inside a realized `create_scrolled_dialog` window (a private Xvfb, never the ambient display) with a short 6-disk inventory and an overflowing 30-disk one — asserting the picker hugs its rows below the 20-row cap, scrolls inside beyond it, and the dialog window carries the overflow; the real Migrate Pool dialog resized short keeps its picker at natural height and scrolls instead of squeezing it; and the real Disks page's three panes END-ellipsize every renderer, carry the cell-tooltip window, arm every full-width header button with the heading tooltip, and stack the sections Enclosures first, above the Disk Inventory and the Pool Topology; runs as a child process so real-GTK bindings cannot poison the mock-bound module caches, and the suite asserts the check names a private display |
 | `test_disks_page` | Disks tab UI, including the Enclosures-first section order, topology-selection highlighting in the inventory, and the managed-pool Pools-cell scope (the wipe fence keeps full membership on both sides); the Enclosures table's in-place editing — Name and Max I/O Rate cells editable on the storage host and read-only on a compute host, the editor loaded with the saved value, a commit saving a changed value (written into the cell in place, the page refresh queued from an idle), an unchanged or refused value saving nothing (the refusal raising the standard error dialog), and the table rebuild deferring while an edit is open, then restoring selection and keyboard cursor |
-| `test_profile_dialogs` | Apply Profile picker treeview/dialog/execution, Rewrite Data gating (including a dataset left unmounted while its children are mounted) plus its truthful completion summary (results-file capture/count plumbing, the rc=0 matrix — files-rewritten count, rewrote-nothing, summary-unavailable/incomplete, datasets missing a summary — and results/capture cleanup), the generated rewrite script really executed against a stub `zfs` (count, no-op, rc propagation, mount/unmount, the mount guard over children already mounted beneath the dataset), workload profile manager/editor (driven from the Datasets page); Add/Recall schedule-profile dialogs and duplicate-name overwrite handling |
+| `test_profile_dialogs` | Apply Profile picker treeview/dialog/execution, Rewrite Data gating (including the causes that keep `zfs rewrite` from running, the fallback to the Migrate hand-off, and the refusal of a mixed selection, plus a dataset left unmounted while its children are mounted) plus its truthful completion summary (results-file capture/count plumbing, the rc=0 matrix — files-rewritten count, rewrote-nothing, summary-unavailable/incomplete, datasets missing a summary — and results/capture cleanup), the generated rewrite script really executed against a stub `zfs` (count, no-op, rc propagation, mount/unmount, the mount guard over children already mounted beneath the dataset), workload profile manager/editor (driven from the Datasets page); Add/Recall schedule-profile dialogs and duplicate-name overwrite handling |
 | `test_disks_page_growth_buttons` | Disks tab pool-growth button sensitivity gating (Add Data Vdev, Expand Vdev, Replace, Detach, Add Infra Vdev, Migrate Pool): compute-host, runner-busy, tooltip precedence; Detach's mirror-vdev selection gate (enabled for a mirror member/group or no selection, disabled otherwise) |
 | `test_docs_integrity` | MkDocs nav consistency, orphan-file detection, internal link resolution, anchor existence, hook importability; AGENTS.md repo-relative path and `Branch:` reference validation; repository-root litter detection (untracked, non-ignored entries directly under the root) |
 | `test_docs_viewer` | Standalone documentation viewer launcher |
@@ -729,7 +765,7 @@ the `lock-` scenarios: a Run Now step at a dataset lock conflict, answered and u
 | `test_pool_growth` | `pool_growth.py` — attach/replace/detach classification, replace-pair and infra-vdev validation, scrub-block check |
 | `test_pool_growth_dialogs` | `pool_growth_dialogs.py` — Add Vdev/Attach/Replace/Detach/Infra-Vdev pure helpers, handler guards, and dialog flows (managed-pool pickers, non-expanding dialog tables) |
 | `test_pool_migrate` | `pool_migrate.py` — migration snapshot/temp-pool naming, cutover snapshot naming, zvol-to-VMID mapping, step planning (incl. cutover catch-up placement), capacity checks, tree verification, migration argv builders |
-| `test_pool_migrate_dialogs` | `pool_migrate_dialogs.py` — Migrate Pool dialog problems/warnings/plan, origin-derived new-pool settings (Match origin pool defaults, blocksize, infra-vdev warning), scrub-block gate, handler guards (managed sources/holding pools), two-phase copy/cutover execution (incl. cutover catch-up steps, cutover-time layout abort, and the running-VM gate), iSCSI repair chaining; the two-scope Migrate entry (a dataset selection opens the Datasets scope without the scrub gate and never reads the Disks-page selector, the pool scope still refuses a root-pool selector, an interrupted migration is offered recovery first) |
+| `test_pool_migrate_dialogs` | `pool_migrate_dialogs.py` — Migrate Pool dialog problems/warnings/plan, origin-derived new-pool settings (Match origin pool defaults, blocksize, infra-vdev warning), scrub-block gate, handler guards (managed sources/holding pools), two-phase copy/cutover execution (incl. cutover catch-up steps, cutover-time layout abort, and the running-VM gate), iSCSI repair chaining; the two-scope Migrate entry (a dataset selection opens the Datasets scope without the scrub gate and never reads the Disks-page selector, the pool scope still refuses a root-pool selector, an interrupted migration is offered recovery first); the single-volume running-VM check behind the Datasets page's live-disk refusal |
 | `test_dataset_migrate` | `dataset_migrate.py` — names per route, the method decision, planning (children, unknown datasets, space per route), and interrupted-migration detection: Finish only from a verified copy, Roll back only with a kept copy, each phase's plain-language line; the space law per route (the largest copy, the sum with keep, ten percent headroom, an unknown free space blocks nothing) and a run with nothing to change refused |
 | `test_dataset_migrate_dialogs` | `dataset_migrate_dialogs.py` — the scope's list and review with the typed-pool gate, the change handlers, the swap gate and the recovery dialog (buttons follow what is possible), the engine argv per action, the execution chain (properties, build, gate, swap), recovery runs, and the Datasets-page entry refusals; a cancel ends the chain, and the dataset properties come from one batched read with a per-dataset fallback |
 | `test_pool_profiles` | `pool_profiles.py` — schema constants, profile property filtering and canonical `-o`/`-O` ordering, blocksize resolution/labels/below-recommendation, profile validation, origin pseudo-profile derivation, infra-vdev classification |
@@ -756,6 +792,7 @@ lines), and a GUI lost while a quiet step ends; the lock caller every step envir
 | `test_restore_runner` | Restore destination computation and zfs-send-receive parameter mapping, including both restore parts requesting intermediate snapshots |
 | `test_retention_actions` | Retention tab action handlers, including the managed prune-pool defense-in-depth skip |
 | `test_retention_page` | Retention Policies tab UI, the managed prune list (live health per row), and the managed save gate; a policy with Min Age set on a Retain Count of 0 raises no warning (the engine honors Min Age for that bucket) |
+| `test_rewrite_handoff` | `rewrite_handoff.py` — the route list (the pool first, then each holding pool; only the routes with room; every problem when none has; a parent reported once), the confirm dialog (Cancel is the default, the route picker only for several routes, the typed pool name enables Continue), and the hand-off's refusals (several pools, a pool root, the root-filesystem pool, an unmanaged pool, no route), recovery of a selected dataset's unfinished migration, and the request handed to the Migrate executor with every preset option |
 | `test_rsync_paced_rsh_real` | Real-rsync checks of the paced transport `lib/rsync-paced-rsh` (real helper, real pacer, no mocks; skips when rsync is absent): a few bytes at `1K` finish at once (a pacer that waited for a full chunk would stall the protocol handshake), a paced copy meets an elapsed lower bound and stays byte-identical, nothing outlives the rsync that started it, the command `build_rsync_command` builds runs end to end, and the remote-to-remote shape still sees its `--bwlimit` forwarded on the server command line; a pull whose receiving rsync is stopped mid-file resumes intact (rsync hands its remote shell a non-blocking stdout, so the pacer must wait out the full socket, not die); nothing touches the network or anything outside a temporary directory — the real ssh leg is the ITF journey `j26-paced-pull-live-source` |
 | `test_runner_factory` | Runner factory wiring for page runners |
 | `test_runner_shim` | `runner.py` deprecation shim — legacy argument translation to pytest and deprecation notice |
@@ -779,7 +816,8 @@ manager, survival across a same-PID conversion, `list_active_locks`, refusal det
 | `test_zfs_repository` | `zfs_repository.py` — ZFS/zpool subprocess isolation, importable-pool config parsing, zvol listing, `zpool create` (incl. RAID10 mirror pairs) and
 pool-growth/migration command building (incl. incremental `from_snap`) and execution, the mount-order detectors (unreachable mounts, unmounted parents) with the destination
 mount-chain gate, including its message for a dataset whose `canmount` cannot be read; `pool_covering_path` (deepest mounted dataset wins, a root-mounted pool covers every
-path, an unmounted or off-ZFS path names no pool), `list_export_dataset_props`, and `get_properties_recursive` |
+path, an unmounted or off-ZFS path names no pool), `list_export_dataset_props`, and `get_properties_recursive`; property source and inherit,
+device wait, kernel-message reading (its option list run past the installed `journalctl`), a dataset's newest snapshot, and the loop listing matched by device id |
 | `test_zfsinfo` | Pool/dataset/snapshot info gathering with mocked `subprocess` |
 | `test_zfsutilities_gui` | Main GUI window behavior, dashboard/scrub/pools/disks timer lifecycle, the Performance sampling timer's lifetime arming (never stopped on page changes; re-armed on interval change; removed at destroy; the tick samples on every page; switching to Performance refreshes once), log-font handler dispatch, and the info-panel search resync after a re-render (with its empty-query guard) |
 
@@ -1187,7 +1225,9 @@ for `Window` subclasses to instantiate without a display.
 (the full serial layer peaks under 1 GB). `tests/run-tests` caps the worker
 count by `MemAvailable` (banner line `pytest-workers=N`; override with
 `ZFSUTILITIES_PYTEST_JOBS=N`) so a full run cannot crowd a desktop browser
-into an OOM kill. If a run dies to the OOM killer anyway, check for leftover
+into an OOM kill. The count is taken after the
+[run lock](#full-runs-take-the-machine-wide-run-lock), once the previous
+full run has released its memory. If a run dies to the OOM killer anyway, check for leftover
 trees first: interrupting the harness terminates its pytest tree, but runs
 started directly with `pytest -n` leave nothing to clean up either — an
 `execnet` worker exits when its controller dies.

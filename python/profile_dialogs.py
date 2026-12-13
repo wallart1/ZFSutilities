@@ -350,7 +350,84 @@ def _rewrite_covers_children(dataset, mountpoint, repo):
     return True
 
 
-def on_rewrite_data(app, datasets, refresh=None):
+# Why `zfs rewrite` cannot run on a dataset (the values of rewrite_blockers).
+BLOCK_VOLUME = "volume"
+BLOCK_VERSION = "version"
+BLOCK_FEATURE = "feature"
+
+
+def rewrite_blockers(app, datasets):
+    """Return ``{dataset name: BLOCK_*}`` for the datasets `zfs rewrite` cannot act on.
+
+    A volume has no files to rewrite; an OpenZFS older than 2.3.4 has no
+    ``zfs rewrite``; and a pool without the ``physical_rewrite`` feature
+    refuses the physical (``-P``) form the action runs. The pool feature is
+    read once per pool, and only when the version is recent enough for it
+    to matter. An empty result means every dataset can be rewritten in place.
+    """
+    caps = app.ctx.zfs_caps
+    version_ok = caps.supports("zfs_rewrite")
+    feature_by_pool = {}
+    blockers = {}
+    for ds in datasets:
+        name = ds["name"]
+        if ds["type"] != "filesystem":
+            blockers[name] = BLOCK_VOLUME
+        elif not version_ok:
+            blockers[name] = BLOCK_VERSION
+        else:
+            pool = name.split("/", 1)[0]
+            if pool not in feature_by_pool:
+                feature_by_pool[pool] = caps.supports_pool_feature(pool, "physical_rewrite")
+            if not feature_by_pool[pool]:
+                blockers[name] = BLOCK_FEATURE
+    return blockers
+
+
+def rewrite_blocker_reasons(app, blockers):
+    """Return plain-language reasons, one per distinct cause in *blockers*."""
+    reasons = []
+    volumes = [name for name, kind in blockers.items() if kind == BLOCK_VOLUME]
+    if volumes:
+        reasons.append(
+            f"a volume's block device has no files for zfs rewrite to act on ({', '.join(volumes)})"
+        )
+    if BLOCK_VERSION in blockers.values():
+        reasons.append(f"zfs rewrite {app.ctx.zfs_caps.requires('zfs_rewrite')}")
+    feature_pools = sorted(
+        {name.split("/", 1)[0] for name, kind in blockers.items() if kind == BLOCK_FEATURE}
+    )
+    for pool in feature_pools:
+        reasons.append(
+            f"pool {pool} lacks the physical_rewrite feature "
+            f"(zpool set feature@physical_rewrite=enabled {pool})"
+        )
+    return reasons
+
+
+def _log_rewrite_refusal(app, blockers):
+    """Log the WARN for the first cause in *blockers* (no fallback available)."""
+    kinds = set(blockers.values())
+    if BLOCK_VOLUME in kinds:
+        volumes = [name for name, kind in blockers.items() if kind == BLOCK_VOLUME]
+        log_msg(
+            "WARN: Rewrite Data supports filesystem datasets only; "
+            "zfs rewrite cannot act on a volume's block device "
+            f"({', '.join(volumes)})"
+        )
+    elif BLOCK_VERSION in kinds:
+        log_msg(f"WARN: Rewrite Data {app.ctx.zfs_caps.requires('zfs_rewrite')}")
+    else:
+        pool = next(
+            name.split("/", 1)[0] for name, kind in blockers.items() if kind == BLOCK_FEATURE
+        )
+        log_msg(
+            f"WARN: Rewrite Data requires the physical_rewrite pool feature on {pool} "
+            f"(zpool set feature@physical_rewrite=enabled {pool})"
+        )
+
+
+def on_rewrite_data(app, datasets, refresh=None, fallback=None):
     """Rewrite data on *datasets* (all filesystems) using ``zfs rewrite -P``.
 
     Requires at least one filesystem dataset, OpenZFS 2.3.4+ (per
@@ -360,6 +437,13 @@ def on_rewrite_data(app, datasets, refresh=None):
     afterwards. Acquires one write lock per dataset (refusing with a
     holder-naming WARN on conflict), runs one BashStep per
     dataset sequentially, and invokes *refresh* on completion.
+
+    When ``zfs rewrite`` cannot act on every selected dataset (see
+    ``rewrite_blockers``) and *fallback* is given, ``fallback(datasets,
+    reasons)`` takes over with the plain-language *reasons* — the caller
+    offers the Migrate copy-and-swap instead. A selection where only some
+    datasets are blocked is refused: it names them so they can be run on
+    their own. Without *fallback* the first cause is logged as a WARN.
     """
     if node_config.is_two_node() and not node_config.is_storage_host():
         log_msg("WARN: Rewrite Data is available only on the storage host")
@@ -368,17 +452,19 @@ def on_rewrite_data(app, datasets, refresh=None):
         log_msg("WARN: Select at least one dataset to rewrite data")
         return
 
-    non_filesystems = [ds["name"] for ds in datasets if ds["type"] != "filesystem"]
-    if non_filesystems:
-        log_msg(
-            "WARN: Rewrite Data supports filesystem datasets only; "
-            "zfs rewrite cannot act on a volume's block device "
-            f"({', '.join(non_filesystems)})"
-        )
-        return
-
-    if not app.ctx.zfs_caps.supports("zfs_rewrite"):
-        log_msg(f"WARN: Rewrite Data {app.ctx.zfs_caps.requires('zfs_rewrite')}")
+    blockers = rewrite_blockers(app, datasets)
+    if blockers:
+        if fallback is None:
+            _log_rewrite_refusal(app, blockers)
+            return
+        if len(blockers) < len(datasets):
+            log_msg(
+                f"WARN: Rewrite Data: zfs rewrite cannot act on {', '.join(blockers)} while the "
+                "other selected datasets can use it; run them separately — "
+                + "; ".join(rewrite_blocker_reasons(app, blockers))
+            )
+            return
+        fallback(datasets, rewrite_blocker_reasons(app, blockers))
         return
 
     runner = new_dataset_action_runner(app)
@@ -404,19 +490,6 @@ def on_rewrite_data(app, datasets, refresh=None):
         if _rewrite_covers_children(ds_name, mountpoint, repo):
             return
         mountpoints[ds_name] = mountpoint
-
-    pools = []
-    for ds in datasets:
-        pool = ds["name"].split("/", 1)[0]
-        if pool not in pools:
-            pools.append(pool)
-    for pool in pools:
-        if not app.ctx.zfs_caps.supports_pool_feature(pool, "physical_rewrite"):
-            log_msg(
-                f"WARN: Rewrite Data requires the physical_rewrite pool feature on {pool} "
-                f"(zpool set feature@physical_rewrite=enabled {pool})"
-            )
-            return
 
     if len(datasets) == 1:
         dialog_text = f"Rewrite data on {datasets[0]['name']}?"

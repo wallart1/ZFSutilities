@@ -295,6 +295,12 @@ class TestOffsitePageFrames(unittest.TestCase):
             expander.set_label.assert_not_called()
             expander.set_label_widget.assert_called_once()
 
+    def test_autoproceed_is_a_y_n_variable_defaulting_to_y(self):
+        op = _import_offsite_page()
+        self.assertIn("autoproceed", op.OFFSITE_VARIABLES)
+        self.assertIn("autoproceed", op.OFFSITE_YN_VARIABLES)
+        self.assertEqual(op.OFFSITE_DEFAULTS["variables"]["autoproceed"], "Y")
+
     @patch("offsite_page._do_generate_snap")
     @patch("offsite_page.do_detect_offsite_pool")
     def test_var_rows_carry_tooltips(self, _mock_detect, _mock_gen):

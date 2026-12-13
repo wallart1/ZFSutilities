@@ -2,12 +2,14 @@
 
 import os
 import re
+import shutil
 import unittest
 from unittest.mock import patch
 
 import cron_manager
 from config_core import get_paths_config
 from logrotate_manager import build_logrotate_content
+from paths import get_log_dir
 from profile_manager import list_profiles, save_profile
 from test_support import capture_logs, temp_config_dir
 
@@ -558,10 +560,11 @@ class TestConvergeSchedulerFiles(unittest.TestCase):
 
     def test_missing_files_not_created_without_active_profiles(self):
         # A host with no scheduled profiles but the daily settings backup
-        # on (the default) gains the cron drop-in for that line alone — the
-        # logrotate drop-in still needs an active profile.
+        # on (the default) gains the cron drop-in for that line alone; the
+        # logrotate drop-in is not created when the log directory is absent.
         with temp_config_dir():
             paths_cfg = get_paths_config({}, persist=False)
+            shutil.rmtree(get_log_dir())
             with patch.object(cron_manager, "find_script", return_value="/backup-settings"):
                 actions = cron_manager.converge_scheduler_files({})
             self.assertEqual(actions, [("cron", "rewritten")])
@@ -574,9 +577,10 @@ class TestConvergeSchedulerFiles(unittest.TestCase):
 
     def test_no_drop_ins_when_daily_backup_disabled(self):
         # A host that opted out of the daily settings backup and has no
-        # scheduled profiles gains no drop-ins at all.
+        # scheduled profiles, and no log directory, gains no drop-ins at all.
         with temp_config_dir():
             paths_cfg = get_paths_config({}, persist=False)
+            shutil.rmtree(get_log_dir())
             actions = cron_manager.converge_scheduler_files({"settings_backup": {"daily": False}})
             self.assertEqual(actions, [])
             self.assertFalse(os.path.exists(cron_manager.CRON_FILE))
@@ -592,10 +596,23 @@ class TestConvergeSchedulerFiles(unittest.TestCase):
                 }
             )
             paths_cfg = get_paths_config({}, persist=False)
+            shutil.rmtree(get_log_dir())
             actions = cron_manager.converge_scheduler_files({"settings_backup": {"daily": False}})
             self.assertEqual(actions, [])
             self.assertFalse(os.path.exists(cron_manager.CRON_FILE))
             self.assertFalse(os.path.exists(paths_cfg["logrotate_file"]))
+
+    def test_logrotate_created_without_profiles_when_log_dir_exists(self):
+        # A command-line-only host (no scheduled profile, no cron drop-in)
+        # still rotates the logs it writes.
+        with temp_config_dir():
+            paths_cfg = get_paths_config({}, persist=False)
+            self.assertTrue(os.path.isdir(get_log_dir()))
+            actions = cron_manager.converge_scheduler_files({"settings_backup": {"daily": False}})
+            self.assertEqual(actions, [("logrotate", "rewritten")])
+            self.assertFalse(os.path.exists(cron_manager.CRON_FILE))
+            with open(paths_cfg["logrotate_file"]) as f:
+                self.assertEqual(f.read(), build_logrotate_content(paths_cfg))
 
     def test_unreadable_drop_in_is_skipped_not_clobbered(self):
         # A cron drop-in that cannot be read (here: a directory in its

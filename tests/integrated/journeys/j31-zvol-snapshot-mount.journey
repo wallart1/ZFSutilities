@@ -1,0 +1,614 @@
+#!/usr/bin/env bash
+# j31-zvol-snapshot-mount.journey — the Datasets page's volume and
+# volume-snapshot mounts through the product's own code, on real pools as
+# real root.
+#
+# The page attaches a zvol — or, for a point-in-time copy, one of its
+# snapshots — to a read-only loop device and mounts the partitions
+# read-only.  Three things in that path can only be proven on a live
+# kernel with real ZFS, and this journey proves each of them:
+#
+#   p1  world              a zvol holding ext4, swap and btrfs partitions,
+#                          ext4 and btrfs mounted READ-WRITE (the "live
+#                          disk" shape), plus a send/receive pair
+#   p2  live ext4          the kernel refuses a plain read-only mount of
+#                          the in-use ext4 and says why; the page's
+#                          mount options mount it; a write is refused
+#   p3  snapshot mount     snapdev=visible is set ON THE IN-USE VOLUME
+#                          through zvol_snapshot_devices, the snapshot
+#                          device is read-only in the kernel, its
+#                          partitions mount read-only, the kernel log is
+#                          clean, and the release restores the setting
+#   p4  reconcile          a local setting is restored by value; a volume
+#                          with a snapshot still attached is left alone
+#                          and released once the last one detaches
+#   p5  receive            incremental receives into a volume land while
+#                          one of its snapshots is exposed and attached,
+#                          and an exposed snapshot nothing attached is
+#                          destroyed like any other
+#   p6  busy diagnosis     zfs-diagnose-busy names the loop device as the
+#                          holder; unattended it only reports, attended
+#                          its remedy unmounts and detaches
+#
+# Every step but the diagnosis is one guest driver (j31-probe.py) that
+# imports the tree under test (ZfsRepository, zvol_snapshot_devices,
+# mount_diagnostics) and drives real devices with it.  A step that
+# disproves a premise FAILS loudly — the journey never adapts its
+# expectation to what it measured.
+#
+# Software under test: ITF_SW_SOURCE must be dev-tarball (the tree is
+# pushed from the working copy to /root/ZFSutilities in the guest; nothing
+# is installed and no product file is patched).
+#
+# Guest state required: the storage or the compute post-install template
+# (ITF_JOURNEY_TEMPLATE selects; storage by default; other profiles are
+# refused by name).  The compute baseline puts the proofs on the PVE kernel
+# and OpenZFS that the production nodes run.
+# Snapshots produced: as-cloned and pools-created (the shared lab stages').
+# Per-step caps: J31_CAP seconds per guest step, so a hung guest command
+# fails its step instead of the journey.
+
+# shellcheck source=common.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
+
+J31_TREE=/root/ZFSutilities
+J31_PROBE=/root/j31-probe.py
+J31_DIAG=/root/j31-diagnose.sh
+J31_CAP="${ITF_J31_STEP_CAP:-900}"
+
+# _j31_push — write the guest driver and the diagnosis script into the run
+# directory and copy both to the guest.
+_j31_push() {
+    local ip="$1"
+    cat > "$ITF_RUN_DIR/j31-probe.py" <<'PYEOF'
+#!/usr/bin/env python3
+"""j31 guest driver: the Datasets page's volume and snapshot mount code on real pools.
+
+Usage: j31-probe.py <world|live|snapshot|reconcile|receive|diagnose|teardown>
+Each step prints one "summary: ..." line and exits 0, or prints the reason
+and exits 1.
+"""
+
+import os
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime
+
+sys.path.insert(0, "/root/ZFSutilities/python")
+# The exposure record goes to the journey's own state directory.
+os.environ["ZFSUTILITIES_STATE_DIR"] = "/root/j31-state"
+
+import zvol_snapshot_devices as zsd
+from mount_diagnostics import (
+    explain_mount_failure,
+    kernel_error_review,
+    readonly_mount_options,
+    unmountable_signature,
+)
+from zfs_repository import ZfsRepository, zvol_device_path
+
+DISK = "zfstest1/j31disk"
+VOL = "zfstest1/j31vol"
+COPY = "zfstest3/j31volcopy"
+MNT = "/mnt/j31"
+LIVE1 = f"{MNT}/live1"
+LIVE3 = f"{MNT}/live3"
+MARK = "j31 was here\n"
+
+repo = ZfsRepository(sudo=False)
+
+
+def fail(message):
+    print(f"summary: FAILED - {message}")
+    sys.exit(1)
+
+
+def run(cmd, check=True, **kwargs):
+    result = subprocess.run(cmd, capture_output=True, text=True, **kwargs)
+    if check and result.returncode != 0:
+        tail = (result.stderr or result.stdout).strip()[-400:]
+        fail(f"`{' '.join(cmd)}` rc={result.returncode}: {tail}")
+    return result
+
+
+def wait_for(path, timeout_s=20):
+    deadline = time.monotonic() + timeout_s
+    while not os.path.exists(path):
+        if time.monotonic() >= deadline:
+            fail(f"{path} never appeared")
+        time.sleep(0.25)
+    return path
+
+
+def mount_readonly(device, fstype, target):
+    """Mount exactly as the Datasets page does: its type and options."""
+    os.makedirs(target, exist_ok=True)
+    mount_type, options = readonly_mount_options(fstype)
+    cmd = ["mount"]
+    if mount_type:
+        cmd += ["-t", mount_type]
+    cmd += ["-o", ",".join(options), device, target]
+    run(cmd)
+    return ",".join(options)
+
+
+def write_refused(target):
+    try:
+        with open(f"{target}/j31-write-test", "w") as handle:
+            handle.write("x")
+    except OSError:
+        return
+    fail(f"a write through the read-only mount {target} succeeded")
+
+
+def base_dev(dataset):
+    """The kernel name (/dev/zdN) behind a /dev/zvol path."""
+    return os.path.realpath(wait_for(zvol_device_path(dataset)))
+
+
+def clean():
+    """Leave nothing of an earlier run: mounts, loops, exposures, datasets."""
+    run(["bash", "-c", f"umount -R {MNT}/* 2>/dev/null; true"], check=False)
+    for snapshot in (DISK, f"{DISK}@s1", COPY, f"{COPY}@a", VOL):
+        loop = repo.loop_find(zvol_device_path(snapshot))
+        if loop:
+            repo.loop_detach(loop)
+    for volume in (DISK, COPY):
+        zsd.release_volume_snapshots(repo, volume)
+    for dataset in (COPY, DISK, VOL):
+        run(["zfs", "destroy", "-r", dataset], check=False)
+    # This run rebuilds the exposure record from nothing.
+    record = "/root/j31-state/snapshot_device_exposures.json"
+    if os.path.exists(record):
+        os.remove(record)
+
+
+def world():
+    clean()
+    have_btrfs = shutil.which("mkfs.btrfs") is not None
+    if not have_btrfs:
+        # Best effort: a baseline may not carry btrfs-progs.
+        subprocess.run(
+            ["apt-get", "install", "-y", "-qq", "btrfs-progs"],
+            capture_output=True,
+            text=True,
+            timeout=600,
+            check=False,
+        )
+        have_btrfs = shutil.which("mkfs.btrfs") is not None
+    run(["zfs", "create", "-V", "600M", "-o", "volblocksize=16K", DISK])
+    base = base_dev(DISK)
+    run(
+        ["sfdisk", "--wipe", "always", base],
+        input="label: dos\nsize=300M, type=83\nsize=100M, type=82\ntype=83\n",
+    )
+    p1, p2, p3 = (f"{base}p{n}" for n in (1, 2, 3))
+    for part in (p1, p2, p3):
+        wait_for(part)
+    run(["mkfs.ext4", "-q", p1])
+    run(["mkswap", "-q", p2])
+    if have_btrfs:
+        run(["mkfs.btrfs", "-q", p3])
+    os.makedirs(LIVE1, exist_ok=True)
+    run(["mount", p1, LIVE1])
+    with open(f"{LIVE1}/note.txt", "w") as handle:
+        handle.write(MARK)
+    if have_btrfs:
+        os.makedirs(LIVE3, exist_ok=True)
+        run(["mount", p3, LIVE3])
+        run(["btrfs", "subvolume", "create", f"{LIVE3}/sub"])
+        with open(f"{LIVE3}/sub/data.txt", "w") as handle:
+            handle.write(MARK)
+    # A filesystem in use keeps its newest changes in its journal until a
+    # checkpoint, and a read-only mount that skips the replay shows only the
+    # checkpointed state. A clean unmount checkpoints everything; the
+    # remount puts the filesystems back in use — the state that refuses a
+    # plain read-only mount and that the page's options exist for.
+    run(["umount", LIVE1])
+    run(["mount", p1, LIVE1])
+    if have_btrfs:
+        run(["umount", LIVE3])
+        run(["mount", p3, LIVE3])
+    # The receive test's pair: a volume and a first full copy of it.
+    run(["zfs", "create", "-V", "64M", VOL])
+    run(
+        ["dd", f"if=/dev/urandom", f"of={base_dev(VOL)}", "bs=1M", "count=8", "status=none"]
+    )
+    run(["zfs", "snapshot", f"{VOL}@a"])
+    run(["bash", "-c", f"zfs send {VOL}@a | zfs receive {COPY}"])
+    kinds = "ext4, swap and btrfs" if have_btrfs else "ext4 and swap (mkfs.btrfs absent)"
+    print(f"summary: a zvol with {kinds} partitions; ext4 mounted read-write; receive pair ready")
+
+
+def live():
+    loop = repo.loop_attach(zvol_device_path(DISK))
+    parts = repo.loop_partitions(loop)
+    fstypes = [part.fstype for part in parts]
+    if fstypes[:2] != ["ext4", "swap"]:
+        fail(f"partition types are {fstypes}")
+    ext4 = next(part.device for part in parts if part.fstype == "ext4")
+    target = f"{MNT}/ro-ext4"
+    # A plain read-only mount: the kernel refuses it on an in-use ext4.
+    since = datetime.now().isoformat(timespec="seconds")
+    refused = run(["mount", "-o", "ro", ext4, target], check=False)
+    if refused.returncode == 0:
+        run(["umount", target], check=False)
+        fail("a plain read-only mount of the in-use ext4 succeeded")
+    failure = explain_mount_failure(ext4, refused.stderr, repo.kernel_messages(since=since))
+    if failure.headline != "the journal holds unreplayed changes":
+        fail(
+            f"the refusal reads as '{failure.headline}' (kernel lines: "
+            f"{failure.kernel_lines[:2]}; mount said: {refused.stderr.strip()[-200:]})"
+        )
+    # The page's mount: the option that skips the replay.
+    options = mount_readonly(ext4, "ext4", target)
+    try:
+        with open(f"{target}/note.txt") as handle:
+            if handle.read() != MARK:
+                fail("the file read through the read-only mount differs")
+        write_refused(target)
+    finally:
+        run(["umount", target])
+    swap = next(part for part in parts if part.fstype == "swap")
+    kind = unmountable_signature(swap.fstype)
+    if kind != "a swap area":
+        fail(f"the swap partition reads as {kind!r}")
+    if not repo.loop_detach(loop):
+        fail("the live volume's loop device did not detach")
+    print(
+        f"summary: plain ro refused and explained as '{failure.headline}'; "
+        f"{options} mounts it; a write is refused; swap is {kind}"
+    )
+
+
+def snapshot():
+    # The volume is in use: its filesystems are mounted read-write.
+    if not os.path.ismount(LIVE1):
+        fail("the live ext4 is not mounted")
+    run(["zfs", "snapshot", f"{DISK}@s1"])
+    reason = zsd.expose_volume_snapshots(repo, DISK)
+    if reason:
+        fail(f"snapdev=visible on the in-use volume: {reason}")
+    setting = repo.get_property_source(DISK, "snapdev")
+    if setting != ("visible", "local"):
+        fail(f"snapdev reads {setting} after the expose")
+    snapdev = zvol_device_path(f"{DISK}@s1")
+    if not repo.wait_for_device(snapdev):
+        fail("the snapshot device never appeared")
+    sysfs = f"/sys/class/block/{os.path.basename(os.path.realpath(snapdev))}/ro"
+    with open(sysfs) as handle:
+        if handle.read().strip() != "1":
+            fail("the snapshot device is not read-only in the kernel")
+    loop = repo.loop_attach(snapdev)
+    parts = repo.loop_partitions(loop)
+    fstypes = [part.fstype for part in parts]
+    if fstypes[:2] != ["ext4", "swap"]:
+        fail(f"the snapshot's partition types are {fstypes}")
+    targets = {}
+    try:
+        for part in parts:
+            if not part.has_filesystem or unmountable_signature(part.fstype):
+                continue
+            name = os.path.basename(part.device)
+            targets[part.fstype] = f"{MNT}/snap-{name}"
+            mount_readonly(part.device, part.fstype, targets[part.fstype])
+        if "ext4" not in targets:
+            fail("the snapshot's ext4 partition was not mounted")
+        with open(f"{targets['ext4']}/note.txt") as handle:
+            if handle.read() != MARK:
+                fail("the snapshot's ext4 content differs")
+        write_refused(targets["ext4"])
+        if "btrfs" in targets:
+            run(["btrfs", "subvolume", "list", targets["btrfs"]])
+            with open(f"{targets['btrfs']}/sub/data.txt") as handle:
+                if handle.read() != MARK:
+                    fail("the snapshot's btrfs content differs")
+        review = kernel_error_review(loop, repo.kernel_messages())
+        if review.errors:
+            fail(f"the kernel logged errors for the snapshot mount: {review.errors[:3]}")
+    finally:
+        for target in reversed(list(targets.values())):
+            run(["umount", target], check=False)
+    if not repo.loop_detach(loop):
+        fail("the snapshot's loop device did not detach")
+    reason = zsd.release_volume_snapshots(repo, DISK)
+    if reason:
+        fail(f"restoring snapdev after the detach: {reason}")
+    setting = repo.get_property_source(DISK, "snapdev")
+    if setting != ("hidden", "default"):
+        fail(f"snapdev reads {setting} after the release (wanted hidden/default)")
+    deadline = time.monotonic() + 10
+    while os.path.exists(snapdev) and time.monotonic() < deadline:
+        time.sleep(0.25)
+    if os.path.exists(snapdev):
+        fail("the snapshot device still exists after the release")
+    if zsd.load_exposures() != {}:
+        fail(f"the exposure record is not empty: {zsd.load_exposures()}")
+    print(
+        "summary: exposed on the in-use volume; read-only snapshot device; "
+        f"partitions {', '.join(sorted(targets))} mounted read-only; kernel log clean; "
+        "snapdev back to hidden/default and the record empty"
+    )
+
+
+def reconcile():
+    run(["zfs", "set", "snapdev=hidden", DISK])
+    if zsd.expose_volume_snapshots(repo, DISK):
+        fail("expose before the crash simulation")
+    # A GUI that crashed with nothing attached: the next start releases.
+    if zsd.reconcile_volume_snapshots(repo) != []:
+        fail("the reconcile with nothing attached reported a reason")
+    setting = repo.get_property_source(DISK, "snapdev")
+    if setting != ("hidden", "local"):
+        fail(f"a local setting reads {setting} after the reconcile (wanted hidden/local)")
+    if zsd.load_exposures() != {}:
+        fail("the record is not empty after the reconcile")
+    # A GUI that crashed with a snapshot still attached: the next start
+    # leaves the volume alone until the last snapshot detaches.
+    run(["zfs", "set", "snapdev=hidden", DISK])
+    if zsd.expose_volume_snapshots(repo, DISK):
+        fail("expose before the attached-snapshot case")
+    loop = repo.loop_attach(zvol_device_path(f"{DISK}@s1"))
+    if zsd.reconcile_volume_snapshots(repo) != []:
+        fail("the reconcile with an attached snapshot reported a reason")
+    if repo.get_property_source(DISK, "snapdev")[0] != "visible":
+        fail("the reconcile hid the devices of an attached snapshot")
+    if DISK not in zsd.load_exposures():
+        fail("the record lost a volume that still has an attached snapshot")
+    if not repo.loop_detach(loop):
+        fail("detach before the final reconcile")
+    if zsd.reconcile_volume_snapshots(repo) != []:
+        fail("the final reconcile reported a reason")
+    setting = repo.get_property_source(DISK, "snapdev")
+    if setting != ("hidden", "local"):
+        fail(f"a local setting reads {setting} after the final reconcile")
+    print("summary: a local setting is restored by value; an attached snapshot keeps the exposure")
+
+
+def receive():
+    if zsd.expose_volume_snapshots(repo, COPY):
+        fail("exposing the receive target")
+    attached = zvol_device_path(f"{COPY}@a")
+    if not repo.wait_for_device(attached):
+        fail("the receive target's snapshot device never appeared")
+    loop = repo.loop_attach(attached)
+    previous = "a"
+    for tag in ("b", "c"):
+        run(
+            [
+                "dd",
+                f"if=/dev/urandom",
+                f"of={base_dev(VOL)}",
+                "bs=1M",
+                "count=4",
+                f"seek={16 if tag == 'b' else 32}",
+                "status=none",
+            ]
+        )
+        run(["zfs", "snapshot", f"{VOL}@{tag}"])
+        run(
+            ["bash", "-c", f"zfs send -i {VOL}@{previous} {VOL}@{tag} | zfs receive {COPY}"]
+        )
+        previous = tag
+    # An exposed snapshot that nothing is attached to is destroyed as usual.
+    run(["zfs", "destroy", f"{COPY}@b"])
+    names = run(["zfs", "list", "-H", "-o", "name", "-t", "snapshot", "-d", "1", COPY]).stdout.split()
+    if names != [f"{COPY}@a", f"{COPY}@c"]:
+        fail(f"the receive target's snapshots are {names} (wanted @a and @c)")
+    if not repo.loop_detach(loop):
+        fail("detach after the receives")
+    if zsd.release_volume_snapshots(repo, COPY):
+        fail("restoring the receive target's snapdev")
+    print("summary: two incremental receives landed during the exposure; an unattached exposed snapshot was destroyed")
+
+
+def diagnose():
+    # Two attached snapshots for the busy diagnosis: a volume's and a copy's.
+    for volume in (DISK, COPY):
+        if zsd.expose_volume_snapshots(repo, volume):
+            fail(f"exposing {volume} for the diagnosis")
+    with open("/root/j31-state/loops", "w") as handle:
+        for snapshot in (f"{COPY}@a", f"{DISK}@s1"):
+            device = zvol_device_path(snapshot)
+            if not repo.wait_for_device(device):
+                fail(f"{device} never appeared for the diagnosis")
+            handle.write(repo.loop_attach(device) + "\n")
+    print("summary: two snapshots exposed and attached for the diagnosis")
+
+
+def teardown():
+    clean()
+    print("summary: mounts released, loops detached, exposures restored, datasets destroyed")
+
+
+STEPS = {
+    "world": world,
+    "live": live,
+    "snapshot": snapshot,
+    "reconcile": reconcile,
+    "receive": receive,
+    "diagnose": diagnose,
+    "teardown": teardown,
+}
+
+if __name__ == "__main__":
+    os.makedirs(MNT, exist_ok=True)
+    os.makedirs("/root/j31-state", exist_ok=True)
+    step = sys.argv[1] if len(sys.argv) > 1 else ""
+    if step not in STEPS:
+        print(f"summary: FAILED - unknown step {step!r}")
+        sys.exit(2)
+    STEPS[step]()
+PYEOF
+    cat > "$ITF_RUN_DIR/j31-diagnose.sh" <<'SHEOF'
+#!/bin/bash
+# j31 diagnosis: the busy-diagnosis library names the loop devices.
+autoproceed="Y"
+source ~/bashinit
+bashinit
+mydir="/root/ZFSutilities/bin"
+# shellcheck source=/dev/null
+source "$mydir/zfs-diagnose-busy"
+busyassist=N
+mapfile -t loops < /root/j31-state/loops
+copy_loop="${loops[0]}"
+disk_loop="${loops[1]}"
+fail=0
+out="$(diagnose_dataset_busy zfstest3/j31volcopy@a 2>&1)"
+echo "$out"
+if ! grep -q "Snapshot is attached to loop device ${copy_loop}" <<< "$out"; then
+    echo "diagnosis: the snapshot's report does not name its loop device"
+    fail=1
+fi
+out="$(diagnose_dataset_busy zfstest1/j31disk 2>&1)"
+echo "$out"
+if ! grep -q "Snapshot is attached to loop device ${disk_loop}" <<< "$out"; then
+    echo "diagnosis: the volume's report does not name its snapshot's loop device"
+    fail=1
+fi
+# Unattended: the report only (rc 2), the loop device stays attached.
+busy_resolve_dataset_busy zfstest3/j31volcopy@a > /dev/null 2>&1
+rc=$?
+if [[ $rc -ne 2 ]] || ! losetup -j /dev/zvol/zfstest3/j31volcopy@a | grep -q .; then
+    echo "diagnosis: unattended run rc=$rc (wanted 2) or the loop device is gone"
+    fail=1
+fi
+# Attended, every question answered yes: the remedy unmounts and detaches.
+unset busyassist
+_input_hold_active() { return 0; }
+ask_yn() { return 0; }
+busy_resolve_dataset_busy zfstest3/j31volcopy@a > /dev/null 2>&1
+rc=$?
+if [[ $rc -ne 0 ]] || losetup -j /dev/zvol/zfstest3/j31volcopy@a | grep -q .; then
+    echo "diagnosis: attended run rc=$rc (wanted 0) and the loop device is still attached"
+    fail=1
+fi
+if (( fail )); then
+    echo "summary: FAILED - the busy diagnosis differs (see the lines above)"
+    exit 1
+fi
+echo "summary: the diagnosis names the loop devices; unattended reports only; the attended remedy detaches"
+SHEOF
+    itf_guest_put "$ip" "$ITF_RUN_DIR/j31-probe.py" "$J31_PROBE" > /dev/null 2>&1 \
+        || { itf_step fail "guest driver" "j31-probe.py delivery failed"; return 1; }
+    itf_guest_put "$ip" "$ITF_RUN_DIR/j31-diagnose.sh" "$J31_DIAG" > /dev/null 2>&1 \
+        || { itf_step fail "guest driver" "j31-diagnose.sh delivery failed"; return 1; }
+    itf_step pass "guest driver" "the driver and the diagnosis script are on the guest"
+}
+
+# _j31_step <guest-ip> <step> <label> — run one driver step under the cap.
+# Returns 0 when the step passed, 1 when it failed.
+_j31_step() {
+    local ip="$1" step="$2" label="$3" rc=0
+    local log="$ITF_RUN_DIR/step-${step}.log"
+    itf_step_start "mount proof: $step" "$label"
+    if itf_guest_exec "$ip" "timeout $J31_CAP python3 $J31_PROBE $step" \
+            > "$log" 2>&1; then
+        itf_step pass "mount proof: $step" \
+            "$(grep -m1 '^summary: ' "$log" | sed 's/^summary: //')"
+    else
+        rc=1
+        itf_step fail "mount proof: $step" \
+            "$(grep -m1 '^summary: ' "$log" | sed 's/^summary: //; s/FAILED - //')"
+    fi
+    itf_artifact "step-${step}" "$log"
+    return "$rc"
+}
+
+journey_main() {
+    local gname="j31"
+    local profile="${ITF_JOURNEY_TEMPLATE:-storage}"
+    if [[ "$ITF_SW_SOURCE" != "dev-tarball" ]]; then
+        itf_step fail "site config: dev tarball source" \
+            "ITF_SW_SOURCE=${ITF_SW_SOURCE:-?} — set dev-tarball (the tree under test is pushed from the working copy)"
+        return 1
+    fi
+    # The proofs need ZFS and python: the storage baseline (Debian) or the
+    # compute baseline (PVE — the kernel and OpenZFS the production nodes run).
+    if [[ "$profile" != storage && "$profile" != compute ]]; then
+        itf_step fail "baseline for the mount proofs" \
+            "j31 runs on the storage or the compute baseline, not '$profile'"
+        return 1
+    fi
+    itf_journey_profile_placement "$profile" > /dev/null || return 1
+    read -r template base product <<< "$ITF_PROFILE_PLACEMENT"
+
+    itf_step info "journey start" \
+        "j31 volume and volume-snapshot mounts; profile=$profile template=$template base=$base;" \
+        "step cap ${J31_CAP}s"
+
+    # Stages T + P: clone the baseline, create the test pools, then push
+    # TODAY's tree to the guest. Nothing is installed: the proofs import the
+    # pushed tree, so a template without a product is as good as one with.
+    itf_journey_stage_from_template "$gname" --template "$template" \
+        --base "$base" || return 1
+    local guest_ip="$J_GUEST_IP"
+    if [[ "$product" == installed ]]; then
+        itf_journey_verify_installed "$guest_ip"
+    else
+        itf_step info "installed state" \
+            "no product on template $template — the proofs import the pushed tree and install nothing"
+    fi
+    itf_journey_stage_test_pools "$gname" "$base" "$J_VMID" "$guest_ip" \
+        || return 1
+    itf_journey_stage_download "$guest_ip" || return 1
+    # The development-machine convention the diagnosis script sources.
+    if ! itf_guest_exec "$guest_ip" "ln -sfn $J31_TREE/bin/bashinit /root/bashinit"; then
+        itf_step fail "guest driver" "linking /root/bashinit failed"
+        return 1
+    fi
+    _j31_push "$guest_ip" || return 1
+
+    # What the proofs were measured on: the kernel, OpenZFS, and the two
+    # tools whose behavior they depend on (losetup's listing, journalctl).
+    local versions="$ITF_RUN_DIR/guest-versions.log"
+    itf_guest_exec "$guest_ip" \
+        'uname -r; zfs version; losetup --version | head -1; journalctl --version | head -1' \
+        > "$versions" 2>&1 || true
+    itf_artifact "guest-versions" "$versions"
+    itf_step info "guest versions" "$(grep -v '^Warning: ' "$versions" | tr '\n' ';')"
+
+    local failed=0 step
+    local -a steps=(world live snapshot reconcile receive diagnose)
+    for step in "${steps[@]}"; do
+        if [[ "$step" == diagnose ]]; then
+            # The diagnosis step's driver half attaches, its bash half checks.
+            if ! _j31_step "$guest_ip" diagnose "attach two snapshots for the diagnosis"; then
+                failed=1
+                break
+            fi
+            local log="$ITF_RUN_DIR/step-diagnose.sh.log"
+            itf_step_start "mount proof: busy diagnosis" \
+                "zfs-diagnose-busy names the loop devices; the remedy detaches"
+            if itf_guest_exec "$guest_ip" "timeout $J31_CAP bash $J31_DIAG" \
+                    > "$log" 2>&1; then
+                itf_step pass "mount proof: busy diagnosis" \
+                    "$(grep -m1 '^summary: ' "$log" | sed 's/^summary: //')"
+            else
+                itf_step fail "mount proof: busy diagnosis" \
+                    "$(grep -m1 '^summary: ' "$log" | sed 's/^summary: //; s/FAILED - //')"
+                failed=1
+            fi
+            itf_artifact "step-diagnose-sh" "$log"
+            continue
+        fi
+        if ! _j31_step "$guest_ip" "$step" "$step"; then
+            failed=1
+            break
+        fi
+    done
+
+    # The lab is disposable; the teardown still leaves the pools clean.
+    _j31_step "$guest_ip" teardown "detach, release and destroy the journey's datasets"
+
+    if (( failed )); then
+        itf_step info "journey verdict" \
+            "at least one mount proof failed — the FAIL step above says which"
+    else
+        itf_step info "journey stage reached" \
+            "every mount proof green on template=$template"
+    fi
+    return "$failed"
+}

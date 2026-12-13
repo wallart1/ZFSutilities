@@ -1951,6 +1951,87 @@ test_two_step_full_copy_explicit_intermediates() {
 }
 
 # ---------------------------------------------------------------------------
+# A dry run creates no snapshot, so a snapshot-less source must be judged as
+# the real run would: the snapshot it creates makes the run a full copy. The
+# run must not stop to ask whether a full copy should be done.
+# ---------------------------------------------------------------------------
+
+_run_snapshotless_source_dryrun() {
+    local dointermediates_value="$1"
+
+    reset_mocks
+    set_msg_level INFO
+
+    _mock_zfs_fs_list="pool/src/data"
+    _mock_zfs_props["pool/src/data:origin"]="-"
+    _mock_zfs_props["pool:available"]="10000000000"
+    _mock_zfs_datasets["pool/src/data"]=1
+    # No snapshot entry at all: a "" entry would list as one blank snapshot.
+    _mock_zfs_send_size="1000000"
+    nextsnap="@snap1"
+    force='N'
+    allow_destructive='N'
+    receive_F_option=''
+    commsnap_mostrecent=''
+    # A prompt would be answered "no", which skips the dataset.
+    _mock_ask_yn_rc=1
+
+    clear_log
+    capture_stderr
+    send-receive "pool/src" "pool/dest" \
+        "dryrun='Y'; autoproceed='Y'; sourcefsremovequalifiers=2;"\
+        " dointermediates='$dointermediates_value'" || true
+    restore_stderr
+    _mock_ask_yn_rc=0
+}
+
+test_dryrun_snapshotless_source_two_step() {
+    test_start "Dry run of a snapshot-less source plans the full copy without asking (two-step)"
+
+    _run_snapshotless_source_dryrun 'Y'
+
+    local log
+    log=$(get_stderr_log)
+
+    if [[ "$log" == *"No snapshots were found"* || "$log" == *"Skipping pool/src/data"* ]]; then
+        test_fail "The dry run asked or skipped instead of planning the copy; log='$log'"
+        return
+    fi
+    if [[ "$log" == *"No source snapshots available"* ]]; then
+        test_fail "The dry run dropped the dataset from the plan; log='$log'"
+        return
+    fi
+    if [[ "$log" != *"Dry-run: pool/src/data has no snapshots yet"* ]]; then
+        test_fail "Missing the dry-run explanation; log='$log'"
+        return
+    fi
+    if [[ "$log" != *"Would send pool/src/data@snap1 -> pool/dest/data (full copy"* ]]; then
+        test_fail "Missing the planned full copy; log='$log'"
+        return
+    fi
+    test_pass
+}
+
+test_dryrun_snapshotless_source_single_stream() {
+    test_start "Dry run of a snapshot-less source plans the full copy without asking (single stream)"
+
+    _run_snapshotless_source_dryrun 'N'
+
+    local log
+    log=$(get_stderr_log)
+
+    if [[ "$log" == *"No snapshots were found"* || "$log" == *"Skipping pool/src/data"* ]]; then
+        test_fail "The dry run asked or skipped instead of planning the copy; log='$log'"
+        return
+    fi
+    if [[ "$log" != *"Would send pool/src/data@snap1 -> pool/dest/data (full copy"* ]]; then
+        test_fail "Missing the planned full copy; log='$log'"
+        return
+    fi
+    test_pass
+}
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -2028,6 +2109,8 @@ test_missing_proxmox_tools_uses_log_debug() {
 test_two_step_full_copy_oldest_common_snap
 test_single_stream_full_copy
 test_two_step_full_copy_explicit_intermediates
+test_dryrun_snapshotless_source_two_step
+test_dryrun_snapshotless_source_single_stream
 test_missing_proxmox_tools_uses_log_debug
 
 test_summary

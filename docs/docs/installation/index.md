@@ -102,7 +102,7 @@ minimums below are exact `major.minor.patch` versions:
 | ---------------------- | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `draid`                | 2.1             | dRAID vdev topologies — reserved (no gated action yet)                                                                                                                                                                                      |
 | `json_output`          | 2.3             | JSON output from `zfs`/`zpool` commands — reserved                                                                                                                                                                                          |
-| `zfs_rewrite`          | 2.3.4           | Datasets page **Rewrite Data** action — `zfs rewrite -P` rewrites a filesystem's existing blocks in place so changed properties (compression, checksum, copies) apply to already-written data, without a full copy. It never changes a block size: **Migrate…** (Selected datasets scope) does. Shipped in 2.3.4, not 2.3.0 |
+| `zfs_rewrite`          | 2.3.4           | Datasets page **Rewrite Data** action — `zfs rewrite -P` rewrites a filesystem's existing blocks in place so changed properties (compression, checksum, copies) apply to already-written data, without a full copy. It never changes a block size: **Migrate…** (Selected datasets scope) does. Where `zfs rewrite` is missing, Rewrite Data offers the Migrate copy-and-swap instead. Shipped in 2.3.4, not 2.3.0 |
 | `raidz_expansion`      | 2.3             | RAID-Z expansion in the pool-growth dialogs — attaching disks to an existing raidz group; unsupported raidz rows grey out with the required version                                                                                         |
 | `fast_dedup`           | 2.3             | the fast dedup implementation — reserved                                                                                                                                                                                                    |
 | `direct_io`            | 2.3             | direct I/O on zvols — reserved                                                                                                                                                                                                              |
@@ -112,13 +112,15 @@ minimums below are exact `major.minor.patch` versions:
 Keys marked *reserved* are recognized by the capability layer so there is
 one authoritative minimum per feature, but no ZFSutilities action is gated
 on them yet — today only **Rewrite Data** (`zfs_rewrite`) and RAID-Z
-expansion (`raidz_expansion`) enforce their gates.
+expansion (`raidz_expansion`) enforce their gates. Rewrite Data's gate does
+not refuse: where it fails, the action offers the Migrate copy-and-swap.
 
 A version gate is necessary but not always sufficient. Features that change
 on-disk state also need the pool itself to carry the matching feature flag.
 **Rewrite Data** additionally checks the pool's `physical_rewrite` flag and
-tells you how to enable it
-(`zpool set feature@physical_rewrite=enabled <pool>`). This covers the case
+names the command that enables it
+(`zpool set feature@physical_rewrite=enabled <pool>`) among its reasons for
+offering the Migrate copy-and-swap. This covers the case
 where the kernel module is new enough but a particular pool — created
 earlier, or constrained by a pool compatibility setting — does not have the
 feature enabled (`zpool get feature@physical_rewrite <pool>` shows its

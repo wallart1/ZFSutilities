@@ -55,6 +55,7 @@ DATASET_VARIABLES = ["includes", "excludes", "startwith", "endwith"]
 ADVANCED_VARIABLES = [
     "label",
     "autoresume",
+    "autoproceed",
     "receive_F_option",
     "releaseholds",
     "releaseholds_tags",
@@ -67,6 +68,7 @@ ADVANCED_VARIABLES = [
 
 YN_VARIABLES = {
     "autoresume",
+    "autoproceed",
     "releaseholds",
     "doincrementals",
     "dointermediates",
@@ -81,6 +83,7 @@ _BACKUP_TOPIC_MAP = {
     "endwith": "backup_endwith",
     "label": "backup_label",
     "autoresume": "backup_autoresume",
+    "autoproceed": "backup_autoproceed",
     "receive_F_option": "backup_receive_F_option",
     "releaseholds": "backup_releaseholds",
     "releaseholds_tags": "backup_releaseholds_tags",
@@ -103,6 +106,11 @@ _BACKUP_VAR_TOOLTIPS = {
     "label": "Snapshot label this step uses for matching and bucket assignment.",
     "autoresume": "Y = resume interrupted resumable receives instead of restarting them "
     "(zfs receive -s).",
+    "autoproceed": (
+        "Y = copy without the 'Press enter to continue' confirmation after the list of "
+        "datasets to copy; N = ask once per step (unattended runs continue). "
+        "Other questions are not affected."
+    ),
     "receive_F_option": "F = force rollback of destination modifications later than the "
     "common snapshot.",
     "releaseholds": "Y = release holds on snapshots before destroying rather than refusing.",

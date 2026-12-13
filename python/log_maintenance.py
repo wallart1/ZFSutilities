@@ -1,0 +1,42 @@
+"""Daily log housekeeping for hosts where no scheduled runner or GUI runs.
+
+Session-log pruning and the logrotate drop-in are otherwise driven only by the
+scheduled profile runner and the GUI.  A node that runs nothing but the bash
+command-line tools (for example the compute node) would never prune its
+session logs and would never receive the logrotate drop-in.  bashinit calls
+this helper at most once a day so every host converges.
+"""
+
+import os
+import sys
+
+PYTHON_SRC = os.path.dirname(os.path.realpath(__file__))
+if PYTHON_SRC not in sys.path:
+    sys.path.insert(0, PYTHON_SRC)
+
+from config_core import get_log_retention_days, load_config, prune_old_logs
+from cron_manager import converge_scheduler_files
+
+
+def run_log_maintenance(config):
+    """Prune old session logs and converge the logrotate drop-in.
+
+    A retention of zero or less keeps every session log, matching the Logs
+    page.  Returns the number of session logs removed.
+    """
+    days = get_log_retention_days(config)
+    removed = prune_old_logs(days) if days > 0 else 0
+    converge_scheduler_files(config)
+    return removed
+
+
+def main():
+    try:
+        run_log_maintenance(load_config())
+    except OSError:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

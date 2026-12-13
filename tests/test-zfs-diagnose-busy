@@ -90,8 +90,13 @@ _mock_targetcli_luns=""
 _mock_zfs_destroy_rc=0
 _mock_zfs_release_rc=0
 _mock_zfs_receive_rc=0
+_mock_losetup_rc=0
+_mock_umount_rc=0
 _busy_answers=()
 _busy_prompts=()
+# Loop evidence: "device=losetup -j line" and "loopdev=mounted source" pairs.
+_loop_answers=()
+_loop_mounts=()
 
 reset_mocks() {
     _mock_zfs_get_values=()
@@ -109,12 +114,16 @@ reset_mocks() {
     _mock_zfs_destroy_rc=0
     _mock_zfs_release_rc=0
     _mock_zfs_receive_rc=0
+    _mock_losetup_rc=0
+    _mock_umount_rc=0
     _busy_answers=()
     _busy_prompts=()
+    _loop_answers=()
+    _loop_mounts=()
     : > "$ISCSI_MANIFEST"
     : > "$ISCSI_ENCRYPTED_CONF"
     local _m
-    for _m in targetcli ssh zfs umount udevadm sleep; do
+    for _m in targetcli ssh zfs umount udevadm sleep losetup; do
         : > "$_MOCK_DIR/${_m}.log"
     done
     : > "$_MOCK_DIR/ssh.rc"
@@ -185,6 +194,10 @@ zfs() {
                 if [[ -n "${_mock_zfs_list_values[${specific_arg}:clones]+x}" ]]; then
                     echo -e "${_mock_zfs_list_values[${specific_arg}:clones]}"
                 fi
+                return 0
+            fi
+            if [[ "$outcols" == "name" && "$type" == "snapshot" ]]; then
+                echo -e "${_mock_zfs_list_values[${specific_arg}:snapshots]:-}"
                 return 0
             fi
             if [[ "$have_listing_opt" -eq 0 && -n "$specific_arg" && "$specific_arg" != -* ]]; then
@@ -291,7 +304,12 @@ ssh() {
 
 umount() {
     echo "$*" >> "$_MOCK_DIR/umount.log"
-    return 0
+    return "${_mock_umount_rc:-0}"
+}
+
+losetup() {
+    echo "$*" >> "$_MOCK_DIR/losetup.log"
+    return "${_mock_losetup_rc:-0}"
 }
 
 udevadm() {
@@ -309,6 +327,25 @@ sleep() {
 # Default no-op kernel wrappers (tests override to inject evidence).
 busy_findmnt_zfs() { :; }
 busy_proc_mounts_files() { :; }
+
+# Loop evidence comes from the _loop_answers / _loop_mounts pairs; a device
+# that is not named answers nothing.
+busy_loop_of_dev() {
+    local pair
+    for pair in "${_loop_answers[@]}"; do
+        # The pattern must stay unquoted after the device for the glob to work.
+        [[ "$pair" == "$1"=* ]] && echo "${pair#*=}"
+    done
+    return 0
+}
+
+busy_loop_mounts() {
+    local pair
+    for pair in "${_loop_mounts[@]}"; do
+        [[ "$pair" == "$1"=* ]] && echo "${pair#*=}"
+    done
+    return 0
+}
 
 # Prompt mocks: interactive tests feed answers in prompt order.
 ask_yn() {
@@ -945,6 +982,162 @@ test_iscsi_unplug_export_manifest_and_record() {
 }
 
 # ------------------------------------------------------------------
+# Loop devices: the volume and volume-snapshot mounts of the Datasets page
+# ------------------------------------------------------------------
+
+_VOL="pool/vm-100-disk-0"
+
+test_diagnose_loop_on_volume() {
+    test_start "Report: volume attached to a loop device"
+    reset_mocks
+    _loop_answers=("/dev/zvol/${_VOL}=/dev/loop0: []: (/dev/zvol/${_VOL})")
+    start_capture
+    diagnose_dataset_busy "$_VOL"
+    local out
+    out=$(stop_capture)
+    if [[ "$out" == *"Volume is attached to loop device /dev/loop0"* \
+        && "$out" == *"Unmount it on the Datasets page first."* \
+        && "$out" != *"No holder found"* ]]; then
+        test_pass
+    else
+        test_fail "Expected the loop holder line, got: $out"
+    fi
+}
+
+test_diagnose_loop_on_snapshot() {
+    test_start "Report: snapshot attached to a loop device"
+    reset_mocks
+    _loop_answers=("/dev/zvol/${_VOL}@snap1=/dev/loop3: []: (/dev/zvol/${_VOL}@snap1)")
+    start_capture
+    diagnose_dataset_busy "${_VOL}@snap1"
+    local out
+    out=$(stop_capture)
+    if [[ "$out" == *"Snapshot is attached to loop device /dev/loop3"* \
+        && "$out" == *"Unmount it on the Datasets page first."* ]]; then
+        test_pass
+    else
+        test_fail "Expected the snapshot loop holder line, got: $out"
+    fi
+}
+
+test_diagnose_volume_reports_loops_on_its_snapshots() {
+    test_start "Report: volume names the loop on one of its snapshots"
+    reset_mocks
+    _mock_zfs_list_values["${_VOL}:snapshots"]="${_VOL}@snap1\n${_VOL}@snap2"
+    _loop_answers=("/dev/zvol/${_VOL}@snap2=/dev/loop3: []: (/dev/zvol/${_VOL}@snap2)")
+    start_capture
+    diagnose_dataset_busy "$_VOL"
+    local out
+    out=$(stop_capture)
+    if [[ "$out" == *"Snapshot is attached to loop device /dev/loop3"* \
+        && "$out" != *"Volume is attached to loop device"* ]]; then
+        test_pass
+    else
+        test_fail "Expected the snapshot's loop, not the volume's, got: $out"
+    fi
+}
+
+test_diagnose_without_loop_devices_names_none() {
+    test_start "Report: no loop device attached names none"
+    reset_mocks
+    _mock_zfs_list_values["${_VOL}:snapshots"]="${_VOL}@snap1"
+    start_capture
+    diagnose_dataset_busy "$_VOL"
+    local out
+    out=$(stop_capture)
+    if [[ "$out" != *"loop device"* ]]; then
+        test_pass
+    else
+        test_fail "Expected no loop line, got: $out"
+    fi
+}
+
+test_resolver_loop_detached() {
+    test_start "Resolver: loop device unmounted and detached on yes"
+    reset_mocks
+    interactive_on
+    _busy_answers=(y)
+    _loop_answers=("/dev/zvol/${_VOL}@snap1=/dev/loop3: []: (/dev/zvol/${_VOL}@snap1)")
+    _loop_mounts=("/dev/loop3=/dev/loop3p1")
+    local rc
+    busy_resolve_dataset_busy "${_VOL}@snap1" "" >/dev/null 2>&1
+    rc=$?
+    interactive_off
+    local umounts detaches
+    umounts=$(mock_calls umount)
+    detaches=$(mock_calls losetup)
+    if [[ $rc -eq 0 && "$umounts" == *"/dev/loop3p1"* \
+        && "$detaches" == *"-d /dev/loop3"* \
+        && "${_busy_prompts[0]:-}" == *"loop device(s) above"* ]]; then
+        test_pass
+    else
+        local fail_msg="rc=$rc umount=[$umounts] losetup=[$detaches]"
+        fail_msg+=" prompt=[${_busy_prompts[0]:-}]"
+        test_fail "$fail_msg"
+    fi
+}
+
+test_resolver_loop_declined_leaves_it_attached() {
+    test_start "Resolver: loop device left attached on no"
+    reset_mocks
+    interactive_on
+    _busy_answers=(n)
+    _loop_mounts=("/dev/loop3=/dev/loop3p1")
+    _loop_answers=("/dev/zvol/${_VOL}@snap1=/dev/loop3: []: (/dev/zvol/${_VOL}@snap1)")
+    local rc
+    busy_resolve_dataset_busy "${_VOL}@snap1" "" >/dev/null 2>&1
+    rc=$?
+    interactive_off
+    if [[ $rc -eq 1 && -z "$(mock_calls umount)" && -z "$(mock_calls losetup)" ]]; then
+        test_pass
+    else
+        test_fail "Expected rc=1 and no umount/losetup, got rc=$rc"
+    fi
+}
+
+test_resolver_loop_umount_refusal_keeps_the_device() {
+    test_start "Resolver: a refused unmount leaves the loop device attached"
+    reset_mocks
+    interactive_on
+    _busy_answers=(y)
+    _mock_umount_rc=32
+    _loop_answers=("/dev/zvol/${_VOL}@snap1=/dev/loop3: []: (/dev/zvol/${_VOL}@snap1)")
+    _loop_mounts=("/dev/loop3=/dev/loop3p1")
+    local rc detaches
+    busy_resolve_dataset_busy "${_VOL}@snap1" "" >/dev/null 2>&1
+    rc=$?
+    interactive_off
+    detaches=$(mock_calls losetup)
+    if [[ $rc -eq 1 && -n "$(mock_calls umount)" && -z "$detaches" ]]; then
+        test_pass
+    else
+        test_fail "Expected rc=1, umount tried, no detach; rc=$rc losetup=[$detaches]"
+    fi
+}
+
+test_resolver_loop_report_only_when_unattended() {
+    test_start "Resolver: unattended run reports the loop device and returns 2"
+    reset_mocks
+    interactive_off
+    _loop_mounts=("/dev/loop3=/dev/loop3p1")
+    _loop_answers=("/dev/zvol/${_VOL}@snap1=/dev/loop3: []: (/dev/zvol/${_VOL}@snap1)")
+    start_capture
+    busy_resolve_dataset_busy "${_VOL}@snap1" "" >/dev/null 2>&1
+    local rc=$?
+    local out
+    out=$(stop_capture)
+    if [[ $rc -eq 2 && "$out" == *"attached to loop device /dev/loop3"* \
+        && -z "$(mock_calls umount)" && -z "$(mock_calls losetup)" \
+        && ${#_busy_prompts[@]} -eq 0 ]]; then
+        test_pass
+    else
+        local fail_msg="Expected rc=2, the loop line, no prompt, no mutation;"
+        fail_msg+=" rc=$rc umount=[$(mock_calls umount)] out=[$out]"
+        test_fail "$fail_msg"
+    fi
+}
+
+# ------------------------------------------------------------------
 # Run tests
 # ------------------------------------------------------------------
 
@@ -975,5 +1168,13 @@ test_vm_config_remove_disk_key_ssh_shape
 test_vm_shutdown_wait_polls_until_stopped
 test_vm_shutdown_wait_timeout
 test_iscsi_unplug_export_manifest_and_record
+test_diagnose_loop_on_volume
+test_diagnose_loop_on_snapshot
+test_diagnose_volume_reports_loops_on_its_snapshots
+test_diagnose_without_loop_devices_names_none
+test_resolver_loop_detached
+test_resolver_loop_declined_leaves_it_attached
+test_resolver_loop_umount_refusal_keeps_the_device
+test_resolver_loop_report_only_when_unattended
 
 test_summary

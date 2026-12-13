@@ -1696,8 +1696,9 @@ def offsite_dryrun(h):
 
     The pool root's snapshot state is whatever the operator's smoke runs
     left behind: with a common snapshot present the engine plans an
-    incremental would-send; without one it asks "Should a full copy be done
-    instead?" and the executor auto-declines over the input-hold channel.
+    incremental would-send; for a dataset with no snapshot at all the dry
+    run plans the full copy a real run would make, without asking (the
+    snapshot a real run creates is not there to be found).
     Both shapes must run clean with zero pool mutations — and this
     exercises the full sourcing chain under strict mode either way.
     """
@@ -1711,8 +1712,8 @@ def offsite_dryrun(h):
             f"unexpected dry-run shape (neither would-send nor decline-skip); "
             f"output tail:\n{result.tail()}"
         )
-    # The prompt count follows however many snapshot-less datasets the
-    # pool root happens to contain (operator leftovers included).
+    # Whatever the pool root contains (operator leftovers included), a
+    # dry run leaves no snapshot behind.
     assert_no_snapshot(f"zfstest1{snap}")
 
 

@@ -254,6 +254,14 @@ class TestBackupPageScriptLabels(unittest.TestCase):
 class TestBackupVariables(unittest.TestCase):
     """Backup tab exposes the releaseholds_tags setting."""
 
+    def test_autoproceed_is_a_y_n_advanced_variable_defaulting_to_y(self):
+        with mock_gtk(fresh=True):
+            import backup_page
+
+            self.assertIn("autoproceed", backup_page.ADVANCED_VARIABLES)
+            self.assertIn("autoproceed", backup_page.YN_VARIABLES)
+            self.assertEqual(backup_page.BACKUP_DEFAULTS["variables"]["autoproceed"], "Y")
+
     def test_releaseholds_tags_in_advanced_variables(self):
         with mock_gtk(fresh=True):
             import backup_page

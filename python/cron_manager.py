@@ -13,7 +13,7 @@ from backup_config import log_msg
 from config_core import get_paths_config, get_settings_backup_config
 from logrotate_manager import build_logrotate_content, write_logrotate_file
 from path_utils import find_script, get_profile_runner_path
-from paths import get_cron_file_path, get_profile_lock_dir
+from paths import get_cron_file_path, get_log_dir, get_profile_lock_dir
 from profile_manager import list_profiles
 
 CRON_FILE = get_cron_file_path()
@@ -156,8 +156,9 @@ def converge_scheduler_files(config):
     runs into the cron log, and a missing logrotate drop-in leaves it
     unrotated.  GUI startup and every scheduled-runner start call this to
     re-derive the expected content and rewrite a drop-in only when it
-    differs; healthy files are left byte- and mtime-identical.  Missing
-    drop-ins are created only when active profiles exist.
+    differs; healthy files are left byte- and mtime-identical.  A missing
+    cron drop-in is created only when active profiles exist; a missing
+    logrotate drop-in is also created when the log directory exists.
 
     Best-effort: an unwritable target is logged and skipped so a manual
     non-root run cannot fail because of it.  Returns the list of
@@ -181,7 +182,11 @@ def converge_scheduler_files(config):
         except OSError as e:
             log_msg(f"WARN: Cron drop-in not converged: {e}")
     expected_logrotate = build_logrotate_content(paths_cfg)
-    if _content_differs(paths_cfg["logrotate_file"], expected_logrotate, has_active):
+    # Rotation is needed wherever the persistent logs are written, not only
+    # where profiles are scheduled: a host with a log directory gets the
+    # drop-in even with no active profile.
+    create_logrotate = has_active or os.path.isdir(get_log_dir())
+    if _content_differs(paths_cfg["logrotate_file"], expected_logrotate, create_logrotate):
         try:
             write_logrotate_file(paths_cfg)
             actions.append(("logrotate", "rewritten"))

@@ -356,6 +356,11 @@ class TestBuildOffsiteStepCommand(unittest.TestCase):
         self.assertIn('transfer_rate_limit="100M"', script)
         self.assertIn('applyholds="N"', script)
 
+    def test_autoproceed_follows_the_variable(self):
+        script = self._build({"autoproceed": "N"}).command[2]
+        self.assertIn('autoproceed="N"', script)
+        self.assertNotIn('autoproceed="Y"', script)
+
     def test_includes_startwith_and_endwith(self):
         step = self._build({"startwith": "vm", "endwith": "disk"})
         script = step.command[2]

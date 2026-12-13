@@ -1786,6 +1786,144 @@ class TestRewriteData(unittest.TestCase):
         )
         app.ctx.zfs_caps.supports_pool_feature.assert_called_once_with("pool1", "physical_rewrite")
 
+    # ---- fallback to the Migrate copy-and-swap -----------------------------
+
+    def test_rewrite_blockers_name_each_cause(self):
+        pd = _import_profile_dialogs()
+        app = self._supported_app()
+        datasets = [
+            {"name": "pool1/data", "type": "filesystem"},
+            {"name": "pool1/vol0", "type": "volume"},
+        ]
+        self.assertEqual(pd.rewrite_blockers(app, datasets), {"pool1/vol0": pd.BLOCK_VOLUME})
+
+        app.ctx.zfs_caps.supports_pool_feature.return_value = False
+        self.assertEqual(
+            pd.rewrite_blockers(app, datasets),
+            {"pool1/data": pd.BLOCK_FEATURE, "pool1/vol0": pd.BLOCK_VOLUME},
+        )
+
+        app.ctx.zfs_caps.supports.return_value = False
+        app.ctx.zfs_caps.supports_pool_feature.reset_mock()
+        self.assertEqual(
+            pd.rewrite_blockers(app, datasets),
+            {"pool1/data": pd.BLOCK_VERSION, "pool1/vol0": pd.BLOCK_VOLUME},
+        )
+        # An OpenZFS without zfs rewrite never reaches the pool feature.
+        app.ctx.zfs_caps.supports_pool_feature.assert_not_called()
+
+    def test_rewrite_blockers_read_each_pool_feature_once(self):
+        pd = _import_profile_dialogs()
+        app = self._supported_app()
+        datasets = [
+            {"name": "pool1/a", "type": "filesystem"},
+            {"name": "pool1/b", "type": "filesystem"},
+            {"name": "pool2/c", "type": "filesystem"},
+        ]
+        self.assertEqual(pd.rewrite_blockers(app, datasets), {})
+        self.assertEqual(
+            [c.args for c in app.ctx.zfs_caps.supports_pool_feature.call_args_list],
+            [("pool1", "physical_rewrite"), ("pool2", "physical_rewrite")],
+        )
+
+    def test_rewrite_blocker_reasons_one_per_cause(self):
+        pd = _import_profile_dialogs()
+        app = self._supported_app()
+        app.ctx.zfs_caps.requires.return_value = "requires OpenZFS 2.3.4+"
+        reasons = pd.rewrite_blocker_reasons(
+            app,
+            {
+                "pool1/vol0": pd.BLOCK_VOLUME,
+                "pool1/a": pd.BLOCK_VERSION,
+                "pool1/b": pd.BLOCK_VERSION,
+                "pool2/c": pd.BLOCK_FEATURE,
+                "pool2/d": pd.BLOCK_FEATURE,
+            },
+        )
+        self.assertEqual(len(reasons), 3)
+        self.assertIn("pool1/vol0", reasons[0])
+        self.assertEqual(reasons[1], "zfs rewrite requires OpenZFS 2.3.4+")
+        self.assertIn("pool pool2 lacks the physical_rewrite feature", reasons[2])
+
+    def test_rewrite_data_hands_a_volume_to_the_fallback(self):
+        pd = _import_profile_dialogs()
+        app = self._supported_app("pool1/vol0", "volume")
+        datasets = [{"name": "pool1/vol0", "type": "volume"}]
+        fallback = MagicMock()
+
+        with capture_logs() as logs:
+            pd.on_rewrite_data(app, datasets, fallback=fallback)
+
+        fallback.assert_called_once()
+        self.assertEqual(fallback.call_args.args[0], datasets)
+        self.assertIn("pool1/vol0", fallback.call_args.args[1][0])
+        self.assertFalse(app.dataset_runner.running)
+        self.assertEqual(logs, [])
+
+    def test_rewrite_data_hands_old_openzfs_to_the_fallback(self):
+        pd = _import_profile_dialogs()
+        app = self._supported_app()
+        app.ctx.zfs_caps.supports.return_value = False
+        app.ctx.zfs_caps.requires.return_value = "requires OpenZFS 2.3.4+"
+        datasets = [{"name": "pool1/data", "type": "filesystem"}]
+        fallback = MagicMock()
+
+        pd.on_rewrite_data(app, datasets, fallback=fallback)
+
+        fallback.assert_called_once_with(datasets, ["zfs rewrite requires OpenZFS 2.3.4+"])
+
+    def test_rewrite_data_hands_a_missing_pool_feature_to_the_fallback(self):
+        pd = _import_profile_dialogs()
+        app = self._supported_app()
+        app.ctx.zfs_caps.supports_pool_feature.return_value = False
+        datasets = [{"name": "pool1/data", "type": "filesystem"}]
+        fallback = MagicMock()
+
+        pd.on_rewrite_data(app, datasets, fallback=fallback)
+
+        fallback.assert_called_once()
+        self.assertIn("physical_rewrite", fallback.call_args.args[1][0])
+
+    def test_rewrite_data_refuses_a_mixed_selection_instead_of_handing_it_over(self):
+        pd = _import_profile_dialogs()
+        app = self._supported_app()
+        datasets = [
+            {"name": "pool1/data", "type": "filesystem"},
+            {"name": "pool1/vol0", "type": "volume"},
+        ]
+        fallback = MagicMock()
+
+        with capture_logs() as logs:
+            pd.on_rewrite_data(app, datasets, fallback=fallback)
+
+        fallback.assert_not_called()
+        self.assertFalse(app.dataset_runner.running)
+        self.assertTrue(
+            any(
+                "cannot act on pool1/vol0" in line and "run them separately" in line
+                for line in logs
+            ),
+            logs,
+        )
+
+    def test_rewrite_data_does_not_use_the_fallback_when_rewrite_can_run(self):
+        pd = _import_profile_dialogs()
+        app = self._supported_app()
+        datasets = [{"name": "pool1/data", "type": "filesystem"}]
+        fallback = MagicMock()
+
+        with (
+            patch.object(
+                pd.Gtk,
+                "MessageDialog",
+                return_value=MagicMock(run=MagicMock(return_value=pd.Gtk.ResponseType.NO)),
+            ),
+            capture_logs(),
+        ):
+            pd.on_rewrite_data(app, datasets, fallback=fallback)
+
+        fallback.assert_not_called()
+
     def test_rewrite_data_multiple_datasets_runs_sequential_steps(self):
         pd = _import_profile_dialogs()
         app = _make_app()

@@ -16,7 +16,8 @@ gi.require_version("Gtk", "3.0")
 from backup_config import MSG_LEVELS, log_msg, set_log_sink
 from gi.repository import Gdk, GLib, Gtk, Pango
 from logging_config import DEFAULT_MSG_LEVEL
-from zfs_repository import get_default_repository, zvol_device_path
+from mount_diagnostics import unmountable_signature
+from zfs_repository import block_device_id, get_default_repository, zvol_device_path
 
 
 def set_monospace_font(renderer):
@@ -920,10 +921,12 @@ def reload_row_children(store, tree_iter, repo=None):
 
 
 def load_volume_loop_children(store, vol_iter, vol_name, repo=None):
-    """Append loop-partition rows under a volume row; return True if any added.
+    """Append loop-partition rows under a volume (or volume snapshot) row.
 
-    Does nothing when the volume has no loop device attached. Partition rows
-    are leaves: the Type column holds the filesystem type, or the literal
+    *vol_name* is the full name of the zvol or of one of its snapshots
+    (``pool/vol@snap``): both are attached through a ``/dev/zvol/...`` device.
+    Does nothing when no loop device is attached to it. Partition rows are
+    leaves: the Type column holds the filesystem type, or the literal
     "No filesystem" when no filesystem is detected.
     """
     repo = repo or get_default_repository()
@@ -1035,9 +1038,10 @@ def load_dataset_children(store, ds_iter, ds_name, repo=None):
         children = repo.list_datasets(pool=ds_name, depth=1)
         children = [row for row in children if row.name != ds_name and row.ds_type != "snapshot"]
         # Volumes report mounted='-' from ZFS; their mounted flag is the
-        # loop-attach state, resolved with one bulk losetup listing.
+        # loop-attach state, resolved with one bulk losetup listing that is
+        # matched by device id (the listing names the resolved /dev/zd device).
         loop_attached = (
-            repo.loop_attached_paths()
+            repo.loop_attached_backing_ids()
             if any(row.ds_type == "volume" for row in children)
             else set()
         )
@@ -1046,7 +1050,7 @@ def load_dataset_children(store, ds_iter, ds_name, repo=None):
             origin_val = row.origin if row.origin != "-" else ""
             short_name = row.name.rsplit("/", 1)[-1]
             if row.ds_type == "volume":
-                mounted = zvol_device_path(row.name) in loop_attached
+                mounted = block_device_id(zvol_device_path(row.name)) in loop_attached
             else:
                 mounted = row.mounted == "yes"
             fg_color = _row_fg_color(mounted, row.ds_type)
@@ -1063,8 +1067,16 @@ def load_dataset_children(store, ds_iter, ds_name, repo=None):
 
 
 def load_snapshot_children(store, snap_iter, snap_name, repo=None):
-    """Load holds for a snapshot."""
+    """Load holds for a snapshot — and its loop partitions for a mounted volume snapshot.
+
+    *snap_name* is the full ``dataset@snapshot`` name. A snapshot of a volume
+    that is loop-attached lists its partitions first, exactly as a mounted
+    volume does; its holds follow.
+    """
     repo = repo or get_default_repository()
+    parent_iter = store.iter_parent(snap_iter)
+    if parent_iter is not None and store.get_value(parent_iter, 2) == "volume":
+        load_volume_loop_children(store, snap_iter, snap_name, repo=repo)
     try:
         for hold in repo.list_holds(snap_name):
             store.append(
@@ -2820,6 +2832,31 @@ def _row_origin(model, tree_iter):
     return origin or ""
 
 
+def _loop_owner(model, tree_iter, name):
+    """Return (volume, snapshot or None) for a loop-partition row, else None.
+
+    The row is a child of a volume row or of one of that volume's snapshot
+    rows, and is named like "loop0" or "loop0p1": "loop" + device number,
+    optionally followed by "p" and a partition number. The regex matches
+    exactly that shape so snapshot or dataset children of a volume are never
+    misclassified.
+    """
+    if not re.fullmatch(r"loop\d+(p\d+)?", name):
+        return None
+    parent_iter = model.iter_parent(tree_iter)
+    if parent_iter is None:
+        return None
+    parent_type = model.get_value(parent_iter, 2)
+    parent_name = model.get_value(parent_iter, 0)
+    if parent_type == "volume":
+        return build_full_dataset_name(model, parent_iter), None
+    if parent_type == "snapshot" and isinstance(parent_name, str):
+        volume_iter = model.iter_parent(parent_iter)
+        if volume_iter is not None and model.get_value(volume_iter, 2) == "volume":
+            return build_full_dataset_name(model, volume_iter), parent_name.lstrip("@")
+    return None
+
+
 def get_tree_selection_items(view):
     """Get structured list of selected items from the datasets tree.
 
@@ -2835,6 +2872,7 @@ def get_tree_selection_items(view):
                             "dataset": full_dataset, "mounted": bool}
       {"type": "volume-partition", "name": loop partition (e.g. loop0p1),
                             "device": /dev/loop0p1, "volume": full volume,
+                            "snapshot": snap_short, only under a volume snapshot,
                             "fstype": fs type or "No filesystem",
                             "has_filesystem": bool, "mounted": bool}
     """
@@ -2849,29 +2887,24 @@ def get_tree_selection_items(view):
         ds_type = model.get_value(tree_iter, 2)
         mounted = model.get_value(tree_iter, 8)
 
-        parent_iter = model.iter_parent(tree_iter)
-        # Loop-partition child rows under a volume are named like "loop0" or
-        # "loop0p1": "loop" + device number, optionally followed by "p" and a
-        # partition number. The regex matches exactly that shape so snapshot
-        # or dataset children of a volume are never misclassified.
-        if (
-            parent_iter is not None
-            and model.get_value(parent_iter, 2) == "volume"
-            and re.fullmatch(r"loop\d+(p\d+)?", name)
-        ):
-            volume = build_full_dataset_name(model, parent_iter)
-            items.append(
-                {
-                    "type": "volume-partition",
-                    "name": name,
-                    "device": f"/dev/{name}",
-                    "volume": volume,
-                    "zfs_type": ds_type,
-                    "fstype": ds_type,
-                    "has_filesystem": ds_type not in ("", "No filesystem"),
-                    "mounted": mounted,
-                }
-            )
+        loop_owner = _loop_owner(model, tree_iter, name)
+        if loop_owner is not None:
+            volume, snapshot = loop_owner
+            item = {
+                "type": "volume-partition",
+                "name": name,
+                "device": f"/dev/{name}",
+                "volume": volume,
+                "zfs_type": ds_type,
+                "fstype": ds_type,
+                # A blkid signature such as swap or LVM2_member is not a filesystem.
+                "has_filesystem": ds_type not in ("", "No filesystem")
+                and unmountable_signature(ds_type) is None,
+                "mounted": mounted,
+            }
+            if snapshot is not None:
+                item["snapshot"] = snapshot
+            items.append(item)
         elif ds_type == "hold":
             parent_iter = model.iter_parent(tree_iter)
             snap_name = model.get_value(parent_iter, 0).lstrip("@")

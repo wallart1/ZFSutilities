@@ -406,6 +406,26 @@ class TestBuildRestoreCommand(unittest.TestCase):
         script = " ".join(step.command)
         self.assertIn('verify_after_transfer="Y"', script)
 
+    def _part1_autoproceed_script(self, advanced_vars):
+        step = rr.build_restore_command(
+            source="backuppool/threeamigos/proxmox",
+            removequalifiers=1,
+            destfs="threeamigos",
+            parent_dir="/usr/local/lib/zfsutilities/current/bin",
+            advanced_vars=advanced_vars,
+        )
+        return " ".join(step.command)
+
+    def test_autoproceed_defaults_to_n_for_part_one(self):
+        script = self._part1_autoproceed_script({})
+        self.assertIn('commsnap_mostrecent="OLDEST"; autoproceed="N"; send-receive', script)
+
+    def test_autoproceed_setting_reaches_part_one_only(self):
+        script = self._part1_autoproceed_script({"autoproceed": "Y"})
+        self.assertIn('commsnap_mostrecent="OLDEST"; autoproceed="Y"; send-receive', script)
+        # Part two is unchanged: its dataset list was confirmed in part one.
+        self.assertIn('commsnap_mostrecent=""; autoproceed="Y"; ', script)
+
     def test_transfer_rate_limit_defaults_to_empty(self):
         step = rr.build_restore_command(
             source="backuppool/threeamigos/proxmox",

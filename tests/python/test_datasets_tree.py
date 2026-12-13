@@ -1,9 +1,11 @@
 """Tests for datasets tree lazy loading in gui_helpers.py."""
 
 import os
+import stat
 import subprocess
 import sys
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 REPO_ROOT = os.path.realpath(os.path.join(os.path.dirname(__file__), "../.."))
@@ -45,6 +47,19 @@ def _make_repo(stdout_map):
 
     repo._run = _run
     return repo
+
+
+# One block device under its two names: the kernel's /dev/zd node, which a
+# loop listing prints, and the /dev/zvol link the GUI attached through.
+_ZVOL_STAT = SimpleNamespace(st_mode=stat.S_IFBLK | 0o660, st_rdev=230 * 256 + 432)
+_ZVOL_DEVICES = {"/dev/zd432": _ZVOL_STAT, "/dev/zvol/threeamigos/proxmox/vm-100": _ZVOL_STAT}
+
+
+def _zvol_stat(path):
+    """os.stat for the device table above; anything else does not exist."""
+    if path not in _ZVOL_DEVICES:
+        raise FileNotFoundError(path)
+    return _ZVOL_DEVICES[path]
 
 
 class TestDatasetRowExpansion(unittest.TestCase):
@@ -116,7 +131,12 @@ class TestDatasetRowExpansion(unittest.TestCase):
         self.assertEqual(store.get_value(child, 9), UNMOUNTED_FG)
 
     def test_expansion_untints_loop_attached_volume_child(self):
-        """A volume whose zvol path has a loop device attached renders mounted."""
+        """A volume whose device has a loop device attached renders mounted.
+
+        The listing names the resolved /dev/zd device — what util-linux 2.40
+        and later print for a backing file attached through its /dev/zvol
+        path — so the row is matched by device id, never by the listed name.
+        """
         repo = _make_repo(
             {
                 f"{SNAPSHOT_CMD} threeamigos/proxmox": "",
@@ -124,12 +144,13 @@ class TestDatasetRowExpansion(unittest.TestCase):
                     "threeamigos/proxmox\t2025-01-01\tfilesystem\t100G\t500G\t50G\t-\t-\tyes\n"
                     "threeamigos/proxmox/vm-100\t2025-01-01\tvolume\t5G\t-\t5G\t-\t-\t-\n"
                 ),
-                LOOP_LIST_CMD: "/dev/zvol/threeamigos/proxmox/vm-100\n",
+                LOOP_LIST_CMD: "/dev/zd432\n",
             }
         )
         store, view, ds = self._tree_with_dataset()
         view._zfs_repo = repo
-        on_row_expanded(view, ds, store.get_path(ds))
+        with patch("zfs_repository.os.stat", side_effect=_zvol_stat):
+            on_row_expanded(view, ds, store.get_path(ds))
 
         child = store.iter_children(ds)
         while child and store.get_value(child, 2) != "volume":
@@ -679,3 +700,119 @@ class TestVolumeLoopExpansion(unittest.TestCase):
             names.append(store.get_value(child, 0))
             child = store.iter_next(child)
         self.assertEqual(names, ["(empty)"])
+
+
+def _tree_with_volume_snapshot():
+    """Pool root with a volume and one of its snapshots, ready for expansion."""
+    store = Gtk.TreeStore(str, str, str, str, str, str, str, bool, bool, str)
+    root = store.append(None, ["threeamigos", "", "", "", "", "", "", False, True, None])
+    vol = store.append(root, ["vm-100", "", "volume", "", "", "", "", True, False, None])
+    snap = store.append(
+        vol, ["@snap1", "2025-01-01", "snapshot", "0B", "-", "5G", "", False, False, None]
+    )
+    store.append(snap, ["(loading...)", "", "", "", "", "", "", True, False, None])
+    view = Gtk.TreeView(model=store)
+    return store, view, snap
+
+
+def _children(store, parent):
+    child = store.iter_children(parent)
+    while child:
+        yield child
+        child = store.iter_next(child)
+
+
+class TestVolumeSnapshotLoopExpansion(unittest.TestCase):
+    """A loop-attached volume snapshot lists its partitions, like a volume."""
+
+    _SNAP = "threeamigos/vm-100@snap1"
+    _SNAP_FIND_CMD = "losetup -j /dev/zvol/threeamigos/vm-100@snap1"
+    _SNAP_LSBLK_CMD = "lsblk --json --output NAME,TYPE,FSTYPE,MOUNTPOINT,SIZE /dev/loop1"
+    _SNAP_LSBLK = """
+    {
+      "blockdevices": [
+        {
+          "name": "loop1", "type": "loop", "fstype": null, "mountpoint": null,
+          "children": [
+            {"name": "loop1p1", "type": "part", "fstype": "ext4",
+             "mountpoint": null, "size": "4G"},
+            {"name": "loop1p2", "type": "part", "fstype": "swap",
+             "mountpoint": null, "size": "1G"}
+          ]
+        }
+      ]
+    }
+    """
+
+    def _attached_repo(self):
+        return _make_repo(
+            {
+                self._SNAP_FIND_CMD: "/dev/loop1: []: (/dev/zvol/threeamigos/vm-100@snap1)\n",
+                self._SNAP_LSBLK_CMD: self._SNAP_LSBLK,
+            }
+        )
+
+    def _names(self, store, parent):
+        return [store.get_value(child, 0) for child in _children(store, parent)]
+
+    def test_snapshot_row_full_name_is_dataset_at_snapshot(self):
+        store, _view, snap = _tree_with_volume_snapshot()
+        self.assertEqual(build_full_dataset_name(store, snap), self._SNAP)
+
+    def test_expansion_lists_the_snapshot_partitions(self):
+        store, view, snap = _tree_with_volume_snapshot()
+        view._zfs_repo = self._attached_repo()
+        on_row_expanded(view, snap, store.get_path(snap))
+
+        self.assertEqual(self._names(store, snap), ["loop1p1", "loop1p2"])
+
+    def test_expansion_without_loop_shows_the_holds_placeholder(self):
+        store, view, snap = _tree_with_volume_snapshot()
+        view._zfs_repo = _make_repo({})  # losetup -j returns nothing
+        on_row_expanded(view, snap, store.get_path(snap))
+
+        self.assertEqual(self._names(store, snap), ["(no holds)"])
+
+    def test_selection_items_for_snapshot_partitions(self):
+        store, view, snap = _tree_with_volume_snapshot()
+        view._zfs_repo = self._attached_repo()
+        on_row_expanded(view, snap, store.get_path(snap))
+        selection = view.get_selection()
+        filesystem, swap = _children(store, snap)
+
+        selection.get_selected_rows = lambda: (store, [store.get_path(filesystem)])
+        item = get_tree_selection_items(view)[0]
+        self.assertEqual(
+            item,
+            {
+                "type": "volume-partition",
+                "name": "loop1p1",
+                "device": "/dev/loop1p1",
+                "volume": "threeamigos/vm-100",
+                "zfs_type": "ext4",
+                "fstype": "ext4",
+                "has_filesystem": True,
+                "mounted": False,
+                "snapshot": "snap1",
+            },
+        )
+
+        # A swap signature is shown as what it is and is not a filesystem.
+        selection.get_selected_rows = lambda: (store, [store.get_path(swap)])
+        item = get_tree_selection_items(view)[0]
+        self.assertEqual(item["snapshot"], "snap1")
+        self.assertEqual(item["fstype"], "swap")
+        self.assertFalse(item["has_filesystem"])
+
+    def test_selection_item_for_a_volume_partition_signature(self):
+        store, view, vol = _tree_with_volume()
+        swap = store.append(vol, ["loop0p2", "", "swap", "", "", "", "", True, False, None])
+        selection = view.get_selection()
+        selection.get_selected_rows = lambda: (store, [store.get_path(swap)])
+
+        item = get_tree_selection_items(view)[0]
+
+        self.assertEqual(item["type"], "volume-partition")
+        self.assertNotIn("snapshot", item)
+        self.assertEqual(item["fstype"], "swap")
+        self.assertFalse(item["has_filesystem"])

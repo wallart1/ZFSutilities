@@ -324,10 +324,45 @@ itf_runlock_status() {
         echo "  free"
         return 0
     fi
+    local state=held
     if ( exec 9>>"$lock" && flock -n 9 ) 2>/dev/null; then
+        state=free
         echo "  free"
     else
         echo "  held — $(itf_runlock_holder)"
+    fi
+    _itf_runlock_status_holder "$lock" "$state"
+    return 0
+}
+
+# _itf_runlock_status_holder <lock> <held|free>
+#
+# The recorded holder's own view, so `itf status` and a run's
+# lock-timeline.txt (lockprobe-lib.sh) tell the same story.  Held: names
+# the pid's liveness and whether its fd 9 is the lock file.  Free: says
+# something only for the contradiction — the recorded pid is alive and
+# is an itf driver, yet the lock is free (a recycled pid that runs
+# something else stays silent).
+_itf_runlock_status_holder() {
+    local lock="$1" state="$2" hpid fd9="no" target lockreal cmd
+    hpid="$(itf_runlock_holder | sed -n 's/.*| pid \([0-9][0-9]*\) |.*/\1/p')"
+    [[ -n "$hpid" ]] || return 0
+    if ! kill -0 "$hpid" 2>/dev/null; then
+        [[ "$state" == "held" ]] \
+            && echo "  recorded holder pid $hpid is not running (the lock is held by a descendant that inherited fd 9)"
+        return 0
+    fi
+    target="$(readlink "/proc/$hpid/fd/9" 2>/dev/null)" || target=""
+    lockreal="$(readlink -f "$lock" 2>/dev/null)" || lockreal=""
+    [[ -n "$target" && "$target" == "$lockreal" ]] && fd9="yes"
+    if [[ "$state" == "held" ]]; then
+        echo "  recorded holder pid $hpid is alive; its fd 9 is the lock file: $fd9"
+        return 0
+    fi
+    cmd="$(ps -o cmd= -p "$hpid" 2>/dev/null)" || cmd=""
+    if [[ "$cmd" == *itf* ]]; then
+        echo "  ANOMALY: lock free, yet recorded holder pid $hpid is alive" \
+            "(fd 9 is the lock file: $fd9) — see lock-timeline.txt in its run dir"
     fi
     return 0
 }

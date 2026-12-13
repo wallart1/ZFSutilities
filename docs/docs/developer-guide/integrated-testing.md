@@ -924,6 +924,42 @@ answers or the GUI disappears.
 
 j29 is dev-tarball only.
 
+## Mounting volumes and their snapshots on real pools (j31)
+
+**j31-zvol-snapshot-mount** proves the Datasets page's volume and
+volume-snapshot mounts where they can only be proven: on a live kernel with
+real ZFS. It clones a baseline, creates the test pools and pushes today's
+tree to `/root/ZFSutilities`. `ITF_JOURNEY_TEMPLATE` selects the baseline:
+`storage` (the default) or `compute`, which puts the proofs on the PVE kernel
+and OpenZFS that the production nodes run. A guest driver imports the tree's
+`ZfsRepository`, `zvol_snapshot_devices` and `mount_diagnostics` and drives
+real devices with them. Nothing is installed and no product file is patched.
+
+- **The world.** A zvol holds ext4, swap and btrfs partitions. The ext4 and
+  btrfs partitions are mounted read-write, the shape of a running VM's disk.
+- **The live ext4.** A plain read-only mount is refused. The kernel's own
+  lines explain the refusal, the page's mount options mount the partition,
+  and a write through the mount fails.
+- **The snapshot.** The exposure module sets `snapdev=visible` on the
+  in-use volume. The snapshot device is read-only in the kernel. Its
+  partitions mount read-only with a clean kernel log, and the release
+  restores the volume's setting.
+- **The record.** A local setting is restored by value. A volume with a
+  snapshot still attached keeps its exposure when the crash reconcile runs,
+  and is released once the last snapshot detaches.
+- **Receive during an exposure.** Two incremental receives land in a volume
+  while one of its snapshots is exposed and attached. An exposed snapshot
+  that nothing is attached to is destroyed like any other.
+- **The busy diagnosis.** `zfs-diagnose-busy` names the loop device as the
+  holder. Unattended, it only reports. Attended, its remedy unmounts and
+  detaches.
+
+A step that disproves a premise fails loudly: the journey never adapts its
+expectation to what it measured. Each guest step runs under
+`ITF_J31_STEP_CAP` seconds (900 by default).
+
+j31 is dev-tarball only.
+
 ## Fast fix verification: `journey run --rerun`
 
 Fix-verify loops are the daily routine of the repair workflow, and the
@@ -993,6 +1029,10 @@ instantly: there is no stale-lock state and no cleanup command. This
 lock is deliberately not ZFSutilities's dataset lock manager — that one
 keys by ZFS dataset for root-run ZFSutilities operations, while this one
 keys by dev host and must work for the unprivileged orchestrator.
+This lock guards the lab, not the dev host's cores and memory. A full
+`tests/run-tests` run takes a separate lock of its own, described in
+[Full runs take the machine-wide run lock](testing.md#full-runs-take-the-machine-wide-run-lock),
+so a journey and a full test run never wait for each other.
 
 The flock blocks dev-side processes only; the run's guests live on the
 base host VMs and do not die if the dev host dies. After a mid-run dev
@@ -1004,6 +1044,43 @@ start, naming each leftover and its two recoveries (reuse with
 `itf journey run <same> --rerun`, discard with `itf guest destroy`).
 The base host is the authority — that is what makes the check correct
 across dev restarts.
+
+### Lock evidence trail: `lock-timeline.txt`
+
+The lock must stay held until the driver process exits, verdict-time
+guest teardown included. An observer who reports "the lock is free but
+the run is still tearing down" is therefore reporting a contradiction.
+Every run that takes the lock records the evidence needed to settle it.
+
+The file `lock-timeline.txt` lands in the run directory next to
+`report.md`. `lib/lockprobe-lib.sh` writes one block per snapshot. A
+snapshot is taken at each phase boundary (`run-start`,
+`journey-main-returned`, `verdict-teardown-begin`,
+`verdict-teardown-end`, `report-finished`) and by a background sampler
+in between. Each block pairs two views:
+
+- **The kernel's view of the lock.** A non-blocking flock probe reads
+  `HELD` or `FREE`. The block also carries the matching `/proc/locks`
+  lines and the `fuser`/`lsof` holders.
+- **The recorded holder's view.** The block reads the pid from the lock
+  file's first line. It then notes whether that process is alive,
+  whether its fd 9 points at the lock file, and the run's process tree.
+
+A block with `lock-probe: FREE` and `holder-pid-alive: yes` for the
+run's own pid is the contradiction. `report.md` gets an INFO step
+`lock timeline` that names the file. It adds an INFO step `lock anomaly`
+only when such a block exists. Neither step changes the verdict.
+`itf status` shows the same holder facts and prints `ANOMALY` when the
+lock is free while an `itf` process still holds the recorded pid.
+
+The probes only observe. Each external call is bounded by `timeout`,
+and the sampler runs with fd 9 closed, so it can never keep the lock
+held itself. It ends when the run's process is gone.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `ITF_LOCKPROBE_INTERVAL` | `5` | Seconds between sampler snapshots. `0` turns the sampler off; phase snapshots remain. |
+| `ITF_LOCKPROBE_MAX` | `14400` | Hard cap on the sampler's lifetime, in seconds. |
 
 Ownership is decided by NAME, not just VMID: every guest is named for
 its run (`itf_guest_qname` — the journey's guest name plus the run

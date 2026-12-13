@@ -242,6 +242,8 @@ code.
 | `get_profiles_dir()`               | Profile directory (created on demand)                                          |
 | `get_history_path()`               | Backup-history JSON file path                                                  |
 | `get_scrub_state_path()`           | Scrub-manager state file path                                                  |
+| `get_snapshot_device_exposure_path()` | Record of the volumes whose snapshot devices are exposed for mounting            |
+| `get_surface_test_state_path()`      | Disk surface-test state file path                                                |
 | `get_snapfile_path(label)`         | Saved next-snapshot file path                                                  |
 | `get_offsite_snapfile_path()`      | Saved offsite next-snapshot file path                                          |
 | `get_run_snapfile_prefix()`        | Transient next-snapshot file prefix                                            |
@@ -348,6 +350,8 @@ and tests easy to mock.
 | `ZfsRepository.dataset_block_properties(pool)` | `recordsize`/`volblocksize` rows for every filesystem/volume under a pool (Alignment view)                                                        |
 | `get_all_properties(dataset)`            | All ZFS properties for *dataset*                                                                                                                       |
 | `set_property(dataset, prop, value)`     | Set a ZFS property; returns success/failure                                                                                                            |
+| `get_property_source(dataset, prop)`       | Return `(value, source)` of a ZFS property                                                                                                               |
+| `inherit_property(dataset, prop)`          | Clear a local ZFS property so it follows its parent again; returns success/failure                                                                       |
 | `export_pool_detailed(pool)`             | Export a pool, returning `(success, stderr)` so callers can diagnose failures                                                                          |
 | `unmount_filesystem(dataset)`            | Unmount one filesystem, returning `(success, stderr)`                                                                                                  |
 | `dataset_for_mountpoint(mountpoint)`     | Resolve the dataset mounted at *mountpoint* (`findmnt` with a `zfs list` fallback)                                                                     |
@@ -355,7 +359,12 @@ and tests easy to mock.
 | `loop_find(zvol_dev)`                    | Return the loop device currently attached to a zvol device, or `None`                                                                                  |
 | `loop_detach(loop_dev)`                  | Detach a loop device (`losetup -d`); returns success/failure                                                                                           |
 | `loop_partitions(loop_dev)`              | Parse `lsblk --json` into `LoopPartition` entries (partitions, or the bare device when there is no partition table)                                    |
+| `wait_for_device(path, timeout_s=30.0)`    | Wait until a device path exists, or the timeout passes; returns success/failure                                                                          |
+| `kernel_messages(since=None)`              | Return the current boot's kernel messages, oldest first (`journalctl`); an unreadable journal gives an empty list                                        |
+| `block_device_id(path)`                     | Return a block device's id (`st_rdev`), or `None` for a missing path or a plain file                                                                          |
+| `loop_attached_backing_ids()`               | Return the device ids behind all attached loop devices, matched by id and never by the listed name (util-linux 2.40 and later list the resolved `/dev/zd` device); empty when losetup fails |
 | `device_mountpoint(device)`              | Return the mountpoint a block device is mounted at, or `None` (`findmnt`)                                                                              |
+| `newest_snapshot(dataset)`                 | Return the short name of the dataset's newest snapshot, or `None` when it has none                                                                       |
 | `build_create_pool_command()`            | Pure `zpool create` argv builder (by-id paths, topology minimums, ashift, `-O` dataset and `-o` pool options from a pool profile)                       |
 | `build_add_vdev_command()`               | Pure `zpool add` argv builder for data and special/log/cache vdevs                                                                                     |
 | `build_attach_command()`                 | Pure `zpool attach` argv builder (mirror grow / RAIDZ expansion)                                                                                       |
@@ -670,7 +679,10 @@ GTK dialog and execution handler for Migrate (see `pool_migrate.py`). A scope
 choice at the top of the dialog switches between **Whole pool** — Migrate Pool,
 the copy-based pool-expansion path described here — and **Selected datasets**
 (see `dataset_migrate_dialogs.py`). The Datasets page's **Migrate…** button
-opens the dialog on the Datasets scope with the selection ticked. The pool
+opens the dialog on the Datasets scope with the selection ticked; Rewrite Data
+reaches the same executor through `rewrite_handoff.py` when `zfs rewrite`
+cannot run, and reuses `pending_migrations_for()` (the unfinished migrations
+of a pool) from here. The pool
 scope collects the source
 pool and destination mode (new disks + topology, or an existing holding
 pool), shows the full step plan, and gates the run behind typed confirmation
@@ -755,6 +767,7 @@ refused property is logged and skipped rather than failing the cutover.
 | `_source_layout_changed()`   | Compare the request's dataset list against a fresh pool listing; abort reason when stale (checked at start and again after the copy phase) |
 | `_source_pool_data_member_disks()` | Source-pool data-vdev member disks only (infra-vdev leaves excluded; drives the holding-mode pre-selection) |
 | `_running_vms_on_pool()`     | Map the pool's zvols to running Proxmox VMs (`qm status` locally or over SSH on the compute host; failures are non-fatal) |
+| `running_vm_using_volume()` | Return the ID of the VM running on one volume, on the same evidence as `_running_vms_on_pool()`; the Datasets page refuses a running VM's live disk with it |
 | `_show_running_vms_warning()` | y/n warning dialog listing running VMs and their disks; declines defer the cutover     |
 | `_show_quiesce_refusal()`    | Quiesce-gate refusal dialog naming each dataset written since the cutover snapshot; Re-check re-queries, Defer preserves the migration state |
 | `_prepare_pool_export()`     | Proactive export preparation: collect blockers, unmount safe filesystems, refuse with a blocker dialog when survivors remain (reuses the Pools-page export machinery) |
@@ -1576,7 +1589,8 @@ under the dataset runner.
 | `show_apply_profile_dialog(app, datasets, pool_has_special)`                 | Preview and confirm applying a workload profile; the picker lists only profiles applicable to the dataset's type            |
 | `on_apply_profile(app, datasets, profile, refresh)`                          | Run the `zfs set` steps for the chosen profile (requires the dialog to have been confirmed) |
 | `show_manage_profiles_dialog(app)` / `show_profile_editor_dialog(app, name)` | Workload profile manager and add/edit dialog                                                |
-| `on_rewrite_data(app, datasets, refresh)`                                    | Run `zfs rewrite -P -r -x -v` on filesystem datasets, one write lock each. Refuses a dataset that is not mounted while its children are mounted beneath it |
+| `on_rewrite_data(app, datasets, refresh, fallback)`                          | Run `zfs rewrite -P -r -x -v` on filesystem datasets, one write lock each. Refuses a dataset that is not mounted while its children are mounted beneath it. When `zfs rewrite` cannot act on every dataset, calls `fallback(datasets, reasons)` (the Migrate hand-off); without a fallback it logs the first cause. A mixed selection is refused |
+| `rewrite_blockers(app, datasets)` / `rewrite_blocker_reasons(app, blockers)` | Which datasets `zfs rewrite` cannot act on (`BLOCK_VOLUME`, `BLOCK_VERSION`, `BLOCK_FEATURE`) and one plain-language reason per cause; the pool feature is read once per pool |
 | `_build_rewrite_command(ds_name, mountpoint, capture_path, results_path, rewrite_log)` | Bash script for one rewrite: mount-if-needed, rewrite with the `-v` file list appended to the Rewrite Data log and counted, restore prior mount state. Refuses to mount over children mounted beneath the mountpoint (FATAL, exit 1) |
 | `_topology_has_special_vdev(topology)`                                       | Whether a pool topology tree contains a special vdev                                        |
 
@@ -1670,6 +1684,36 @@ the copy (optionally with the kept copy), or roll back to the kept copy.
 | `zfs_lock_manager`   | One write lock per dataset for the `zfs set` work                 |
 | `workload_profiles`  | `ZFS_GET_PROPERTIES` for the datasets' live values                |
 | `runner_factory`     | The dataset-action runner                                         |
+
+### `rewrite_handoff.py`
+
+Rewrite Data's way out when `zfs rewrite` cannot run (a volume, OpenZFS
+before 2.3.4, or a pool without `physical_rewrite`): the same job through the
+Migrate engine with every option preset — no profile (Match origin dataset),
+method Rewrite data, pre-migrate copy discarded, no bandwidth limit. Only the
+route is asked, and only when more than one has room. `profile_dialogs`
+cannot import this module (it would be circular through
+`dataset_migrate_dialogs` and `datasets_page`), so the Datasets-page handler
+passes it in as the `fallback` of `on_rewrite_data`.
+
+**Key functions:**
+
+| Function                                                                    | Purpose                                                                                                          |
+| --------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `route_options(pool, facts, selected, holding_pools, pool_free, root_pool)` | The routes that can run — in the pool, then each holding pool — with their plans; when none can, the distinct problems. A parent with children is reported once |
+| `confirm_handoff(app, pool, names, reasons, options)`                       | Say why `zfs rewrite` cannot be used and what happens instead; Cancel is the default; the route picker appears only for several routes; the pool name must be typed. Returns the chosen option or `None` |
+| `on_rewrite_migrate_handoff(app, datasets, reasons)`                        | Refuse what Migrate cannot copy (several pools, a pool root, the root-filesystem pool, an unmanaged pool), offer recovery for an unfinished migration of a selected dataset, then confirm and hand a `DatasetMigrationRequest` to `on_dataset_migrate` |
+
+**Called modules / imported helpers:**
+
+| Module                   | Purpose in this module                                          |
+| ------------------------ | --------------------------------------------------------------- |
+| `dataset_migrate`        | `plan_dataset_migrations`, the request and the preset constants |
+| `dataset_migrate_dialogs` | `load_dataset_facts`, `on_dataset_migrate`, the recovery dialog |
+| `pool_migrate_dialogs`   | `pending_migrations_for`, the root-pool lookup                  |
+| `disks_page`             | `managed_display_pool_names`                                    |
+
+---
 
 ### `pool_growth_dialogs.py`
 
@@ -2714,9 +2758,11 @@ non-root users. The Rewrite Data log is rotated by `copytruncate` instead,
 because a dataset rewrite keeps it open for hours. All paths come from the
 `paths` section of the main configuration file; the drop-in is rewritten
 whenever the cron schedule is saved, converged to the current format at GUI
-startup and at the start of every scheduled run
+startup, at the start of every scheduled run, and once a day from `bashinit`
 (`cron_manager.converge_scheduler_files`), and removed by
-`uninstall-zfsutilities`.
+`uninstall-zfsutilities`. A missing drop-in is created when a profile is
+active or the log directory exists, so a host with no scheduled profile still
+rotates its logs.
 
 **Key functions:**
 
@@ -2730,6 +2776,31 @@ startup and at the start of every scheduled run
 | Module          | Purpose in this module |
 | --------------- | ---------------------- |
 | `backup_config` | `log_msg`              |
+
+---
+
+### `log_maintenance.py`
+
+Daily log housekeeping for hosts where no scheduled runner or GUI runs.
+Session-log pruning and the logrotate drop-in are otherwise driven only by the
+scheduled profile runner and the GUI, so a host that runs just the bash
+command-line tools never pruned its session logs. `bashinit` runs this module
+at most once a day (stamp file `.log-maintenance` in the log directory) for a
+root, directly-executed script. A retention of 0 keeps every session log.
+
+**Key functions:**
+
+| Function                      | Purpose                                                                  |
+| ----------------------------- | ------------------------------------------------------------------------ |
+| `run_log_maintenance(config)` | Prune session logs past `log_retention_days`, then converge the drop-ins |
+| `main()`                      | CLI entry point used by `bashinit`                                       |
+
+**Called modules / imported helpers:**
+
+| Module         | Purpose in this module                                             |
+| -------------- | ------------------------------------------------------------------ |
+| `config_core`  | `load_config`, `get_log_retention_days`, `prune_old_logs`          |
+| `cron_manager` | `converge_scheduler_files`                                         |
 
 ---
 
@@ -2796,7 +2867,8 @@ single pool.
 
 Action handlers for the Datasets tab: snapshot, delete, hold, rollback, browse,
 show-big-stuff, mount, and unmount for filesystems, snapshots, and volume loop
-devices.
+devices. A volume mounts through its live device; a volume snapshot through a
+read-only snapshot device.
 
 **Key functions:**
 
@@ -2805,12 +2877,15 @@ devices.
 | `on_datasets_snapshot()`                                     | Snapshot selected datasets                |
 | `on_datasets_delete()`                                       | Delete selected datasets/snapshots/holds  |
 | `on_datasets_hold()`                                         | Place holds on selected snapshots         |
-| `on_datasets_rollback()`                                     | Rollback a dataset to a selected snapshot |
+| `on_datasets_rollback()`                                     | Rollback a dataset to a selected snapshot; a volume snapshot attached to a loop device is refused until it is unmounted |
 | `on_datasets_browse()`                                       | Open the selected filesystem or snapshot in the default file manager; refuses with a warning when the target is not mounted (or the snapshot's parent is not) or the mountpoint path is unreachable despite `mounted=yes` (orphaned/shadowed mount — the warning points at the Dashboard's Repair Mount Order) |
 | `on_datasets_show_big_stuff()`                               | Run `zfsshowbigstuff` on the selected pool and log the output |
-| `on_datasets_mount()`                                        | Mount selected filesystems/snapshots/volume loop devices (and volume partitions); unmounted ancestors are mounted first (root-first), skipping `canmount=off` ancestors; directly selected `canmount=off` filesystems are skipped the same way; for snapshots whose parent is unmounted, a dialog offers to mount the parent datasets root-first before the snapshots. A target, or an ancestor it would mount, that has reachable mounted children beneath it is refused — the reason names them and points at the Dashboard repair; the check runs before any lock or mount and again once the locks are held, so a child mounted while the locks were waited for is still caught |
+| `on_datasets_mount()`                                        | Mount selected filesystems/snapshots/volume loop devices (and volume partitions); unmounted ancestors are mounted first (root-first), skipping `canmount=off` ancestors; directly selected `canmount=off` filesystems are skipped the same way; for snapshots whose parent is unmounted, a dialog offers to mount the parent datasets root-first before the snapshots. A target, or an ancestor it would mount, that has reachable mounted children beneath it is refused — the reason names them and points at the Dashboard repair; the check runs before any lock or mount and again once the locks are held, so a child mounted while the locks were waited for is still caught. A selected volume snapshot attaches a read-only snapshot device; the live disk of a running VM is refused with an offer to mount a snapshot instead |
 | `on_datasets_unmount()`                                      | Unmount selected filesystems/snapshots/volume loop devices (and volume partitions); mounted children are unmounted first (deepest-first), with automatic recovery of unreachable mounts (remount unmounted parents for orphaned mounts; lift covering ancestors and remount them afterwards for shadowed mounts) |
 | `run_mount_repair(app, scope=None)`                          | Plan a mount-order repair, confirm it with the operator, and execute it with verification; tri-state return (`None` clean, `False` cancelled/failed, `True` success). Called by the Dashboard's **Repair Mount Order** action (whole-system scope) |
+| `_mount_one_volume_snapshot(item, repo, app)`                  | Expose a volume's snapshot devices, then attach one of its snapshots to a read-only loop device |
+| `_refuse_live_disk(app, dataset, vmid)`                        | Refuse the live disk of a running VM and offer its newest snapshot instead |
+| `_detach_loop_device(name, device, repo, app)`                 | Unmount every mounted partition of a loop device, then detach it (volume or volume snapshot) |
 
 **Called modules / imported helpers:**
 
@@ -2820,6 +2895,8 @@ devices.
 | `datasets_page`    | Refresh tree and button sensitivity     |
 | `command_builders` | `BashStep` for destructive operations   |
 | `zfs_lock_manager` | Pre-flight lock checks and direct locks |
+| `mount_diagnostics` | Read-only mount options, kernel-message explanations |
+| `zvol_snapshot_devices` | Temporary exposure of a volume's snapshot devices |
 | `zfs_repository`      | `find_mount_order_problems`, `mount_order_property_fixes`, `mounted_beneath`, `describe_mounted_children`, `lies_beneath` for mount-order detection, the mount guard, and repair planning |
 | `backup_config`    | `log_msg`                               |
 
@@ -2828,6 +2905,62 @@ devices.
 | Structure  | Reference               |
 | ---------- | ----------------------- |
 | `BashStep` | [BashStep][ds-bashstep] |
+
+---
+
+### `mount_diagnostics.py`
+
+Read-only mounts for loop-attached volumes: the mount options per filesystem,
+the signatures that are not a filesystem, and the explanations of kernel
+messages. Pure functions only — no GTK, no subprocess; the kernel lines come
+from `ZfsRepository.kernel_messages()`. A read-only mount never replays a
+journal or log, and every message states what was observed, on which device.
+
+**Key functions:**
+
+| Function                                    | Purpose                                   |
+| ------------------------------------------- | ----------------------------------------- |
+| `readonly_mount_options(fstype)`            | Return the mount type and options for a read-only mount: `ext4` with `noload` for `ext3`/`ext4`, `norecovery` for `xfs` and `f2fs`, plain `ro` otherwise |
+| `unmountable_signature(fstype)`             | Return what a blkid signature is in plain words (a swap area, an LVM physical volume, a LUKS-encrypted container, a RAID member, a ZFS pool member), or `None` for a filesystem |
+| `classify_kernel_line(line)`                | Return a kernel message's family: `cleanup`, `journal`, `tree`, `io`, `superblock`, `unclassified`, or `None` for an informational line |
+| `next_step_for(errors)`                     | Return the next step for a list of kernel error lines; the cause outranks its consequence |
+| `explain_mount_failure(device, stderr, kernel_lines)` | Return a `MountFailure`: the headline, the next step, and the kernel lines that name the device |
+| `kernel_error_review(loop_dev, kernel_lines)` | Return a `KernelErrorReview`: the errors and the cleanup lines logged for a loop device since its last attach, with the next step |
+
+---
+
+### `zvol_snapshot_devices.py`
+
+Temporary exposure of a volume's snapshot devices, so a volume snapshot can
+be mounted. A snapshot has no block device of its own while the volume's
+`snapdev` property is `hidden` (ZFS's default). The module sets the property
+to `visible` for as long as one of the volume's snapshots is loop-attached
+and restores the volume's own setting when the last one detaches. It writes
+the previous setting to `snapshot_device_exposures.json` in the state
+directory before it changes anything, so a GUI crash cannot leave a
+volume exposed. Setting `snapdev` creates and removes only the snapshot
+devices, so the volume itself is untouched while it is in use. Callers hold
+the volume's dataset write lock; the module has no lock of its own. Every
+function returns a one-line reason instead of raising.
+
+**Key functions:**
+
+| Function                                    | Purpose                                   |
+| ------------------------------------------- | ----------------------------------------- |
+| `load_exposures(state_path=None)`           | Return `{volume: {value, source}}` from the state file; a missing or malformed file reads as empty |
+| `save_exposures(exposures, state_path=None)` | Write the record whole and rename it into place; returns success/failure |
+| `snapshot_devices_attached(repo, volume)`   | Return `True` while a loop device is attached to a snapshot of the volume — matched by device id — or when that cannot be read |
+| `expose_volume_snapshots(repo, volume, state_path=None)` | Record the volume's `snapdev` setting, then set it to `visible`; a volume that is already visible is left alone and not recorded |
+| `release_volume_snapshots(repo, volume, state_path=None)` | Restore the recorded setting when no snapshot of the volume is attached; a failed restore keeps the record |
+| `reconcile_volume_snapshots(repo, state_path=None)` | Release every recorded volume with no snapshot attached — the GUI-crash path, run once per GUI start |
+
+**Called modules / imported helpers:**
+
+| Module           | Purpose in this module               |
+| ---------------- | ------------------------------------ |
+| `zfs_repository` | `zvol_device_path` for device paths |
+| `paths`          | The state file's path               |
+| `logging_config` | `log_msg`                           |
 
 ---
 

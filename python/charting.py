@@ -1,13 +1,13 @@
 """Chart renderers for the GTK3 GUI — matplotlib with a Cairo fallback.
 
 Implements the GUI charting decision recorded in
-docs/docs/developer-guide/charting.md (Task 2.3 spike): charts render at
+docs/docs/developer-guide/charting.md: charts render at
 high quality through matplotlib embedded via ``FigureCanvasGTK3Agg``, and
 the Cairo-drawn ``RollingChart`` in memory_page stays in the tree as the
 fallback renderer for hosts without the optional package.
 ``create_rolling_chart()`` picks the renderer once per process.
 
-Rules the spike established, enforced by this module:
+Rules the charting decision established, enforced by this module:
 
 * matplotlib is imported lazily at chart-construction time, never at
   module level.  The test suites import this module under the
@@ -500,7 +500,8 @@ class MatplotlibRollingChart:
         # for the next data append.
         self._legend_labels = list(self.series_names)
         # One static layout at build time — never constrained_layout, which
-        # re-solves on every draw and tripled the redraw cost in the spike.
+        # re-solves on every draw and tripled the redraw cost when measured
+        # (see the charting decision record).
         # Canvas-size changes re-solve in _on_size_allocate (build-time
         # margins are figure fractions; they would drift at other sizes).
         fig.tight_layout(pad=0.4)
@@ -736,8 +737,8 @@ class MatplotlibBlocksizeLadder:
     block, and rung colour carries the verdict (see
     ``LADDER_STATE_COLORS``). ``update(pools)`` rebuilds the axes — the
     Alignment view refreshes at the page's 1-300 s cadence, where a warm
-    full redraw is well within the budget measured in the charting spike
-    — and re-requests the widget height from the shared row geometry, so
+    full redraw is well within the budget recorded for the charting
+    decision — and re-requests the widget height from the shared row geometry, so
     the ladder grows and shrinks with its row set only. The axes layout
     is re-solved whenever the canvas allocation size changes (see
     ``_on_size_allocate``): ``tight_layout`` margins are figure-fraction
@@ -959,8 +960,9 @@ class MatplotlibBlocksizeLadder:
         if rows != self._rows_rendered:
             # Labels enter and leave with rows, so the left margin needs a
             # fresh layout when the row set changes — never per refresh
-            # (constrained_layout stays banned; see the spike). Canvas-size
-            # changes get their own re-solve in _on_size_allocate.
+            # (constrained_layout stays banned; see the charting decision
+            # record). Canvas-size changes get their own re-solve in
+            # _on_size_allocate.
             self._fig.tight_layout(pad=0.4)
             self._rows_rendered = rows
             self._height = ladder_pixel_height(self._pools)

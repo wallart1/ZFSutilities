@@ -528,7 +528,8 @@ PAGE_SPECS = {
                 "_ds_rewrite_data_btn",
                 (
                     "Rewrite a filesystem's existing blocks to match its compression, "
-                    "checksum, and copies settings."
+                    "checksum, and copies settings. Where zfs rewrite cannot run, "
+                    "copies the dataset with Migrate instead, after you confirm."
                 ),
             ),
             (

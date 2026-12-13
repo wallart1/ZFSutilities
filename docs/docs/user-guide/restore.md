@@ -291,9 +291,14 @@ when the restore finishes.
 
 ## Advanced Options
 
-The Restore tab's **Advanced** section exposes two transfer options that are
+The Restore tab's **Advanced** section exposes three transfer options that are
 also available on the Backup and Offsite tabs:
 
+- `autoproceed` — Skip the *Press enter to continue* confirmation that
+  follows the list of datasets to restore (default **N**, which asks once
+  before the Part 1 full copy). **Y** starts the copy without asking. An
+  unattended run continues either way. Part 2 never asks: the list was
+  confirmed in Part 1. Other questions are separate and unaffected.
 - `verify_after_transfer` — Verify the received snapshot after each transfer
   step (default **Y**). When enabled, `zfs-send-receive` compares the `guid`
   ZFS property of the destination snapshot against the source snapshot; a

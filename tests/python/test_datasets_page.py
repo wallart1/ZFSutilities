@@ -5,6 +5,7 @@ import sys
 import unittest
 from contextlib import contextmanager
 from types import SimpleNamespace
+from typing import ClassVar
 from unittest.mock import MagicMock, call, patch
 
 REPO_ROOT = os.path.realpath(os.path.join(os.path.dirname(__file__), "../.."))
@@ -1192,12 +1193,35 @@ class TestVolumeLoopButtonSensitivity(unittest.TestCase):
             "mounted": False,
         }
 
-    def test_volume_snapshot_disables_mount_with_tooltip(self):
-        app = self._make_app([self._snapshot_item("volume")])
-        app._ds_mount_btn.set_sensitive.assert_called_once_with(False)
-        app._ds_mount_btn.set_tooltip_text.assert_called_once_with(
-            "Snapshots of ZFS volumes cannot be mounted"
+    def test_volume_snapshot_enables_mount(self):
+        app = self._make_app([self._snapshot_item("volume")], loop_attached=False)
+        app.ctx.zfs_repository.loop_find.assert_called_once_with(
+            "/dev/zvol/tank/vm-100-disk-0@snap1"
         )
+        app._ds_mount_btn.set_sensitive.assert_called_once_with(True)
+        app._ds_unmount_btn.set_sensitive.assert_called_once_with(False)
+        app._ds_browse_btn.set_sensitive.assert_called_once_with(False)
+        app._ds_mount_btn.set_tooltip_text.assert_called_once_with(self._MOUNT_TOOLTIP)
+
+    def test_attached_volume_snapshot_enables_unmount(self):
+        app = self._make_app([self._snapshot_item("volume")], loop_attached=True)
+        app._ds_mount_btn.set_sensitive.assert_called_once_with(False)
+        app._ds_unmount_btn.set_sensitive.assert_called_once_with(True)
+
+    def test_attached_volume_snapshot_keeps_browse_disabled(self):
+        """A loop-attached volume snapshot row has no browse target of its own."""
+        attached = self._snapshot_item("volume")
+        attached["mounted"] = True
+        app = self._make_app([attached], loop_attached=True)
+        app._ds_unmount_btn.set_sensitive.assert_called_once_with(True)
+        app._ds_browse_btn.set_sensitive.assert_called_once_with(False)
+
+    def test_volume_and_its_snapshot_in_one_selection_keep_mount_enabled(self):
+        app = self._make_app(
+            [self._volume_item(), self._snapshot_item("volume")], loop_attached=False
+        )
+        app._ds_mount_btn.set_sensitive.assert_called_once_with(True)
+        app._ds_unmount_btn.set_sensitive.assert_called_once_with(False)
 
     def test_filesystem_snapshot_enables_mount_and_clears_tooltip(self):
         app = self._make_app([self._snapshot_item("filesystem")])
@@ -1448,6 +1472,9 @@ class TestUpdateMountedStatesVolumePartitions(unittest.TestCase):
 class TestUpdateMountedStatesVolumes(unittest.TestCase):
     """update_mounted_states derives volume rows' mounted flag from loop state."""
 
+    # Each /dev/zvol device and the id the loop listing answers with.
+    _DEVICES: ClassVar[dict[str, int]] = {"/dev/zvol/tank/vm-100-disk-0": 230 * 256 + 432}
+
     def _run_with_loops(self, loop_paths):
         store = MagicMock()
 
@@ -1483,13 +1510,18 @@ class TestUpdateMountedStatesVolumes(unittest.TestCase):
         store.set = _set
 
         repo = MagicMock()
-        repo.loop_attached_paths.return_value = loop_paths
+        # The listing answers with device ids: for a backing file attached
+        # through a /dev/zvol path, losetup names the resolved /dev/zd device.
+        repo.loop_attached_backing_ids.return_value = {self._DEVICES[path] for path in loop_paths}
 
         app = MagicMock()
         app.datasets_store = store
         app.ctx.zfs_repository = repo
 
-        with patch.object(dp, "update_ds_button_sensitivity"):
+        with (
+            patch.object(dp, "block_device_id", side_effect=self._DEVICES.get),
+            patch.object(dp, "update_ds_button_sensitivity"),
+        ):
             dp.update_mounted_states(app)
 
         return set_calls[vol], repo
@@ -1505,6 +1537,161 @@ class TestUpdateMountedStatesVolumes(unittest.TestCase):
         flags, _repo = self._run_with_loops({"/dev/zvol/tank/vm-100-disk-0"})
         self.assertTrue(flags[8])
         self.assertIsNone(flags[9])
+
+
+class TestUpdateMountedStatesVolumeSnapshots(unittest.TestCase):
+    """update_mounted_states derives a volume snapshot's flag from loop state."""
+
+    _SNAP_DEV = "/dev/zvol/tank/vm-100-disk-0@snap1"
+    _DEVICES: ClassVar[dict[str, int]] = {
+        _SNAP_DEV: 230 * 256 + 16,
+        "/dev/zvol/tank/vm-100-disk-0@snap2": 230 * 256 + 17,
+    }
+
+    def _run_with_loops(self, loop_paths, mounted_partition=None):
+        store = MagicMock()
+
+        def _make_iter(name, ds_type, parent):
+            it = MagicMock()
+            it._row = {"name": name, "type": ds_type, "parent": parent}
+            return it
+
+        root = _make_iter("tank", "pool", None)
+        vol = _make_iter("vm-100-disk-0", "volume", root)
+        snap = _make_iter("@snap1", "snapshot", vol)
+        part = _make_iter("loop1p1", "ext4", snap)
+
+        children = {root: [vol], vol: [snap], snap: [part], part: []}
+        siblings = {vol: None, snap: None, part: None}
+
+        def _get_value(it, col):
+            if col == 0:
+                return it._row["name"]
+            if col == 2:
+                return it._row["type"]
+            return None
+
+        store.get_value = _get_value
+        store.iter_children = lambda it: children[it][0] if children[it] else None
+        store.iter_next = lambda it: siblings.get(it)
+        store.iter_parent = lambda it: it._row["parent"]
+        store.get_iter_first.return_value = root
+
+        set_calls = {}
+
+        def _set(it, *args):
+            set_calls[it._row["name"]] = dict(zip(args[::2], args[1::2]))
+
+        store.set = _set
+
+        repo = MagicMock()
+        repo.loop_attached_backing_ids.return_value = {self._DEVICES[path] for path in loop_paths}
+        repo.device_mountpoint = lambda dev: "/mnt/x" if dev == mounted_partition else None
+
+        app = MagicMock()
+        app.datasets_store = store
+        app.ctx.zfs_repository = repo
+
+        with (
+            patch.object(dp, "get_mounted_snapshots", return_value=set()),
+            patch.object(dp, "block_device_id", side_effect=self._DEVICES.get),
+            patch.object(dp, "update_ds_button_sensitivity"),
+        ):
+            dp.update_mounted_states(app)
+
+        return set_calls, repo
+
+    def test_unattached_volume_snapshot_tinted_teal(self):
+        flags, repo = self._run_with_loops(set())
+        self.assertFalse(flags["@snap1"][8])
+        self.assertEqual(flags["@snap1"][9], dp.UNMOUNTED_FG)
+        # The row's state came from the loop listing, not from zfs get or from
+        # mounted snapshots (the pool root row still asks zfs for its own).
+        asked = [c.args for c in repo.get_property.call_args_list]
+        self.assertNotIn(("tank/vm-100-disk-0@snap1", "mounted"), asked)
+        self.assertNotIn(("tank/vm-100-disk-0", "mounted"), asked)
+
+    def test_loop_attached_volume_snapshot_untinted(self):
+        flags, _repo = self._run_with_loops({self._SNAP_DEV})
+        self.assertTrue(flags["@snap1"][8])
+        self.assertIsNone(flags["@snap1"][9])
+
+    def test_another_snapshot_attached_does_not_mount_this_one(self):
+        flags, _repo = self._run_with_loops({"/dev/zvol/tank/vm-100-disk-0@snap2"})
+        self.assertFalse(flags["@snap1"][8])
+
+    def test_partition_under_volume_snapshot_follows_findmnt(self):
+        flags, _repo = self._run_with_loops({self._SNAP_DEV}, mounted_partition="/dev/loop1p1")
+        self.assertTrue(flags["loop1p1"][8])
+        self.assertTrue(flags["@snap1"][8])
+
+
+class TestReleaseStaleSnapshotDevices(unittest.TestCase):
+    """The first tree refresh of a GUI start hides snapshot devices left exposed."""
+
+    def setUp(self):
+        # The module-level "already released" flag is process state: keep it.
+        self._original = dp._snapshot_devices_released
+        self.addCleanup(setattr, dp, "_snapshot_devices_released", self._original)
+        dp._snapshot_devices_released = False
+
+    def _release(self, exposures, hide=None, lock_error=None):
+        """Release twice; *hide* maps a volume to the reason its release returns."""
+        app = MagicMock()
+        with (
+            patch.object(dp, "load_exposures", return_value=exposures) as mock_load,
+            patch.object(dp, "release_volume_snapshots") as mock_hide,
+            patch.object(dp, "zlm") as mock_zlm,
+            patch.object(dp, "log_msg") as mock_log,
+        ):
+            mock_hide.side_effect = lambda _repo, volume: (hide or {}).get(volume)
+            if lock_error is not None:
+                mock_zlm.lock.side_effect = lock_error
+            dp._release_stale_snapshot_devices(app)
+            dp._release_stale_snapshot_devices(app)
+        return SimpleNamespace(
+            app=app,
+            load=mock_load,
+            hide=mock_hide,
+            lock=mock_zlm.lock,
+            log=mock_log,
+        )
+
+    def test_no_record_reads_no_locks_and_logs_nothing(self):
+        run = self._release({})
+        run.load.assert_called_once_with()
+        run.lock.assert_not_called()
+        run.log.assert_not_called()
+
+    def test_releases_each_recorded_volume_once_under_its_lock(self):
+        run = self._release({"tank/vm-100-disk-0": {"value": "hidden", "source": "default"}})
+        run.lock.assert_called_once_with(
+            "tank/vm-100-disk-0", "w", "hide snapshot devices tank/vm-100-disk-0"
+        )
+        run.hide.assert_called_once_with(run.app.ctx.zfs_repository, "tank/vm-100-disk-0")
+        run.log.assert_not_called()
+
+    def test_a_failed_release_is_logged_and_the_rest_still_release(self):
+        run = self._release(
+            {"tank/a": {"value": "hidden", "source": "default"}, "tank/b": {}},
+            hide={"tank/a": "could not restore snapdev on tank/a"},
+        )
+        run.log.assert_called_once_with(
+            "WARN: Could not hide the snapshot devices of tank/a: "
+            "could not restore snapdev on tank/a"
+        )
+        run.hide.assert_any_call(run.app.ctx.zfs_repository, "tank/b")
+
+    def test_a_lock_conflict_is_logged_by_holder_reason(self):
+        run = self._release(
+            {"tank/a": {"value": "hidden", "source": "default"}},
+            lock_error=RuntimeError("held by a backup"),
+        )
+        run.hide.assert_not_called()
+        run.log.assert_called_once_with(
+            "WARN: Could not hide the snapshot devices of tank/a: "
+            "could not lock tank/a (held by a backup)"
+        )
 
 
 class TestProfileActions(unittest.TestCase):
@@ -1569,19 +1756,31 @@ class TestProfileActions(unittest.TestCase):
         )
         app._ds_rewrite_data_btn.set_sensitive.assert_called_once_with(True)
 
-    def test_rewrite_disabled_when_volume_selected(self):
+    def test_rewrite_enabled_when_volume_selected(self):
+        # A volume cannot be rewritten in place; Rewrite Data offers the
+        # Migrate copy-and-swap for it, so the button stays on.
         app = self._sensitivity_app(
             [
                 {"type": "dataset", "name": "tank/a", "zfs_type": "filesystem", "mounted": True},
                 {"type": "dataset", "name": "tank/vol0", "zfs_type": "volume", "mounted": "-"},
             ]
         )
-        app._ds_rewrite_data_btn.set_sensitive.assert_called_once_with(False)
+        app._ds_rewrite_data_btn.set_sensitive.assert_called_once_with(True)
 
-    def test_rewrite_disabled_when_capability_missing(self):
+    def test_rewrite_enabled_when_capability_missing(self):
+        # No zfs rewrite on this OpenZFS: the action falls back to Migrate.
         app = self._sensitivity_app(
             [{"type": "dataset", "name": "tank/a", "zfs_type": "filesystem", "mounted": True}],
             rewrite_capable=False,
+        )
+        app._ds_rewrite_data_btn.set_sensitive.assert_called_once_with(True)
+
+    def test_rewrite_disabled_when_a_snapshot_is_selected(self):
+        app = self._sensitivity_app(
+            [
+                {"type": "dataset", "name": "tank/a", "zfs_type": "filesystem", "mounted": True},
+                {"type": "snapshot", "name": "snap", "dataset": "tank/a", "mounted": True},
+            ]
         )
         app._ds_rewrite_data_btn.set_sensitive.assert_called_once_with(False)
 

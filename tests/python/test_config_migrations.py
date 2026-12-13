@@ -181,8 +181,8 @@ class TestIndividualMigrations(unittest.TestCase):
         self.assertEqual(result["checkagainst"][2], "not-a-dict")
         self.assertEqual(result["checkagainst"][3]["comment"], "existing")
 
-    def test_config_version_is_34(self):
-        self.assertEqual(config_migrations.CONFIG_VERSION, 34)
+    def test_config_version_is_35(self):
+        self.assertEqual(config_migrations.CONFIG_VERSION, 35)
 
     def test_migrate_32_to_33_derives_manifest_store_rows(self):
         config = {
@@ -666,6 +666,43 @@ class TestIndividualMigrations(unittest.TestCase):
         config = {"config_version": 33}
         result1 = config_migrations._migrate_33_to_34(dict(config))
         result2 = config_migrations._migrate_33_to_34(result1)
+        self.assertEqual(result1, result2)
+
+    def test_migrate_34_to_35_seeds_autoproceed_per_tab(self):
+        config = {
+            "config_version": 34,
+            "backup": {"variables": {"label": "dailybackup"}},
+            "offsite": {"variables": {}},
+            "restore": {"variables": {"depth": ""}},
+        }
+        result = config_migrations._migrate_34_to_35(config)
+        self.assertEqual(result["config_version"], 35)
+        # Each tab keeps the value that used to be fixed in its command.
+        self.assertEqual(result["backup"]["variables"]["autoproceed"], "Y")
+        self.assertEqual(result["offsite"]["variables"]["autoproceed"], "Y")
+        self.assertEqual(result["restore"]["variables"]["autoproceed"], "N")
+        self.assertEqual(result["backup"]["variables"]["label"], "dailybackup")
+
+    def test_migrate_34_to_35_preserves_user_value(self):
+        config = {
+            "config_version": 34,
+            "backup": {"variables": {"autoproceed": "N"}},
+        }
+        result = config_migrations._migrate_34_to_35(config)
+        self.assertEqual(result["backup"]["variables"]["autoproceed"], "N")
+
+    def test_migrate_34_to_35_tolerates_malformed_config(self):
+        for bad in (None, [], {}, {"variables": None}, {"variables": []}):
+            with self.subTest(section=bad):
+                result = config_migrations._migrate_34_to_35(
+                    {"config_version": 34, "backup": bad, "offsite": bad, "restore": bad}
+                )
+                self.assertEqual(result["config_version"], 35)
+
+    def test_migrate_34_to_35_is_idempotent(self):
+        config = {"config_version": 34, "backup": {"variables": {}}}
+        result1 = config_migrations._migrate_34_to_35(dict(config))
+        result2 = config_migrations._migrate_34_to_35(result1)
         self.assertEqual(result1, result2)
 
     def test_migrate_15_to_16_adds_prune_pools_order(self):

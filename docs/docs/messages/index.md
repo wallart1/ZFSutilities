@@ -670,6 +670,7 @@ VM configs' target+LUN references, never from dataset names.
 | `WARN:     No virtual machine references this export (left over).` | The export matches no VM config | Interactive sessions are offered the leftover-export removal |
 | `WARN:   → Snapshot has hold tags: ... (hold), ... (cancelled-transfer leftover)` | Hold tags, classified | Release deliberately-placed tags yourself; leftovers can be released by the resolver |
 | `WARN:   → Snapshot folder is held open (automounted): ... (...)` | Browsing `.zfs/snapshot` left a mount that holds the snapshot | Unmount it (the resolver can do it) |
+| `WARN:   → Volume is attached to loop device ... (mounted through the Datasets page).` / `WARN:   → Snapshot is attached to loop device ... (...)` / `WARN:     Unmount it on the Datasets page first.` | A loop device holds the zvol — or one of its snapshots — open: the Datasets page mounted it read-only | Unmount it on the Datasets page (the resolver can do it) |
 | `WARN:   → Mounted inside another mount namespace (a container?): pid ... at ...` | A container or other-namespace process holds a mount (invisible to `fuser`) | Stop the holding container/process |
 | `WARN:   → Dataset is mounted at ...` / `WARN:     Processes with files open: PID:command ...` | Normal mount with holders named by PID | Close them, or force with `zfs destroy -f` |
 | `WARN:   → An interrupted receive is recorded (resume token present).` | A resumable receive is outstanding | Abort with `zfs receive -A` if the partial data is not wanted |
@@ -680,7 +681,9 @@ VM configs' target+LUN references, never from dataset names.
 | `INFO: Removing iSCSI LUN ... + backstore ... from ...` / `INFO: iSCSI unplug complete: ... (LUN ...)` | The LUN mapping, backstore, and manifest/encrypted-conf entries are removed (shared with `iscsi_teardown_zvol`) | Informational |
 | `INFO: ✓ Released ...` | A cancelled-transfer hold tag was released on confirmation | Informational |
 | `INFO: ✓ Marked for deferred destruction — the snapshot disappears when its holds are released.` | Guided remedy: `zfs destroy -d`; no hold was released | Informational |
-| `INFO: ✓ Unmounted ...` | Guided remedy: a snapshot automount was lazily unmounted | Informational |
+| `INFO: ✓ Unmounted ...` | Guided remedy: a snapshot automount was lazily unmounted, or a loop device partition was unmounted | Informational |
+| `INFO: ✓ Detached ...` | Guided remedy: a loop device was detached after its partitions were unmounted | Informational |
+| `WARN: Could not unmount ...` / `WARN: Could not detach ...` | Guided remedy: a partition of the loop device stayed mounted, or the detach was refused | The loop device stays attached; close what uses it and retry |
 | `INFO: ✓ Interrupted receive discarded` | Guided remedy: `zfs receive -A` on explicit confirmation | Informational |
 | `WARN: iSCSI unplug helper unavailable — ...` | The sourcing context has no iSCSI library (snapshot-only callers) | Remove the LUN/backstore with targetcli, then retry |
 | `WARN: Could not detach ... / Could not release ... / Could not unmount ...` | A guided step failed; nothing else is attempted | Address the named step and retry |
@@ -2345,6 +2348,7 @@ GUI Datasets tab tree and the gated details/send-to-log actions.
 | `INFO: Details for hold '...' on ...@... (hold) ...` | Gated details dump for a hold row (tag, snapshot, dataset) | Informational |
 | `WARN: Error reading details for ...: ...` | The property query failed for the item | Details dump aborted |
 | `INFO: Details for ... (...)   ...: ...` | Gated details dump for a pool/dataset/snapshot: header plus sorted property lines | Informational |
+| `WARN: Could not hide the snapshot devices of ...: ...` | At the first tree refresh of a GUI start, a volume left with exposed snapshot devices could not be released; the reason follows | Informational; the volume stays recorded for the next GUI start |
 
 ### [dataset_actions](../commands-and-modules/python-modules.md#dataset_actionspy)
 
@@ -2366,6 +2370,7 @@ GUI Datasets tab actions: snapshot, delete (with hold gate), holds, rollback, br
 | `WARN: cannot sever clone ...: dataset is locked by another operation (...)` | A write lock on a selected clone dataset is unavailable at confirmation; the holder is named | Sever clone aborted |
 | `WARN: Dataset runner not available` | Runner tracker missing (defensive) | Action aborted |
 | `WARN: Cannot delete: the following snapshots have holds that were not selected:\n ...` | Safety gate — selected snapshots carry holds the user did not select for release | Batch delete aborted; select the holds too |
+| `WARN: ... is attached to a loop device — unmount it on the Datasets page first.` | Delete or Rollback was asked for a volume snapshot that is mounted through a loop device | Action aborted before any confirmation; unmount the snapshot first |
 | `INFO: Deleted ... snapshot(s)` | Final summary — all selected snapshots destroyed with zero errors after Yes/No confirm | Page refreshed |
 | `WARN: Error deleting ...` | Destroying one snapshot failed (busy diagnosis appended) | Error counted; other snapshots still attempted |
 | `WARN: Error releasing '...' on ...` / `Error setting hold '...' on ...` | The release/hold command failed for one item | Continue with the remaining items; that hold stays |
@@ -2385,7 +2390,12 @@ GUI Datasets tab actions: snapshot, delete (with hold gate), holds, rollback, br
 | `WARN: Cannot mount ...: could not list the mounted filesystems beneath ... to show the mount would cover none` | The mount state could not be listed, so the mount cannot be shown to cover nothing | Mount aborted; a warning dialog says the check could not be made |
 | `VERB: Mounted ...` | Dataset mounted via `zfs mount` under a dataset lock | Continue |
 | `WARN: Error checking mount state for ...: ...` | The mounted/canmount property lookup raised while planning mounts | That snapshot's parent-mount offer/recovery skipped |
-| `WARN: Cannot mount ...: snapshots of ZFS volumes cannot be mounted` | The selected snapshot's parent is a zvol | That snapshot's mount aborted |
+| `WARN: Cannot mount ...: could not expose the snapshot devices of ...` / `WARN: Cannot mount ...: could not record the snapdev setting of ...` / `WARN: Cannot mount ...: could not read snapdev on ... (...)` | Mounting a volume snapshot needs the volume's snapshot devices, and the volume's `snapdev` could not be read, recorded, or set to `visible` | That snapshot's mount aborted; the volume is unchanged |
+| `WARN: Cannot mount ...: its device did not appear` | The volume's `snapdev` was set to `visible`, but the snapshot's device did not appear within the wait | That snapshot's mount aborted |
+| `WARN: ... is the live disk of running VM ...` | Mount was asked for the live device of a volume whose VM is running; a dialog offers the volume's newest snapshot instead, or to take one | The live disk is never attached; the chosen snapshot is mounted, or the refusal is shown in the dialog |
+| `WARN: Could not list the snapshots of ...: ...` | The newest snapshot of a running VM's volume could not be read; the dialog offers to take a snapshot | Continue with the offer |
+| `WARN: Could not check whether a VM runs on ...: ...` | The running-VM check itself failed, so the volume is attached as a live device | Informational; the attach proceeds |
+| `INFO: Expand ...@... to mount its partitions` | A snapshot was mounted in place of a running VM's live disk | Expand the snapshot row, then mount its partitions |
 | `WARN: Cannot mount ...: parent dataset ... is not mounted. Mount the parent first.` | The parent filesystem is unmounted | Mount the parent, then retry |
 | `WARN: Cannot mount ...: parent mountpoint ... is missing. A child dataset was mounted before its parent; remount the parent dataset to restore access.` | The parent's mountpoint directory is absent (shadowed namespace) | Remount the parent dataset |
 | `WARN: Cannot mount ...: snapshot path ... is not accessible.` | Listing the `.zfs/snapshot` path failed | That snapshot's mount aborted |
@@ -2393,10 +2403,11 @@ GUI Datasets tab actions: snapshot, delete (with hold gate), holds, rollback, br
 | `VERB: Mounted snapshot ...` | Snapshot automount verified | Continue |
 | `WARN: Error mounting snapshot ...: ...` | Unexpected exception resolving/mounting the snapshot | Aborted |
 | `WARN: Not all parent datasets mounted; selected snapshots that remain blocked will report warnings below.` | After the Mount All dialog, some parent mounts failed | A warning dialog names the refused parent mounts; blocked snapshots warn individually |
-| `WARN: Error attaching ... to a loop device` / `Error attaching loop device for ...: ...` / `cannot attach loop device for ...: ...` | Loop attach failed (no device, subprocess error, or lock conflict) | Volume loop-mount aborted |
-| `INFO: Attached ... to read-only loop device ...` | The zvol was attached to a loop device | Row children reloaded |
-| `WARN: Cannot mount ...: no filesystem detected` | The loop partition has no detectable filesystem | Partition mount aborted |
+| `WARN: Error attaching ... to a loop device` / `Error attaching loop device for ...: ...` / `cannot attach loop device for ...: ...` | Loop attach failed (no device, subprocess error, or lock conflict), for a volume or one of its snapshots | Loop-mount aborted |
+| `INFO: Attached ... to read-only loop device ...` | The volume — or one of its snapshots — was attached to a loop device | Row children reloaded |
+| `WARN: Cannot mount ...: no filesystem detected` / `WARN: Cannot mount ...: holds ..., not a filesystem` | The loop partition has no detectable filesystem, or holds a signature that is not one (a swap area, an LVM physical volume, an encrypted container) | Partition mount aborted |
 | `WARN: Error creating mountpoint ...: ...` | Creating the partition mountpoint directory failed | Partition mount aborted |
+| `WARN: Error mounting ...: ...` (a loop partition) followed by `WARN: kernel: ...` and `WARN: <next step>` | A read-only mount was refused: the kernel's own lines for that attempt are quoted, then the next step in plain words | Partition mount aborted; the dialog shows the cause, the next step, and the kernel lines |
 | `INFO: Mounted ... at ... (read-only)` | Read-only mount of the loop partition succeeded | Continue |
 | `WARN: Error remounting ... while recovering ...: ...` | Orphaned-mount recovery could not remount an ancestor | Recovery aborted; mount stays orphaned |
 | `INFO: Remounted ... to recover orphaned mount` | An ancestor was mounted before retrying the unmount | Recovery continues |
@@ -2430,11 +2441,25 @@ GUI Datasets tab actions: snapshot, delete (with hold gate), holds, rollback, br
 | `FATAL: Error unmounting ...: ...` | Unmount failed with unrecognized stderr | Stop at first failure |
 | `FATAL: cannot unmount ...: ...` | Lock conflict for a dataset, snapshot, or loop-mounted-volume unmount | That unmount aborted |
 | `VERB: ... was already unmounted` | Unmount requested on a dataset the kernel reports as not mounted (stale page row or a listing race — e.g. a failed pool export already unmounted it) | Idempotent success; continue |
-| `VERB: ... is not loop-attached; nothing to unmount` / `VERB: ... is not mounted; nothing to unmount` | Unmount requested on a volume with no loop device attached, or on a loop partition the kernel reports as unmounted (stale page row) | Idempotent success; the row refresh clears the stale flag |
+| `VERB: ... is not loop-attached; nothing to unmount` / `VERB: ... is not mounted; nothing to unmount` | Unmount requested on a volume or a volume snapshot with no loop device attached, or on a loop partition the kernel reports as unmounted (stale page row) | Idempotent success; the row refresh clears the stale flag |
 | `VERB: Unmounted ...` | Dataset unmounted (selected dataset or child-first descendant; also emitted after orphaned-mount recovery) | Continue |
 | `VERB: Unmounted snapshot ...` | Unmounting the snapshot path succeeded | Continue |
 | `INFO: Unmounted ... from ...` | One layer of a loop partition's mount came off (unmounted by device, one layer per round when the device was mounted more than once) | Continue |
-| `INFO: Detached ... from loop device ...` | Volume detach completed | Row children reloaded |
+| `INFO: Detached ... from loop device ...` | Volume or volume snapshot detach completed | Row children reloaded |
+| `WARN: kernel logged N errors while attached. <next step>` / `WARN: kernel: ...` | A detach reviewed the kernel messages logged since the loop device was attached and found errors; up to three are quoted | Informational; the next step names a snapshot of the volume, or the pool health check |
+| `INFO: N 'unable to release extent buffer' lines: the kernel freed memory those errors left behind; nothing was written.` | Bookkeeping lines followed the errors above at unmount | Informational |
+| `WARN: could not restore snapdev on ...; the snapshot devices of ... stay exposed` | The snapshot detached, but the volume's own `snapdev` setting could not be restored | The volume stays recorded; the next GUI start retries |
+
+### [zvol_snapshot_devices](../commands-and-modules/python-modules.md#zvol_snapshot_devicespy)
+
+Temporary exposure of a volume's snapshot devices while one of its snapshots is mounted through the Datasets page.
+
+| Message prefix | Meaning | Response |
+| -------------- | ------- | -------- |
+| `INFO: Exposed the snapshot devices of ...` | A volume's `snapdev` was set to `visible` so one of its snapshots can be mounted; the volume's own setting is recorded first | Informational |
+| `INFO: Hid the snapshot devices of ...` | The last attached snapshot of the volume detached, and the volume's own `snapdev` setting is back | Informational |
+| `WARN: Could not read the snapshot-device record ...: ...` | The record of exposed volumes is unreadable or malformed; it reads as empty | Check the named file |
+| `WARN: Could not write the snapshot-device record ...: ...` | The record could not be written; a volume is never exposed without its record | The mount that needed it is refused |
 | `FATAL: Error finding loop device for ...: ...` / `FATAL: Error listing partitions on ...: ...` | Loop device/partition lookup raised | Volume detach aborted |
 | `FATAL: ... still reports mounted after ... unmount rounds; not retrying further` | A loop partition kept reporting mounted through every unmount round | Stop; investigate the device's mounts |
 | `FATAL: Error detaching ... from ...: still mounted: ...` / `FATAL: Error detaching ... from ...: no partition reports mounted, so a process is holding the loop device itself open. ...` | Loop detach failed; the message names the partitions still mounted, or reports a holder of the loop device itself | The loop device stays attached; close the holders and retry |
@@ -3136,10 +3161,11 @@ Loads/saves/deletes the profile JSON files.
 
 ### [profile_dialogs](../commands-and-modules/python-modules.md#profile_dialogspy)
 
-Workload-profile dialogs: Rewrite Data (zfs rewrite restripe) and Apply Profile, plus profile edit/delete guards. The rewrite script's messages are embedded in the generated bash script. `zfs rewrite -v` prints one line per successfully rewritten file; that file list is appended through `tee -a` to the Rewrite Data log (`rewrite_data_log`, default `/var/log/zfsutilities/rewrite-data.log`) and counted, and never reaches the session log. The completion summary reports the count, because rc=0 alone covers both "rewrote files" and "nothing to rewrite". `zfs rewrite` error lines stay in the session log and are not counted.
+Workload-profile dialogs: Rewrite Data (zfs rewrite restripe) and Apply Profile, plus profile edit/delete guards. The rewrite script's messages are embedded in the generated bash script. `zfs rewrite -v` prints one line per successfully rewritten file; that file list is appended through `tee -a` to the Rewrite Data log (`rewrite_data_log`, default `/var/log/zfsutilities/rewrite-data.log`) and counted, and never reaches the session log. The completion summary reports the count, because rc=0 alone covers both "rewrote files" and "nothing to rewrite". `zfs rewrite` error lines stay in the session log and are not counted. Where `zfs rewrite` cannot run, the action hands the selection to [rewrite_handoff](#rewrite_handoff) instead of refusing; without that fallback it refuses with the first row below that applies.
 
 | Message prefix | Meaning | Response |
 | -------------- | ------- | -------- |
+| `WARN: Rewrite Data: zfs rewrite cannot act on ... while the other selected datasets can use it; run them separately — ...` | A mixed selection: some datasets cannot use `zfs rewrite` (volumes, old OpenZFS, no `physical_rewrite`) and others can | Nothing was changed; select the two groups separately |
 | `FATAL: could not mount ... to rewrite data` | The temporary mount for `zfs rewrite` failed (bash-embedded) | Script exits 1; the Rewrite Data step fails |
 | `FATAL: could not mount ... to rewrite data: mounted beneath it: ... — mounting it would cover them; use Repair Mount Order on the Dashboard` / `FATAL: could not mount ... to rewrite data: could not list mounted filesystems` | The script's own check at mount time found datasets mounted beneath the mountpoint, or could not list the mount state (bash-embedded) | Script exits 1; the Rewrite Data step fails |
 | `WARN: could not unmount ... after rewrite` | The temporary mount could not be restored to unmounted (bash-embedded) | Rewrite rc still reported; dataset stays mounted |
@@ -3150,14 +3176,14 @@ Workload-profile dialogs: Rewrite Data (zfs rewrite restripe) and Apply Profile,
 | `WARN: Rewrite Data: could not count rewritten files on ...` (bash-embedded) | The captured output could not be counted (count recorded as -1) | The rewrite rc still governs the step; the summary reports the count as incomplete |
 | `WARN: Rewrite Data is available only on the storage host` / `WARN: Applying profiles is available only on the storage host` | Two-node gates — invoked on the compute node | Action aborted |
 | `WARN: Select at least one dataset to rewrite data` | Empty dataset list | Action aborted |
-| `WARN: Rewrite Data supports filesystem datasets only; zfs rewrite cannot act on a volume's block device (...)` | The selection contains volumes | Action aborted |
-| `WARN: Rewrite Data requires OpenZFS 2.3.4+` | Capability gate — zfs rewrite unsupported | Action aborted |
+| `WARN: Rewrite Data supports filesystem datasets only; zfs rewrite cannot act on a volume's block device (...)` | The selection contains volumes and no Migrate fallback is wired in (the Datasets page always wires one, so the GUI shows the confirm dialog instead) | Action aborted |
+| `WARN: Rewrite Data requires OpenZFS 2.3.4+` | Capability gate — zfs rewrite unsupported, no fallback wired in (as above) | Action aborted |
 | `WARN: Dataset runner not available` / `WARN: cannot rewrite data on ...: ...` / `WARN: cannot apply profile to ...: ...` | Runner tracker missing (defensive) / a write lock on a selected dataset is held by another operation (the message names the holder) | Action aborted |
 | `WARN: Could not read properties for ...: ...` | The mountpoint/apply property query failed (plain-language explanation appended) | Rewrite preflight aborted / that dataset skipped in Apply |
 | `WARN: Cannot rewrite data for ...: mountpoint is '...'` | Mountpoint none/legacy/- cannot be rewritten via path | Aborted |
 | `WARN: Cannot rewrite data for ...: ... is mounted beneath ...` / `... are mounted beneath ...; mounting it for the rewrite would cover it/them — use Repair Mount Order on the Dashboard` | The dataset is not mounted while children are mounted beneath its mountpoint; the script would have to mount it over them | Aborted before the confirmation dialog |
 | `WARN: Cannot rewrite data for ...: could not list the mounted filesystems beneath ... to show a temporary mount would cover none` | The mount state could not be listed | Aborted before the confirmation dialog |
-| `WARN: Rewrite Data requires the physical_rewrite pool feature on ... (zpool set feature@physical_rewrite=enabled ...)` | Per-pool feature-flag gate | Aborted; enable the feature to proceed |
+| `WARN: Rewrite Data requires the physical_rewrite pool feature on ... (zpool set feature@physical_rewrite=enabled ...)` | Per-pool feature-flag gate, no fallback wired in (as above); the confirm dialog names this command among its reasons | Aborted; enable the feature to proceed |
 | `INFO: Rewrite Data cancelled for ...` | The step was cancelled after the Yes/No confirm | Skipped; locks released; refresh |
 | `WARN: Rewrite Data failed for ... (rc=...)` | A rewrite step exited non-zero | Operation aborted; locks released |
 | `INFO: Rewrite Data complete for ... (N files rewritten)` | All rewrite steps finished rc=0; the captured per-dataset counts sum to N | Informational |
@@ -3172,6 +3198,20 @@ Workload-profile dialogs: Rewrite Data (zfs rewrite restripe) and Apply Profile,
 | `INFO: Apply Profile cancelled` | The apply step was cancelled | Skipped; locks released |
 | `WARN: Apply Profile failed (rc=...)` | One or more `zfs set` steps exited non-zero (steps are non-fatal) | Failure reported; locks released |
 | `INFO: Apply Profile complete: ... command(s)` | All planned `zfs set` commands ran | Pages refreshed |
+
+### [rewrite_handoff](../commands-and-modules/python-modules.md#rewrite_handoffpy)
+
+Rewrite Data's copy-and-swap through the Migrate engine, used where `zfs rewrite` cannot run. Everything below is logged before anything is changed; the run itself reports through the Migrate messages.
+
+| Message prefix | Meaning | Response |
+| -------------- | ------- | -------- |
+| `WARN: Rewrite Data copies datasets of one pool at a time — pools selected: ...` | The selection spans several pools | Nothing changed; select one pool's datasets |
+| `WARN: Rewrite Data cannot copy a pool root (...) — select its datasets instead, children first` | A pool row was selected | Nothing changed; select the datasets |
+| `WARN: Pool ... hosts the root filesystem — its datasets cannot be copied with Migrate` | The source pool holds `/` | Nothing changed |
+| `WARN: Pool ... is not a managed pool — its datasets cannot be copied` | The pool is not registered and online in the Pool Registry | Register the pool, or leave it |
+| `WARN: Rewrite Data cannot copy the selection with Migrate: ...` | No route can run: a parent dataset still has children, a name is gone, or neither the pool nor any holding pool has room | Nothing changed; act on the named problem |
+| `INFO: Rewrite Data cancelled; nothing was changed` | The user chose Cancel in the confirm dialog | Informational |
+| `INFO: Rewrite Data: zfs rewrite is not available (...) — copying N dataset(s) of ... with Migrate` | The user confirmed; the Migrate chain starts | Follow the swap prompt and the Migrate messages |
 
 ### [schedule_page](../commands-and-modules/python-modules.md#schedule_pagepy)
 

@@ -46,6 +46,7 @@ busy_state_reset() {
     declare -g  busy_export_target="" # full target IQN
     declare -g  busy_export_lun=""    # LUN index on that target
     declare -ga busy_vm_refs=()       # "vmid|vmname|diskkey" referencing VMs
+    declare -ga busy_loop_devs=()     # "loopdev|snapshot" loops on the zvol or its snapshots
     declare -g  busy_any=false        # any holder evidence collected
 }
 
@@ -160,6 +161,49 @@ busy_probe_holds() {
         esac
         busy_any=true
     done <<< "$tags"
+    return 0
+}
+
+# Loop devices attached to a /dev/zvol device ($1): one "/dev/loopN: ..." line
+# each, from `losetup -j`. A wrapper so tests can stub the kernel-facing read.
+busy_loop_of_dev() {
+    losetup -j "$1" 2>/dev/null || true
+}
+
+# Every mount whose source is a loop device ($1) or one of its partitions.
+busy_loop_mounts() {
+    findmnt -rn -o SOURCE 2>/dev/null | grep -E "^${1//./\\.}(p[0-9]+)?$" || true
+}
+
+# Record the loop devices attached to one /dev/zvol device ($1); $2 names the
+# snapshot the device belongs to, or is empty for the volume itself.
+_busy_record_loops() {
+    local dev="$1" snap="$2" line loop_dev
+    while IFS= read -r line; do
+        loop_dev="${line%%:*}"
+        [[ "$loop_dev" == /dev/loop* ]] || continue
+        busy_loop_devs+=("${loop_dev}|${snap}")
+        busy_any=true
+    done < <(busy_loop_of_dev "$dev")
+    return 0
+}
+
+# Loop devices holding the zvol — or one of its snapshots — open. The Datasets
+# page attaches a volume, or a snapshot of it through the snapshot's own
+# device, to a read-only loop device so its partitions can be mounted; the
+# kernel then holds it busy, and neither lsof nor fuser shows why. Snapshot
+# devices exist only while the volume's snapdev is visible.
+busy_probe_loop() {
+    local target="$1" snap
+    if [[ "$target" == *"@"* ]]; then
+        _busy_record_loops "/dev/zvol/$target" "${target#*@}"
+        return 0
+    fi
+    _busy_record_loops "/dev/zvol/$target" ""
+    while IFS= read -r snap; do
+        [[ -n "$snap" ]] || continue
+        _busy_record_loops "/dev/zvol/$snap" "${snap#*@}"
+    done < <(zfs list -H -o name -t snapshot -d 1 "$target" 2>/dev/null || true)
     return 0
 }
 
@@ -293,6 +337,7 @@ busy_find_holders() {
     busy_probe_ns_mounts "$target"
     busy_probe_snap_mounts "$target"
     busy_probe_holds "$target"
+    busy_probe_loop "$target"
     busy_probe_lio_export "$target"
     busy_probe_vm_refs "$busy_export_target" "$busy_export_lun"
     return 0
@@ -326,7 +371,7 @@ _busy_report_clone_notes() {
 
 _busy_report() {
     local target="$1"
-    local entry mnt src pid vmid vname vkey rc line tag
+    local entry mnt src pid vmid vname vkey rc line tag loop_dev snap
     for line in "${busy_transfer_lines[@]}"; do
         log_msg "WARN:   → A zfs transfer involving this dataset is running:" \
             "${line}"
@@ -377,6 +422,20 @@ _busy_report() {
     done
     if [[ ${#busy_snap_mounts[@]} -gt 0 ]]; then
         log_msg "WARN:     Unmount with 'umount <folder>' — nothing is lost."
+    fi
+    for entry in "${busy_loop_devs[@]}"; do
+        loop_dev="${entry%%|*}"
+        snap="${entry#*|}"
+        if [[ -n "$snap" ]]; then
+            log_msg "WARN:   → Snapshot is attached to loop device ${loop_dev}" \
+                "(mounted through the Datasets page)."
+        else
+            log_msg "WARN:   → Volume is attached to loop device ${loop_dev}" \
+                "(mounted through the Datasets page)."
+        fi
+    done
+    if [[ ${#busy_loop_devs[@]} -gt 0 ]]; then
+        log_msg "WARN:     Unmount it on the Datasets page first."
     fi
     for entry in "${busy_ns_mounts[@]}"; do
         pid="${entry%%|*}"
@@ -460,6 +519,33 @@ _busy_detach_all() {
         else
             log_msg "WARN: Cannot reach the VM configs — detach ${vkey} from" \
                 "VM ${vmid} by hand."
+            ok=false
+        fi
+    done
+    [[ "$ok" == true ]]
+}
+
+# Unmount every mounted partition of the recorded loop devices, then detach
+# them. The volume's snapshot devices stay exposed until the Datasets page
+# releases them at its next start.
+_busy_detach_loops() {
+    local entry loop_dev part ok=true
+    for entry in "${busy_loop_devs[@]}"; do
+        loop_dev="${entry%%|*}"
+        while IFS= read -r part; do
+            [[ -n "$part" ]] || continue
+            if umount "$part" 2>/dev/null; then
+                log_msg "INFO: ✓ Unmounted ${part}"
+            else
+                log_msg "WARN: Could not unmount ${part}"
+                ok=false
+            fi
+        done < <(busy_loop_mounts "$loop_dev")
+        [[ "$ok" == true ]] || continue
+        if losetup -d "$loop_dev" 2>/dev/null; then
+            log_msg "INFO: ✓ Detached ${loop_dev}"
+        else
+            log_msg "WARN: Could not detach ${loop_dev}"
             ok=false
         fi
     done
@@ -662,6 +748,15 @@ busy_resolve_dataset_busy() {
                 fi
             done
             [[ "$ok" == true ]] && return 0
+        fi
+        return 1
+    fi
+
+    if [[ ${#busy_loop_devs[@]} -gt 0 ]]; then
+        q="Unmount the loop device(s) above — nothing is deleted — and try"
+        q+=" the delete again?"
+        if ask_yn "$q" "Y"; then
+            _busy_detach_loops && return 0
         fi
         return 1
     fi

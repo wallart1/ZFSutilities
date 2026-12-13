@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import subprocess
 import threading
 import time
@@ -637,6 +638,12 @@ def zvol_device_path(dataset: str) -> str:
     return f"/dev/zvol/{dataset}"
 
 
+# journalctl's kernel-journal read. The short form is the only one journalctl
+# knows for it (its long form is --dmesg); an unknown option fails every read
+# with rc 1. TestKernelJournalOptions runs the installed journalctl with it.
+_KERNEL_JOURNAL_OPTIONS = ("-k", "--boot=0", "--no-pager", "--quiet", "--output=json")
+
+
 @dataclass
 class AshiftInfo:
     """Configured and effective pool ashift values."""
@@ -790,9 +797,17 @@ def _parse_loop_find_output(raw: str) -> str | None:
     return None
 
 
-def _parse_loop_backing_files(raw: str) -> set[str]:
-    """Return the set of backing-file paths from `losetup -O BACK-FILE` output."""
-    return {line.strip() for line in raw.splitlines() if line.strip()}
+def block_device_id(path: str) -> int | None:
+    """Return a block device's id (what `os.stat` reports as `st_rdev`), or None.
+
+    None for anything missing or not a block device, so a loop device backed
+    by a plain file never matches a volume.
+    """
+    try:
+        status = os.stat(path)
+    except OSError:
+        return None
+    return status.st_rdev if stat.S_ISBLK(status.st_mode) else None
 
 
 def _validate_by_id_path(path: str) -> None:
@@ -1942,6 +1957,17 @@ class ZfsRepository:
             rows.append(SnapshotRow(*parts[:8]))
         return rows
 
+    def newest_snapshot(self, dataset: str) -> str | None:
+        """Return the short name of *dataset*'s newest snapshot, or None when it has none.
+
+        Raises subprocess.CalledProcessError on failure.
+        """
+        prefix = f"{dataset}@"
+        for row in self.list_snapshots(dataset, depth=1, sort_creation=True):
+            if row.name.startswith(prefix):
+                return row.name[len(prefix) :]
+        return None
+
     def list_all_snapshot_names(self, pool: str | None = None) -> list[str]:
         """Return full snapshot names, optionally filtered under *pool*."""
         cmd = self._zfs("list", "-t", "snapshot", "-H", "-o", "name")
@@ -2116,6 +2142,28 @@ class ZfsRepository:
             return False
         return True
 
+    def get_property_source(self, dataset: str, prop: str) -> tuple[str, str]:
+        """Return (value, source) of a ZFS property.
+
+        The source is ZFS's own text: ``local``, ``default``, or
+        ``inherited from <parent>``. Raises subprocess.CalledProcessError on
+        failure.
+        """
+        result = self._run(self._zfs("get", "-H", "-o", "value,source", prop, dataset))
+        value, _, source = result.stdout.strip().partition("\t")
+        return value, source
+
+    def inherit_property(self, dataset: str, prop: str) -> bool:
+        """Clear a local ZFS property, so it follows its parent again.
+
+        Returns True on success, False on failure.
+        """
+        result = self._run(self._zfs("inherit", prop, dataset), check=False)
+        if result.returncode != 0:
+            log_msg(f"WARN: Failed to inherit {prop} on {dataset}: {result.stderr.strip()}")
+            return False
+        return True
+
     # ------------------------------------------------------------------
     # Loop device operations (zvol mounting)
     # ------------------------------------------------------------------
@@ -2146,17 +2194,25 @@ class ZfsRepository:
             return None
         return _parse_loop_find_output(result.stdout)
 
-    def loop_attached_paths(self) -> set[str]:
-        """Return the backing-file paths of all attached loop devices.
+    def loop_attached_backing_ids(self) -> set[int]:
+        """Return the device ids (see block_device_id) behind all attached loop devices.
 
         One losetup listing answers "is this zvol loop-attached?" for many
         volumes at once; per-volume lookups should use loop_find() instead.
-        Returns an empty set when losetup fails (no loop support, no /dev).
+        A volume is matched by device id, never by the listed name: for a
+        backing file named through a /dev/zvol symlink, util-linux 2.40 and
+        later list the resolved device (/dev/zd16). Returns an empty set
+        when losetup fails (no loop support, no /dev).
         """
         result = self._run(self._cmd("losetup", "--noheadings", "-O", "BACK-FILE"), check=False)
         if result.returncode != 0:
             return set()
-        return _parse_loop_backing_files(result.stdout)
+        ids = set()
+        for name in result.stdout.splitlines():
+            device_id = block_device_id(name.strip())
+            if device_id is not None:
+                ids.add(device_id)
+        return ids
 
     def loop_detach(self, loop_dev: str) -> bool:
         """Detach *loop_dev*. Returns True on success."""
@@ -2172,6 +2228,50 @@ class ZfsRepository:
             self._cmd("lsblk", "--json", "--output", "NAME,TYPE,FSTYPE,MOUNTPOINT,SIZE", loop_dev)
         )
         return _parse_lsblk_partitions(result.stdout, loop_dev)
+
+    def wait_for_device(self, path: str, timeout_s: float = 30.0, interval_s: float = 0.5) -> bool:
+        """Wait until *path* exists, or *timeout_s* passes. Returns True when it exists.
+
+        A property change that creates devices (snapdev=visible) returns before
+        the kernel has finished creating them.
+        """
+        deadline = time.monotonic() + timeout_s
+        while True:
+            if os.path.exists(path):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(interval_s)
+
+    def kernel_messages(self, since: str | None = None) -> list[str]:
+        """Return the current boot's kernel messages, oldest first.
+
+        *since* (a timestamp journalctl accepts) bounds the read to messages at
+        or after it. Returns an empty list when the kernel journal cannot be
+        read: a diagnosis must never be the reason an action fails.
+        """
+        # The option list is shared with the test that runs the installed
+        # journalctl: a misspelled option fails every read with rc 1, which
+        # the GUI would only notice as "nothing to explain".
+        cmd = self._cmd("journalctl", *_KERNEL_JOURNAL_OPTIONS)
+        if since:
+            cmd += ["--since", since]
+        try:
+            result = self._run(cmd, check=False)
+        except OSError:
+            return []
+        if result.returncode != 0:
+            return []
+        messages = []
+        for line in result.stdout.splitlines():
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            message = entry.get("MESSAGE") if isinstance(entry, dict) else None
+            if isinstance(message, str) and message:
+                messages.append(message)
+        return messages
 
     def device_mountpoint(self, device: str) -> str | None:
         """Return the mountpoint *device* is mounted at, or None if unmounted."""

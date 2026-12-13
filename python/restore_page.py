@@ -35,8 +35,8 @@ from restore_runner import (
 )
 from scrub_manager import attach_step_scrub_callbacks
 
-# Advanced variables (entry widgets; Y/N combos for verify_after_transfer
-# and replay_properties)
+# Advanced variables (entry widgets; Y/N combos for RESTORE_YN_VARIABLES)
+RESTORE_YN_VARIABLES = {"autoproceed", "verify_after_transfer", "replay_properties"}
 RESTORE_ADVANCED_VARIABLES = [
     "depth",
     "label",
@@ -44,10 +44,16 @@ RESTORE_ADVANCED_VARIABLES = [
     "excludes",
     "startwith",
     "endwith",
+    "autoproceed",
     "verify_after_transfer",
     "replay_properties",
     "transfer_rate_limit",
 ]
+
+
+def _restore_yn_default(key):
+    """Default answer of a Y/N variable (autoproceed defaults to N here)."""
+    return RESTORE_DEFAULTS["variables"].get(key, "Y")
 
 
 # ---------------------------------------------------------------------------
@@ -161,12 +167,18 @@ def create_restore_page(app, ctx):
         lbl.set_halign(Gtk.Align.END)
         adv_grid.attach(lbl, 0, row, 1, 1)
 
-        if key in ("verify_after_transfer", "replay_properties"):
+        if key in RESTORE_YN_VARIABLES:
             widget = Gtk.ComboBoxText()
             widget.append_text("Y")
             widget.append_text("N")
-            widget.set_active(0 if variables.get(key, "Y") == "Y" else 1)
-            if key == "verify_after_transfer":
+            widget.set_active(0 if variables.get(key, _restore_yn_default(key)) == "Y" else 1)
+            if key == "autoproceed":
+                widget.set_tooltip_text(
+                    "Y = copy without the 'Press enter to continue' confirmation after "
+                    "the list of datasets to restore; N = ask once before the full copy "
+                    "(unattended runs continue). Other questions are not affected."
+                )
+            elif key == "verify_after_transfer":
                 widget.set_tooltip_text(
                     "Re-read the received ZFS stream to detect corruption after each transfer step"
                 )
@@ -306,7 +318,7 @@ def collect_restore_config(app):
     variables = {}
     for key, widget in app.restore_var_widgets.items():
         if hasattr(widget, "get_active_text"):
-            variables[key] = widget.get_active_text() or "Y"
+            variables[key] = widget.get_active_text() or _restore_yn_default(key)
         else:
             variables[key] = widget.get_text()
 

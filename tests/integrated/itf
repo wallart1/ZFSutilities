@@ -94,6 +94,8 @@ source "$ITF_BIN_DIR/lib/vmos-lib.sh"
 source "$ITF_BIN_DIR/lib/report-lib.sh"
 # shellcheck disable=SC1091
 source "$ITF_BIN_DIR/lib/runlock-lib.sh"
+# shellcheck disable=SC1091
+source "$ITF_BIN_DIR/lib/lockprobe-lib.sh"
 
 itf_usage() {
     sed -n '2,/^$/p' "$0" | sed 's/^# \?//' | sed -n '/^Usage:/,$p'
@@ -475,9 +477,13 @@ cmd_template() {
                 echo "itf: run refused — see $ITF_RUN_DIR/report.md"
                 return 2
             fi
+            itf_lockprobe_start "run-start"
             local rc=0
             itf_template_build "$@" || rc=$?
+            itf_lockprobe_snapshot "build-returned"
+            itf_lockprobe_report
             itf_report_finish || rc=1
+            itf_lockprobe_stop "report-finished"
             echo "itf: report: $ITF_RUN_DIR/report.md"
             return "$rc"
             ;;
@@ -519,9 +525,13 @@ cmd_vmimage() {
                 echo "itf: run refused — see $ITF_RUN_DIR/report.md"
                 return 2
             fi
+            itf_lockprobe_start "run-start"
             local rc=0
             itf_vmos_build "$@" || rc=$?
+            itf_lockprobe_snapshot "build-returned"
+            itf_lockprobe_report
             itf_report_finish || rc=1
+            itf_lockprobe_stop "report-finished"
             echo "itf: report: $ITF_RUN_DIR/report.md"
             return "$rc"
             ;;
@@ -676,18 +686,26 @@ cmd_journey() {
             fi
             echo "itf: journey $name running (pid $$) — hands off guest/base" \
                 "consoles; watch safely: itf watch"
+            # Lock evidence trail (lockprobe-lib.sh): lock-timeline.txt in
+            # the run dir, observation only.
+            itf_lockprobe_start "run-start"
             local rc=0
             journey_main || rc=$?
             if (( rc != 0 )); then
                 itf_step fail "journey $name" "aborted with rc=$rc"
             fi
+            itf_lockprobe_snapshot "journey-main-returned"
             # Verdict-time guest disposition (guest-lib.sh): a green
             # run's own guests are destroyed and their records removed —
             # the lab is spent; --keep/ITF_KEEP_GUESTS retains it for
             # --rerun iteration; a red verdict always keeps it. Never
             # flips the verdict.
+            itf_lockprobe_snapshot "verdict-teardown-begin"
             itf_guest_verdict_teardown "$rc" "$keep"
+            itf_lockprobe_snapshot "verdict-teardown-end"
+            itf_lockprobe_report
             itf_report_finish || rc=1
+            itf_lockprobe_stop "report-finished"
             echo "itf: report: $ITF_RUN_DIR/report.md"
             return "$rc"
             ;;

@@ -3662,6 +3662,25 @@ class TestCronOutputSilencing(unittest.TestCase):
         env.pop("ZFSUTILITIES_FROM_CRON", None)
         self._seed_daily_backup_off(tmp)
         os.makedirs(os.path.dirname(path), exist_ok=True)
+        # A host with a log directory gains the logrotate drop-in at the first
+        # convergence (and logs that); pre-seed it so this run's output is
+        # only what the fence under test lets through.
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "from config_core import get_paths_config; "
+                    "from logrotate_manager import write_logrotate_file; "
+                    "write_logrotate_file(get_paths_config({}, persist=False))"
+                ),
+            ],
+            env={**env, "PYTHONPATH": os.path.dirname(self._RUNNER)},
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=60,
+            check=True,
+        )
         with open(path, "ab") as sink:
             return subprocess.run(
                 [sys.executable, self._RUNNER, "run", "NoSuchProfile"],

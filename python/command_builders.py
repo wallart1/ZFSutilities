@@ -617,7 +617,7 @@ def build_send_receive_command(source, dest, variables, parent_dir, nextsnap, dr
         f'sourcefs="{source}"; destfs="{dest}"; nextsnap="{nextsnap}"; '
         f'doincrementals="{v.get("doincrementals", "Y")}"; '
         f'dointermediates="{v.get("dointermediates", "Y")}"; '
-        f'autoproceed="Y"; '
+        f'autoproceed="{v.get("autoproceed", "Y")}"; '
         f'allow_destructive="{v.get("allow_destructive", "N")}"; '
         f'receive_F_option="{v.get("receive_F_option", "F")}"; '
         f'releaseholds="{v.get("releaseholds", "N")}"; '

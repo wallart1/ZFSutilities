@@ -528,6 +528,53 @@ test_session_log_exported_when_writable() {
     rm -rf "$tmpdir"
 }
 
+test_log_maintenance_runs_once_a_day() {
+    # bashinit runs python/log_maintenance.py for a directly-executed script
+    # at most once a day (stamp file in the log directory), and never under
+    # ZFSUTILITIES_DISABLE_MIGRATION or for a runner-inherited session.
+    local tmpdir wrapper first second disabled inherited
+    tmpdir=$(mktemp -d)
+    mkdir -p "$tmpdir/logs" "$tmpdir/sessions"
+    # Stub helper found through $mydir: counts its invocations.
+    printf '%s\n' 'import os, sys' \
+        'open(os.environ["MAINT_COUNT"], "a").write("x")' > "$tmpdir/log_maintenance.py"
+    wrapper="$tmpdir/wrapper.sh"
+    {
+        echo '#!/usr/bin/bash'
+        echo "_bashinit=\"$mydir/bin/bashinit\""
+        echo 'source "$_bashinit"'
+        echo "mydir=\"$tmpdir\""
+        echo "export ZFSUTILITIES_LOG_DIR=\"$tmpdir/logs\""
+        echo "export ZFSUTILITIES_SESSION_LOG_DIR=\"$tmpdir/sessions\""
+        echo 'export ZFSUTILITIES_LOG_MAINTENANCE_ALLOW_NONROOT=1'
+        echo 'bashinit'
+    } > "$wrapper"
+    chmod +x "$wrapper"
+    export MAINT_COUNT="$tmpdir/count"
+    (unset ZFSUTILITIES_DISABLE_MIGRATION; "$wrapper" >/dev/null 2>&1)
+    first=$(wc -c < "$tmpdir/count" 2>/dev/null || echo 0)
+    (unset ZFSUTILITIES_DISABLE_MIGRATION; "$wrapper" >/dev/null 2>&1)
+    second=$(wc -c < "$tmpdir/count" 2>/dev/null || echo 0)
+    touch -d '2 days ago' "$tmpdir/logs/.log-maintenance"
+    (unset ZFSUTILITIES_DISABLE_MIGRATION; "$wrapper" >/dev/null 2>&1)
+    after_stale=$(wc -c < "$tmpdir/count" 2>/dev/null || echo 0)
+    rm -f "$tmpdir/logs/.log-maintenance"
+    (ZFSUTILITIES_DISABLE_MIGRATION=1 "$wrapper" >/dev/null 2>&1)
+    disabled=$(wc -c < "$tmpdir/count" 2>/dev/null || echo 0)
+    (unset ZFSUTILITIES_DISABLE_MIGRATION; ZFSUTILITIES_LOG_INHERIT=Y "$wrapper" >/dev/null 2>&1)
+    inherited=$(wc -c < "$tmpdir/count" 2>/dev/null || echo 0)
+    unset MAINT_COUNT
+    test_start "log maintenance runs once a day, not when disabled or inherited"
+    if [[ "$first" -eq 1 && "$second" -eq 1 && "$after_stale" -eq 2 \
+        && "$disabled" -eq 2 && "$inherited" -eq 2 ]]; then
+        test_pass
+    else
+        test_fail "first=$first second=$second after_stale=$after_stale" \
+            "disabled=$disabled inherited=$inherited"
+    fi
+    rm -rf "$tmpdir"
+}
+
 test_log_msg_silent_when_session_log_dir_removed() {
     # Regression (itf F-011): the uninstaller removes /var/log/zfsutilities
     # and then logs its final summary; every log_msg used to leak
@@ -668,6 +715,7 @@ test_msg_prefix_from_stdin_payload
 test_calledbybash_from_stdin_payload
 test_no_session_log_export_when_log_file_unwritable
 test_session_log_exported_when_writable
+test_log_maintenance_runs_once_a_day
 test_log_msg_silent_when_session_log_dir_removed
 test_paths_lib_follows_the_bashinit_being_sourced
 test_paths_lib_supplied_to_the_shell_is_kept

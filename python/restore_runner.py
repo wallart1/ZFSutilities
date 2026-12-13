@@ -191,6 +191,7 @@ def build_restore_command(
         adv += "excludes=(); "
 
     verify_after_transfer = v.get("verify_after_transfer", "Y").strip() or "Y"
+    autoproceed = v.get("autoproceed", "N").strip() or "N"
     transfer_rate_limit = v.get("transfer_rate_limit", "").strip()
     adv += f'verify_after_transfer="{verify_after_transfer}"; '
     adv += f'transfer_rate_limit="{transfer_rate_limit}"; '
@@ -275,7 +276,7 @@ def build_restore_command(
         'releaseholds_tags=("offsite-*"); '
         'doincrementals="N"; dointermediates="Y"; '
         'commsnap_mostrecent="OLDEST"; '
-        'autoproceed="N"; '
+        f'autoproceed="{autoproceed}"; '
         'send-receive "$sourcefs"; rc=$?; '
         "if [[ $rc -ne 0 ]]; then exit $rc; fi; "
         # Save fsarray for Part 2

@@ -51,6 +51,7 @@ from scrub_manager import attach_step_scrub_callbacks
 OFFSITE_DATASET_VARIABLES = ["includes", "excludes", "startwith", "endwith"]
 OFFSITE_VARIABLES = [
     "applyholds",
+    "autoproceed",
     "doincrementals",
     "dointermediates",
     "allow_destructive",
@@ -61,6 +62,7 @@ OFFSITE_VARIABLES = [
 ]
 OFFSITE_YN_VARIABLES = {
     "applyholds",
+    "autoproceed",
     "doincrementals",
     "dointermediates",
     "allow_destructive",
@@ -73,6 +75,7 @@ _OFFSITE_TOPIC_MAP = {
     "startwith": "offsite_startwith",
     "endwith": "offsite_endwith",
     "applyholds": "offsite_applyholds",
+    "autoproceed": "backup_autoproceed",
     "doincrementals": "backup_doincrementals",
     "dointermediates": "backup_dointermediates",
     "allow_destructive": "backup_allow_destructive",
@@ -92,6 +95,11 @@ _OFFSITE_VAR_TOOLTIPS = {
     "(the match is kept).",
     "endwith": "Skip everything after the first dataset matching this pattern (the match is kept).",
     "applyholds": "Y = apply offsite-<pool> holds after each offsite step.",
+    "autoproceed": (
+        "Y = copy without the 'Press enter to continue' confirmation after the list of "
+        "datasets to copy; N = ask once per step (unattended runs continue). "
+        "Other questions are not affected."
+    ),
     "doincrementals": "Y = incremental send from the most recent common snapshot; N = full send.",
     "dointermediates": (
         "Y = include all intermediate snapshots (-I); N = skip them (-i); "

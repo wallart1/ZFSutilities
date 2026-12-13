@@ -2,7 +2,7 @@
 
 import copy
 
-CONFIG_VERSION = 34
+CONFIG_VERSION = 35
 
 
 def _migrate_1_to_2(config):
@@ -475,6 +475,25 @@ def _migrate_33_to_34(config):
     return config
 
 
+def _migrate_34_to_35(config):
+    """Seed the ``autoproceed`` variable of the Backup, Offsite and Restore tabs.
+
+    The tabs always ran their send/receive steps with autoproceed fixed in
+    code ('Y' for Backup and Offsite, 'N' for the Restore's Part 1). The
+    seeds keep that behaviour; the variable is now an Advanced option.
+    User-set values and sections without a variables dict are left alone.
+    """
+    for section, seed in (("backup", "Y"), ("offsite", "Y"), ("restore", "N")):
+        block = config.get(section)
+        if not isinstance(block, dict):
+            continue
+        variables = block.get("variables")
+        if isinstance(variables, dict) and "autoproceed" not in variables:
+            variables["autoproceed"] = seed
+    config["config_version"] = 35
+    return config
+
+
 MIGRATIONS = [
     _migrate_1_to_2,
     _migrate_2_to_3,
@@ -509,6 +528,7 @@ MIGRATIONS = [
     _migrate_31_to_32,
     _migrate_32_to_33,
     _migrate_33_to_34,
+    _migrate_34_to_35,
 ]
 
 

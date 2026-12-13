@@ -1,11 +1,15 @@
 """Tests for zfs_repository.py — ZFS/zpool subprocess isolation."""
 
 import os
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from datetime import datetime
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 REPO_ROOT = os.path.realpath(os.path.join(os.path.dirname(__file__), "../.."))
@@ -16,6 +20,7 @@ if PYTHON_SRC not in sys.path:
 import golden
 from test_support import capture_logs, mock_subprocess, normalize_repo_root
 from zfs_repository import (
+    _KERNEL_JOURNAL_OPTIONS,
     AshiftInfo,
     DatasetBlockRow,
     HoldRow,
@@ -26,6 +31,7 @@ from zfs_repository import (
     ZfsRepository,
     _enclosure_rate_module,
     _parse_lsblk_partitions,
+    block_device_id,
     build_add_vdev_command,
     build_apply_holds_command,
     build_attach_command,
@@ -447,6 +453,71 @@ class TestZfsRepositoryWrites(unittest.TestCase):
         with capture_logs() as logs:
             repo.set_property("tank/data", "compression", "zstd")
         self.assertTrue(any("Failed to set compression=zstd on tank/data" in e for e in logs))
+
+    def test_get_property_source_returns_value_and_source(self):
+        captured = []
+        repo = ZfsRepository(sudo=False)
+
+        def _run(cmd, check=True, timeout=None):
+            captured.append(list(cmd))
+            return subprocess.CompletedProcess(
+                args=cmd, returncode=0, stdout="hidden\tinherited from tank\n", stderr=""
+            )
+
+        repo._run = _run
+        self.assertEqual(
+            repo.get_property_source("tank/vm-100-disk-0", "snapdev"),
+            ("hidden", "inherited from tank"),
+        )
+        self.assertEqual(
+            captured[0],
+            ["zfs", "get", "-H", "-o", "value,source", "snapdev", "tank/vm-100-disk-0"],
+        )
+
+    def test_inherit_property_returns_true_on_success(self):
+        captured = []
+        repo = ZfsRepository(sudo=True)
+
+        def _run(cmd, check=True, timeout=None):
+            captured.append((list(cmd), check))
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        repo._run = _run
+        self.assertTrue(repo.inherit_property("tank/vm-100-disk-0", "snapdev"))
+        self.assertEqual(
+            captured[0], (["sudo", "zfs", "inherit", "snapdev", "tank/vm-100-disk-0"], False)
+        )
+
+    def test_inherit_property_returns_false_and_logs_on_failure(self):
+        repo = self._repo(1)
+        with capture_logs() as logs:
+            self.assertFalse(repo.inherit_property("tank/vm-100-disk-0", "snapdev"))
+        self.assertTrue(any("Failed to inherit snapdev on tank/vm-100-disk-0" in e for e in logs))
+
+    @staticmethod
+    def _snap_row(name):
+        return SnapshotRow(name, "", "", "", "", "", "", "")
+
+    def test_newest_snapshot_returns_the_first_of_the_creation_sorted_list(self):
+        repo = ZfsRepository(sudo=False)
+        rows = [
+            self._snap_row("tank/vm-100-disk-0@newer"),
+            self._snap_row("tank/vm-100-disk-0@older"),
+        ]
+        with patch.object(repo, "list_snapshots", return_value=rows) as mock_list:
+            self.assertEqual(repo.newest_snapshot("tank/vm-100-disk-0"), "newer")
+        mock_list.assert_called_once_with("tank/vm-100-disk-0", depth=1, sort_creation=True)
+
+    def test_newest_snapshot_ignores_a_child_datasets_snapshots(self):
+        repo = ZfsRepository(sudo=False)
+        rows = [self._snap_row("tank/vm-100-disk-0/child@first")]
+        with patch.object(repo, "list_snapshots", return_value=rows):
+            self.assertIsNone(repo.newest_snapshot("tank/vm-100-disk-0"))
+
+    def test_newest_snapshot_is_none_without_snapshots(self):
+        repo = ZfsRepository(sudo=False)
+        with patch.object(repo, "list_snapshots", return_value=[]):
+            self.assertIsNone(repo.newest_snapshot("tank/vm-100-disk-0"))
 
     def test_pool_status_returns_stdout(self):
         result = subprocess.CompletedProcess(args=[], returncode=0, stdout="status text", stderr="")
@@ -1860,20 +1931,62 @@ class TestLoopDeviceOperations(unittest.TestCase):
         repo = self._repo_with(returncode=1, stdout="")
         self.assertIsNone(repo.loop_find("/dev/zvol/tank/vol1"))
 
-    def test_loop_attached_paths_lists_backing_files(self):
-        repo = self._repo_with(stdout="/dev/zvol/tank/vol1\n\n/dev/zvol/tank/vm-100-disk-0\n")
-        self.assertEqual(
-            repo.loop_attached_paths(),
-            {"/dev/zvol/tank/vol1", "/dev/zvol/tank/vm-100-disk-0"},
+    @staticmethod
+    def _block_device(minor, major=230):
+        """A stat result shaped like block device (major, minor)."""
+        return SimpleNamespace(st_mode=stat.S_IFBLK | 0o660, st_rdev=major * 256 + minor)
+
+    def test_block_device_id_reads_a_block_devices_id(self):
+        with patch("zfs_repository.os.stat", return_value=self._block_device(16)):
+            self.assertEqual(block_device_id("/dev/zd16"), 230 * 256 + 16)
+
+    def test_block_device_id_is_none_for_a_plain_file(self):
+        regular = SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_rdev=0)
+        with patch("zfs_repository.os.stat", return_value=regular):
+            self.assertIsNone(block_device_id("/tmp/image.img"))
+
+    def test_block_device_id_is_none_when_the_path_is_gone(self):
+        self.assertIsNone(block_device_id("/dev/does-not-exist"))
+
+    def test_loop_attached_backing_ids_match_by_device_id_not_by_name(self):
+        # util-linux 2.40 and later list the RESOLVED device for a backing
+        # file attached through a /dev/zvol symlink; older releases list the
+        # /dev/zvol path itself. Both must answer for the same volume
+        # (measured on a live host: the j31 journey).
+        zd16 = self._block_device(16)
+        zd432 = self._block_device(432)
+        devices = {
+            "/dev/zd16": zd16,
+            "/dev/zvol/tank/vm-100-disk-0@s1": zd16,
+            "/dev/zvol/tank/vm-100-disk-1": zd432,
+            "/tmp/image.img": SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_rdev=0),
+        }
+
+        def _stat(path):
+            if path not in devices:
+                raise FileNotFoundError(path)
+            return devices[path]
+
+        repo = self._repo_with(
+            stdout="/dev/zd16\n\n/dev/zvol/tank/vm-100-disk-1\n\n/tmp/image.img\n\n/dev/zd999\n"
         )
+        with patch("zfs_repository.os.stat", side_effect=_stat):
+            attached = repo.loop_attached_backing_ids()
+            # The snapshot is attached, whoever names it: by zd device or by
+            # its /dev/zvol path; the plain file and the vanished device
+            # match nothing.
+            self.assertEqual(attached, {230 * 256 + 16, 230 * 256 + 432})
+            self.assertIn(block_device_id("/dev/zvol/tank/vm-100-disk-0@s1"), attached)
+            self.assertIn(block_device_id("/dev/zvol/tank/vm-100-disk-1"), attached)
+            self.assertNotIn(block_device_id("/dev/zvol/tank/vm-100-disk-0@s2"), attached)
 
-    def test_loop_attached_paths_empty_when_no_loops(self):
+    def test_loop_attached_backing_ids_empty_when_no_loops(self):
         repo = self._repo_with(stdout="")
-        self.assertEqual(repo.loop_attached_paths(), set())
+        self.assertEqual(repo.loop_attached_backing_ids(), set())
 
-    def test_loop_attached_paths_empty_on_error(self):
+    def test_loop_attached_backing_ids_empty_on_error(self):
         repo = self._repo_with(returncode=1, stdout="")
-        self.assertEqual(repo.loop_attached_paths(), set())
+        self.assertEqual(repo.loop_attached_backing_ids(), set())
 
     def test_loop_detach_returns_true_on_success(self):
         repo = self._repo_with()
@@ -1900,6 +2013,103 @@ class TestLoopDeviceOperations(unittest.TestCase):
     def test_device_mountpoint_returns_none_when_unmounted(self):
         repo = self._repo_with(returncode=1, stdout="")
         self.assertIsNone(repo.device_mountpoint("/dev/loop0p1"))
+
+    def test_wait_for_device_returns_true_once_present(self):
+        repo = self._repo_with()
+        with (
+            patch("zfs_repository.os.path.exists", side_effect=[False, True]),
+            patch("zfs_repository.time.sleep") as mock_sleep,
+        ):
+            self.assertTrue(repo.wait_for_device("/dev/zvol/tank/vol1@s1"))
+        mock_sleep.assert_called_once_with(0.5)
+
+    def test_wait_for_device_gives_up_at_the_timeout(self):
+        repo = self._repo_with()
+        with (
+            patch("zfs_repository.os.path.exists", return_value=False),
+            patch("zfs_repository.time.monotonic", side_effect=[0.0, 31.0]),
+            patch("zfs_repository.time.sleep") as mock_sleep,
+        ):
+            self.assertFalse(repo.wait_for_device("/dev/zvol/tank/vol1@s1", timeout_s=30))
+        # The deadline passed: no sleep before giving up.
+        mock_sleep.assert_not_called()
+
+    _KERNEL_JSON_LINES = (
+        '{"MESSAGE":"loop0: detected capacity change from 0 to 1024","_BOOT_ID":"b1"}\n'
+        '{"MESSAGE":"BTRFS error (device loop0p3): level verify failed","_BOOT_ID":"b1"}\n'
+    )
+    _KERNEL_MESSAGES = (
+        "loop0: detected capacity change from 0 to 1024",
+        "BTRFS error (device loop0p3): level verify failed",
+    )
+
+    def test_kernel_messages_reads_the_boot_log_bounded_by_since(self):
+        captured = []
+        repo = self._repo_with(stdout=self._KERNEL_JSON_LINES, captured=captured)
+        self.assertEqual(
+            repo.kernel_messages(since="2026-12-09T21:29:00"), list(self._KERNEL_MESSAGES)
+        )
+        cmd, check = captured[0]
+        self.assertEqual(
+            cmd,
+            [
+                "sudo",
+                "journalctl",
+                "-k",
+                "--boot=0",
+                "--no-pager",
+                "--quiet",
+                "--output=json",
+                "--since",
+                "2026-12-09T21:29:00",
+            ],
+        )
+        self.assertFalse(check)
+
+    def test_kernel_messages_without_since_reads_the_whole_boot(self):
+        captured = []
+        repo = self._repo_with(stdout=self._KERNEL_JSON_LINES, captured=captured)
+        self.assertEqual(repo.kernel_messages(), list(self._KERNEL_MESSAGES))
+        self.assertEqual(captured[0][0][-1], "--output=json")
+
+    def test_kernel_messages_skips_unparsable_and_non_string_lines(self):
+        stdout = 'not json\n{"MESSAGE":42}\n{"MESSAGE":""}\n{"MESSAGE":"ok"}\n'
+        repo = self._repo_with(stdout=stdout)
+        self.assertEqual(repo.kernel_messages(), ["ok"])
+
+    def test_kernel_messages_empty_on_journal_error(self):
+        repo = self._repo_with(returncode=1, stdout=self._KERNEL_JSON_LINES)
+        self.assertEqual(repo.kernel_messages(), [])
+
+    def test_kernel_messages_empty_when_journalctl_is_missing(self):
+        repo = ZfsRepository(sudo=False)
+
+        def _run(cmd, check=True, timeout=None):
+            raise FileNotFoundError(cmd[0])
+
+        repo._run = _run
+        self.assertEqual(repo.kernel_messages(), [])
+
+
+class TestKernelJournalOptions(unittest.TestCase):
+    """The installed journalctl accepts the options kernel_messages() passes.
+
+    The mocked tests above can only repeat the option list back; a misspelled
+    option failed every real read (rc 1, no lines) until the j31 journey ran
+    it on a live host. This test runs the real binary, whatever the reader's
+    permissions: an unreadable journal is fine here, a rejected option is not.
+    """
+
+    def test_installed_journalctl_accepts_the_options(self):
+        if shutil.which("journalctl") is None:
+            self.skipTest("journalctl is not installed")
+        since = datetime.now().isoformat(timespec="seconds")
+        for extra in ([], ["--since", since]):
+            cmd = ["journalctl", *_KERNEL_JOURNAL_OPTIONS, "-n", "1", *extra]
+            result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            self.assertNotIn("unrecognized option", result.stderr, cmd)
+            self.assertNotIn("Failed to parse", result.stderr, cmd)
+            self.assertNotRegex(result.stderr, r"(?i)invalid (option|argument)")
 
 
 class TestParseLsblkPartitions(unittest.TestCase):

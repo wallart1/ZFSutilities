@@ -18,6 +18,13 @@
 # N is capped by available memory (each xdist worker peaks at ~600-900 MB) —
 # override with ZFSUTILITIES_PYTEST_JOBS. This script remains the single
 # entry point for both layers.
+#
+# A full run (no suite named: the default run, and --list/--count, which run
+# the bash suites for real) takes a machine-wide run lock first. The parallel
+# repo lanes share one dev host, so two full runs started together would each
+# take the whole core and memory budget. A second full run waits for the
+# first, naming the lane that holds the lock; ZFSUTILITIES_RUNLOCK_WAIT bounds
+# the wait, and 0 refuses at once. Runs that name suites take no lock.
 
 set -euo pipefail
 
@@ -48,6 +55,12 @@ Usage: tests/run-tests [flags] [suite ...]
                                        (default 10 when N omitted)
   tests/run-tests --log <file>         Also write full console output to <file>
   tests/run-tests -h | --help          Show this usage and exit (nothing runs)
+
+A full run (no suite named) takes a machine-wide run lock and waits for any
+other full run to finish. Environment knobs:
+  ZFSUTILITIES_RUN_LOCK             lock file (default /tmp/zfsutilities-run-tests.lock)
+  ZFSUTILITIES_RUNLOCK_WAIT         seconds to wait (default 3600; 0 refuses at once)
+  ZFSUTILITIES_RUNLOCK_HEARTBEAT    seconds between waiting lines (default 30)
 EOF
     exit 0
 }
@@ -217,6 +230,127 @@ fi
 
 if [[ -n "$count_mode" ]]; then
     quiet_mode=1
+fi
+
+# ---------------------------------------------------------------------------
+# Full-run lock
+# ---------------------------------------------------------------------------
+#
+# One full run at a time on the dev host. The parallel repo lanes share the
+# machine, so two full runs started together — from this tree or a sibling
+# lane's — each take the whole core and memory budget, and a machine that
+# runs out of memory and swap takes every lane down with it. Neither humans
+# nor agents can be relied on to check for an active run first, so the
+# harness serializes itself.
+#
+# Mechanism: an advisory kernel lock (flock) held on fd 9 of a machine-global
+# file — the same fence the itf driver uses
+# (tests/integrated/lib/runlock-lib.sh), on a separate lock file because an
+# itf journey is light on the dev host. The lock lives exactly as long as
+# this harness process: any death releases it at once, so it never goes
+# stale and needs no cleanup. Children (bash suites, pytest) start with fd 9
+# closed, so a process a suite leaves behind cannot keep the lock after the
+# harness exits.
+#
+# The holder writes one line into the lock file (what, pid, start time, repo
+# root), so a waiting run can name the lane that holds the fence.
+#
+# Knobs (environment):
+#   ZFSUTILITIES_RUN_LOCK          lock file (default
+#                                  /tmp/zfsutilities-run-tests.lock; tests
+#                                  MUST point this at a private file)
+#   ZFSUTILITIES_RUNLOCK_WAIT      seconds to wait for the active run to
+#                                  finish (default 3600; 0 refuses immediately)
+#   ZFSUTILITIES_RUNLOCK_HEARTBEAT seconds between heartbeat lines while
+#                                  waiting (default 30; clamped to the budget)
+
+# Best-effort read of the recorded holder line (empty when none is recorded).
+# $1 = lock file.
+run_lock_holder() {
+    local lock="$1"
+    [[ -r "$lock" ]] || return 0
+    head -n 1 "$lock" 2>/dev/null || true
+    return 0
+}
+
+# Acquire the run lock for the calling process. $1 = lock file, $2 = seconds
+# to wait for the active run (0 refuses at once), $3 = seconds between
+# heartbeat lines, $4 = holder description. Returns 0 holding fd 9, non-zero
+# when the lock could not be taken (the caller must NOT run). Waiting lines,
+# heartbeats and refusals go to stderr. Pure function of its arguments plus
+# repo_root, so the preflight suite can point it at a private lock file.
+run_lock_acquire() {
+    local lock="$1" max_wait="$2" hb="$3" desc="$4"
+    local waited=0 holder
+
+    [[ "$max_wait" =~ ^[0-9]+$ ]] || max_wait=3600
+    [[ "$hb" =~ ^[0-9]+$ ]] || hb=30
+    # A heartbeat coarser than the whole wait budget would overshoot it.
+    if (( max_wait > 0 && hb > max_wait )); then
+        hb=$max_wait
+    fi
+    (( hb > 0 )) || hb=1
+
+    if ! command -v flock >/dev/null 2>&1; then
+        echo "run-tests: flock not found — cannot take the run lock;" >&2
+        echo "run-tests: refusing to start unserialized (install util-linux)." >&2
+        return 1
+    fi
+
+    # Open append-only so a refused or waiting starter never truncates the
+    # holder's record; the rewrite below happens only while WE hold the lock.
+    exec 9>>"$lock" || {
+        echo "run-tests: cannot open run lock $lock" >&2
+        return 1
+    }
+
+    # Every path that does not hold the lock returns from inside this block.
+    if ! flock -n 9; then
+        holder="$(run_lock_holder "$lock")"
+        echo "run-tests: another full run is active${holder:+ — $holder}" >&2
+        echo "run-tests: full runs share this machine's cores and memory, so this" >&2
+        echo "run-tests: run will not start until that one finishes." >&2
+        if (( max_wait == 0 )); then
+            echo "run-tests: refusing now (ZFSUTILITIES_RUNLOCK_WAIT=0)." >&2
+            return 1
+        fi
+        echo "run-tests: waiting up to ${max_wait}s (ZFSUTILITIES_RUNLOCK_WAIT)," >&2
+        echo "run-tests: a heartbeat every ${hb}s; the run starts once the lock frees." >&2
+        while :; do
+            if flock -w "$hb" 9; then
+                echo "run-tests: run lock acquired after ${waited}s." >&2
+                break
+            fi
+            waited=$(( waited + hb ))
+            if (( waited >= max_wait )); then
+                echo "run-tests: run lock still held after ${waited}s — giving up" >&2
+                echo "run-tests: (ZFSUTILITIES_RUNLOCK_WAIT). Holder at timeout:" >&2
+                echo "run-tests: $(run_lock_holder "$lock")" >&2
+                return 1
+            fi
+            echo "run-tests: still waiting for the active run (${waited}s elapsed)..." >&2
+        done
+    fi
+    printf '%s | pid %s | started %s | %s\n' "$desc" "$$" \
+        "$(date '+%Y-%m-%d %H:%M:%S %Z')" "$repo_root" > "$lock" 2>/dev/null || true
+    return 0
+}
+
+# Runs that name no suite take the lock: the default run, and --list/--count
+# (they execute the bash suites). Runs that name suites stay unfenced, so
+# iterating on one suite in a lane is never blocked by another lane's full
+# run. The lock is taken before the worker count is computed, so workers are
+# sized from the memory available when this run really starts. A refusal is
+# not a test failure: exit 2 says nothing ran.
+if [[ -z "$have_test_arg" ]]; then
+    run_lock_desc="full suite"
+    [[ -n "$count_mode" ]] && run_lock_desc="full suite list"
+    run_lock_acquire "${ZFSUTILITIES_RUN_LOCK:-/tmp/zfsutilities-run-tests.lock}" \
+        "${ZFSUTILITIES_RUNLOCK_WAIT:-3600}" "${ZFSUTILITIES_RUNLOCK_HEARTBEAT:-30}" \
+        "$run_lock_desc" || {
+        echo "run-tests: refusing to start — no tests ran." >&2
+        exit 2
+    }
 fi
 
 # ---------------------------------------------------------------------------
@@ -416,7 +550,9 @@ run_bash_suite() {
     local suite_name start end rc
     suite_name="$(basename "$tf")"
     start=$EPOCHREALTIME
-    if bash "$tf" < /dev/null > "$state_dir/$suite_name.out" 2>&1; then
+    # 9>&-: the suite must not inherit the full-run lock (fd 9) — a process a
+    # suite leaves behind would otherwise keep the lock after the harness exits.
+    if bash "$tf" 9>&- < /dev/null > "$state_dir/$suite_name.out" 2>&1; then
         rc=0
     else
         rc=$?
@@ -648,7 +784,8 @@ if [[ ${#python_tests[@]} -gt 0 ]]; then
         echo "Python test suites:"
         # pytest --collect-only prints one "tests/python/test_x.py::..." node id
         # per test; count the node ids per target file.
-        py_collect=$(python3 -m pytest "${py_targets[@]}" --collect-only -q 2>/dev/null || true)
+        py_collect=$(python3 -m pytest "${py_targets[@]}" 9>&- --collect-only -q \
+            2>/dev/null || true)
         for target in "${py_targets[@]}"; do
             n=$(grep -cF "${target}::" <<< "$py_collect" || true)
             echo "  $(basename "$target" .py): $n"
@@ -676,7 +813,8 @@ if [[ ${#python_tests[@]} -gt 0 ]]; then
         # workers die with their controller. Without this, an interrupted run
         # leaves the whole pytest-xdist tree alive; stacked with other runs and a
         # desktop workload, those orphans were OOM-killed at multi-GB sizes.
-        "${py_cmd[@]}" > "$py_tmpout" 2>&1 &
+        # 9>&-: pytest and its workers must not inherit the full-run lock (fd 9).
+        "${py_cmd[@]}" 9>&- > "$py_tmpout" 2>&1 &
         pytest_pid=$!
         if wait "$pytest_pid"; then
             py_rc=0

@@ -60,6 +60,16 @@ preseed — the seed pair is served over the same dev-side HTTP server and
 the boot ISO points the installer at it (`ds=nocloud-net`). The Debian
 equivalent is a preseed; Proxmox uses its own answer TOML.
 
+## autoproceed
+
+A setting (`Y` or `N`) that decides whether a script stops to ask "Press
+enter to continue" before a step. In `zfs-send-receive` it covers one
+confirmation only: the one after the list of datasets about to be copied.
+After that the script behaves as if it were `Y`. The Backup, Offsite and
+Restore tabs show it under **Advanced**. Backup and Offsite default to `Y`;
+Restore defaults to `N`, so a restore asks once before it starts copying. A
+run with nobody at the keyboard (a scheduled run) continues either way.
+
 ## backstore
 
 LIO's named handle for a block device it serves over iSCSI — the
@@ -811,7 +821,9 @@ A pseudo block device the kernel binds to a file or another block
 device (`losetup`). The Datasets page uses one to make a ZFS volume
 mountable: **Mount** on a volume attaches its `/dev/zvol/...` device to
 a read-only loop device with partition scanning, and the volume's
-partitions then mount read-only under `/mnt/zfsutilities/...`. The
+partitions then mount read-only under `/mnt/zfsutilities/...`. **Mount**
+on a volume snapshot attaches the volume's
+[snapshot device](#snapshot-device) the same way. The
 attach is read-only on purpose — these volumes are often live VM disks
 served over iSCSI. **Unmount** on the volume row unmounts every
 partition by device (an exact-layer `umount`, so a foreign mount stacked
@@ -1330,6 +1342,18 @@ belong there precisely because a crash-leaked leftover disappears at
 the next boot instead of littering disk. Tools re-create the directory
 on demand; it is not configuration and never survives a reboot.
 
+## run lock
+
+A machine-wide fence that lets only one run of a kind use the dev host
+at a time. The first run takes the lock, and a later run waits for it;
+its waiting lines name the holder. The lock ends when the holding
+process ends, so a crash or reboot never leaves it stuck. Two run locks
+exist because they guard different resources. The itf run lock
+serializes journeys and template builds, which share the lab's ports,
+guests and RAM. The full-suite run lock serializes full
+`tests/run-tests` runs, which take the whole dev host's cores and
+memory; a run that names suites takes no lock.
+
 ## salvage
 
 The upgrade's safety copy of local content: before replacing a
@@ -1414,6 +1438,15 @@ config's or a systemd unit's shape is its fields and their structure.
 Claims about a shape are usually pinned by a fixture or a regex, so the
 pattern cannot drift silently.
 
+## snapshot device
+
+The block device of a ZFS volume's snapshot (`/dev/zvol/<volume>@<snapshot>`).
+It exists only while the volume's `snapdev` property is `visible`, and the
+kernel makes it read-only. The Datasets page sets that property for as long as
+one of the volume's snapshots is attached to a [loop device](#loop-device) and
+restores the volume's own setting afterwards. A snapshot device gives a
+point-in-time copy of the volume, safe to browse while the volume is in use.
+
 ## SSH connection reuse (ControlMaster)
 
 OpenSSH's connection multiplexing: the first `ssh` to a host starts a
@@ -1431,6 +1464,15 @@ per tick, which flooded the compute node's journal (~14,000 lines/hour at
 the 30 s default). With reuse plus the batched probe
 (`dashboard_page._probe_remote_host`), a refresh rides one existing
 connection and the poll becomes invisible in the remote journal.
+
+## spike
+
+A small throwaway script that answers one technical question before a
+design is chosen, such as "does this chart library embed in the GUI, and
+what does a redraw cost?" A spike is neither product code nor a test.
+Once the docs record the decision and the tests cover the behaviour, the
+spike is retired. The developer guide's GUI Charting page records the
+spikes behind the GUI charts; their scripts were removed on 2026-12-09.
 
 ## staging copy
 
@@ -1642,7 +1684,8 @@ the word for the parallel repo lanes (pub, pub2, pub3), and that is
 why the itf run lock is machine-wide rather than per-tree: a journey
 started from ANY worktree on the dev host must serialize against
 the others, because the lab — its ports, guests, and RAM — belongs
-to the host, not to whichever tree launched the run. Nothing in the
+to the host, not to whichever tree launched the run. The full-suite
+[run lock](#run-lock) is machine-wide for the same reason. Nothing in the
 product itself uses worktrees; when another tool's changelog or UI
 offers a worktree checkbox, it means "run this session or task in
 its own checkout, so its edits and builds cannot collide with the

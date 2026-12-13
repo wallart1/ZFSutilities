@@ -442,6 +442,15 @@ function send-receive {
     handle_commsnap_rc() {
         local rc="$1" fs="$2" destfs_restorefs="$3"
         if [[ $commsnap = "" ]]; then
+            if [[ $dryrun != 'N' ]]; then
+                # A real run creates $nextsnap before this point, so the
+                # question never arises there; a dry run creates nothing.
+                # Answer it as the real run would: a full copy.
+                log_msg "INFO: Dry-run: $fs has no snapshots yet; the snapshot that" \
+                    "would be created makes this a full copy."
+                doincrementals="N"
+                return 0
+            fi
             log_msg "WARN: No snapshots were found for $fs."
             if ask_yn "Should a full copy be done instead?"; then
                 doincrementals="N"
@@ -970,6 +979,12 @@ function send-receive {
                 else
                     base_snap="@${_base_snaparray[-1]##*@}"
                 fi
+            fi
+            if [[ -z "$base_snap" && $dryrun != 'N' ]] \
+                && ! zfs list -t snapshot "$fs$target_snap" > /dev/null 2>&1; then
+                # The snapshot a real run creates would be the only one, and
+                # so the whole of the full copy.
+                base_snap="$target_snap"
             fi
             if [[ -z "$base_snap" ]]; then
                 log_msg "WARN: No source snapshots available for full copy of $fs."

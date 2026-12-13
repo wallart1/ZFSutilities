@@ -15,21 +15,21 @@ refresh and the blocksize-alignment visuals. The existing Cairo-drawn
 **fallback renderer when matplotlib is not installed**, so the GUI keeps
 working on hosts without the optional package.
 
-## Proof (spike)
+## Proof
 
-`spikes/charting_spike_gtk3_matplotlib.py` embeds a matplotlib canvas and
-the unmodified Cairo `RollingChart` side by side in one `Gtk.Window` and
-exercises the live-refresh path. Run headless:
-
-```bash
-NO_AT_BRIDGE=1 xvfb-run -a python3 spikes/charting_spike_gtk3_matplotlib.py
-```
+Proof scripts established the decision on the test VM before the
+rollout. One script embedded a matplotlib canvas and the unmodified
+Cairo `RollingChart` side by side in one `Gtk.Window` and exercised the
+live-refresh path. Two more drove the charts that followed, under real
+GTK (see the rollout sections below). Those scripts are retired. The
+charting tests now hold the same checks: `tests/python/test_charting.py`,
+`tests/python/rolling_realized_check.py`, and `test_alignment_realized`.
 
 All checks passed on the test VM (Python 3.12.3, GTK 3.24.41,
 matplotlib 3.11.2): import alongside the GUI's `gi` usage, canvas is a
 real `Gtk.Widget`, live refresh via `GLib` timeout + `draw_idle`,
 mid-run window resize re-render, non-blank pixel buffer, and a window
-screenshot written next to the spike.
+screenshot captured for visual review.
 
 ## The proven embed pattern
 
@@ -130,14 +130,13 @@ are fixed fractions of the window so only the label text slides as the
 window advances (two ticks on a narrow window, three from a 12 s span,
 five from a minute up — the Cairo fallback draws the same positions,
 thinning interior labels that would collide at its measured font
-width). Verified end-to-end under real GTK with
-`spikes/live_charts_smoke_matplotlib.py` (run like the first spike,
-headless under `NO_AT_BRIDGE=1 xvfb-run -a`): the factory selects
+width). A proof script verified this end-to-end under real GTK before
+the rollout: the factory selects
 matplotlib, all four canvases render non-blank content, a mid-run window
 resize re-renders, warm full redraws cost ≤ ~40 ms per chart at the
 page's chart sizes with ≤ ~16 ms of
-artist updates per refresh tick, and a screenshot is written next to the
-spike for visual review. The rolling charts' realized-window locks
+artist updates per refresh tick, and a screenshot was captured for
+visual review. The rolling charts' realized-window locks
 (doubled height, tick grammar under both renderers, post-stall
 re-baseline) live in `tests/python/rolling_realized_check.py`.
 
@@ -175,13 +174,12 @@ Its axes layout is re-solved when the row set changes and again whenever
 the canvas allocation size changes (the gotcha above: the ladder's long
 row labels make the stale-margin scaling the most visible of any chart —
 dead bands above, below, and left of a squeezed plot).
-The embed, refresh path, and both renderers' output were verified in
-one realized window by `spikes/blocksize_ladder_spike.py` (run like the
-first spike, headless under `NO_AT_BRIDGE=1 xvfb-run -a`): factory
+A proof script verified the embed, the refresh path, and both
+renderers' output in one realized window: factory
 selection, non-blank renders from identical data, an axes-margins fence
 (the ladder is filled only after its window is mapped, the Alignment
 page's allocation order, and the plot must still fill the canvas), and a
-screenshot written next to the spike for visual review; the
+screenshot captured for visual review; the
 realized-window check (`test_alignment_realized`) additionally drives
 the ladder through the real page on both display paths.
 

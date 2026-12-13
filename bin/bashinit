@@ -5,6 +5,28 @@
 # Note: This script must be sourced from another script. Running it independently
 #       is not supported.
 
+# __zfsutilities_log_maintenance
+# Run python/log_maintenance.py (prune old session logs, converge the logrotate
+# drop-in) at most once a day, tracked by a stamp file in the log directory.
+# Root only (ZFSUTILITIES_LOG_MAINTENANCE_ALLOW_NONROOT=1 lifts that for
+# tests), and skipped under ZFSUTILITIES_DISABLE_MIGRATION so tests and
+# scratch runs never touch production logs. Best-effort and bounded: a missing
+# helper, an unwritable stamp, or a slow run never fails the calling script.
+function __zfsutilities_log_maintenance {
+    [[ $EUID -eq 0 || "${ZFSUTILITIES_LOG_MAINTENANCE_ALLOW_NONROOT:-}" == "1" ]] || return 0
+    case "${ZFSUTILITIES_DISABLE_MIGRATION:-}" in
+        "" | "0") ;;
+        *) return 0 ;;
+    esac
+    local stamp="${ZFSUTILITIES_LOG_DIR}/.log-maintenance"
+    # find prints the stamp only when it exists and is under a day old.
+    [[ -n "$(find "${stamp}" -mmin -1440 2>/dev/null)" ]] && return 0
+    mkdir -p "${ZFSUTILITIES_LOG_DIR}" 2>/dev/null && touch "${stamp}" 2>/dev/null || return 0
+    local helper
+    helper=$(find_zfsutility_script log_maintenance.py 2>/dev/null) || return 0
+    timeout 60 python3 "${helper}" >/dev/null 2>&1 || true
+}
+
 function bashinit {
     # Get the directory that we were invoked from.
     # Only set mydir if it is not already set and BASH_SOURCE[1] is available.
@@ -38,6 +60,13 @@ function bashinit {
                 export ZFSUTILITIES_LOG_FILE="${logfile}"
             fi
         fi
+    fi
+
+    # Once-a-day log housekeeping (session-log pruning, logrotate drop-in) for
+    # hosts that run only these command-line tools: no scheduled runner or GUI
+    # there ever prunes. Directly-executed scripts only, as for the log above.
+    if [[ "${BASH_SOURCE[1]:-}" = "${0}" && "${ZFSUTILITIES_LOG_INHERIT:-}" != "Y" ]]; then
+        __zfsutilities_log_maintenance
     fi
 
     # One-time migration of legacy state/config files to the FHS-aligned layout.

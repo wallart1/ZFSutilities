@@ -34,6 +34,12 @@ from gui_helpers import (
     reload_row_children,
     run_dialog,
 )
+from mount_diagnostics import (
+    explain_mount_failure,
+    kernel_error_review,
+    readonly_mount_options,
+    unmountable_signature,
+)
 from runner_factory import new_dataset_action_runner
 from zfs_repository import (
     describe_mounted_children,
@@ -45,6 +51,7 @@ from zfs_repository import (
     mounts_stacked_on,
     zvol_device_path,
 )
+from zvol_snapshot_devices import expose_volume_snapshots, release_volume_snapshots
 
 # ---------------------------------------------------------------------------
 # Local helpers
@@ -132,20 +139,24 @@ def _snapshot_target_datasets(items):
 
 
 def _snapshot_one(app, dataset, snap_name):
-    """Create a single snapshot under a dataset lock."""
+    """Create a single snapshot under a dataset lock; return True when it exists."""
     full_snap = f"{dataset}@{snap_name}"
     log_msg(f"INFO: Creating snapshot: {full_snap}")
     try:
         with zlm.lock(dataset, "w", f"snapshot {full_snap}"):
-            if _repo(app).snapshot(full_snap):
-                log_msg(f"INFO: Snapshot created: {full_snap}")
-                refresh_datasets_page(app)
-            else:
-                log_msg("WARN: Error creating snapshot")
+            created = _repo(app).snapshot(full_snap)
     except RuntimeError as exc:
         log_msg(f"WARN: cannot snapshot {dataset}: {exc}")
+        return False
     except FileNotFoundError:
         log_msg("WARN: Error: zfs command not found")
+        return False
+    if not created:
+        log_msg("WARN: Error creating snapshot")
+        return False
+    log_msg(f"INFO: Snapshot created: {full_snap}")
+    refresh_datasets_page(app)
+    return True
 
 
 def _snapshot_many(app, datasets, snap_name):
@@ -381,6 +392,16 @@ def _delete_snapshots(app, snaps, selected_holds=None):
 
     selected_hold_keys = {(f"{h['dataset']}@{h['snapshot']}", h["tag"]) for h in selected_holds}
 
+    # A volume snapshot that is mounted through a loop device cannot be
+    # destroyed: refuse before any hold is released.
+    for s in snaps:
+        full = f"{s['dataset']}@{s['name']}"
+        if s.get("parent_type") == "volume" and _snapshot_loop_attached(repo, full):
+            log_msg(
+                f"WARN: {full} is attached to a loop device — unmount it on the Datasets page first."
+            )
+            return
+
     blocked = []
     for s in snaps:
         full = f"{s['dataset']}@{s['name']}"
@@ -507,6 +528,11 @@ def on_datasets_rollback(app):
 
     s = snaps[0]
     full = f"{s['dataset']}@{s['name']}"
+    if s.get("parent_type") == "volume" and _snapshot_loop_attached(repo, full):
+        log_msg(
+            f"WARN: {full} is attached to a loop device — unmount it on the Datasets page first."
+        )
+        return
     detail = (
         f"This will revert {s['dataset']} to snapshot {s['name']}.\n\n"
         "All data written after this snapshot will be LOST.\n"
@@ -606,6 +632,10 @@ def on_datasets_browse(app):
 
     if item_type == "snapshot":
         full_snap = f"{item['dataset']}@{item['name']}"
+        if item.get("parent_type") == "volume":
+            # Browse is offered on the snapshot's partition rows, never here.
+            log_msg(f"WARN: Cannot browse {full_snap}: browse one of its partitions")
+            return
         try:
             if repo.get_property(item["dataset"], "mounted") != "yes":
                 log_msg(
@@ -803,11 +833,15 @@ def _mount_one_dataset(item, repo, app):
 
 
 def _mount_one_snapshot(item, repo, app):
-    """Mount a single snapshot by accessing its .zfs path; return None if processed."""
+    """Mount a single snapshot; return None if processed.
+
+    A snapshot of a filesystem is mounted by accessing its .zfs path. A
+    snapshot of a volume has no .zfs path: it is attached to a read-only loop
+    device instead (_mount_one_volume_snapshot).
+    """
     full_snap = f"{item['dataset']}@{item['name']}"
     if item.get("parent_type") == "volume":
-        log_msg(f"WARN: Cannot mount {full_snap}: snapshots of ZFS volumes cannot be mounted")
-        return f"{full_snap}: snapshots of ZFS volumes cannot be mounted"
+        return _mount_one_volume_snapshot(item, repo, app)
     try:
         path = get_snapshot_mountpoint(item["dataset"], item["name"], repo=repo)
         parent_mountpoint = path.rsplit("/.zfs/snapshot/", 1)[0]
@@ -934,20 +968,38 @@ def _offer_snapshot_parent_mounts(snap_items, repo, app):
         )
 
 
+# Kernel lines repeated in a log record and in the dialog after a failure or
+# an attach with errors; the full text stays in the kernel log.
+_KERNEL_LINES_SHOWN = 3
+
+
 def _volume_partition_mountpoint(item):
-    """Return the mountpoint path for a loop partition of a zvol."""
-    parts = item["volume"].split("/") + [item["name"]]
+    """Return the mountpoint path for a loop partition of a zvol or of its snapshot.
+
+    A volume's partitions mount under ``<base>/<volume>/<partition>``; a
+    volume snapshot's under ``<base>/<volume>/@<snapshot>/<partition>``, so
+    everything of one volume sits under one directory.
+    """
+    parts = item["volume"].split("/")
+    if item.get("snapshot"):
+        parts.append(f"@{item['snapshot']}")
+    parts.append(item["name"])
     return os.path.join(paths.get_zvol_mount_dir(), *parts)
 
 
 def _mount_one_volume(item, repo, app):
-    """Attach a zvol to a read-only loop device; return None if processed.
+    """Attach a zvol's live device to a read-only loop device; return None if processed.
 
     The volume row's children are reloaded afterwards so its partitions
-    appear in the tree. Returns a one-line reason string when the volume
-    was not attached.
+    appear in the tree. The live disk of a running VM is never attached: it
+    changes while it is read, so one of its snapshots is offered instead
+    (_refuse_live_disk). Returns a reason string when the volume was not
+    attached.
     """
     dataset = item["name"]
+    vmid = _running_vm(dataset)
+    if vmid is not None:
+        return _refuse_live_disk(app, dataset, vmid)
     try:
         with zlm.lock(dataset, "w", f"loop-mount {dataset}"):
             loop_dev = repo.loop_find(zvol_device_path(dataset))
@@ -969,34 +1021,230 @@ def _mount_one_volume(item, repo, app):
         return f"{dataset}: {e}"
 
 
+# Response of the dialog's "mount a snapshot instead" button. It sits outside
+# Gtk.ResponseType's range, so it can never collide with a stock response.
+_RESPONSE_MOUNT_SNAPSHOT = 1301
+
+
+def _running_vm(dataset):
+    """Return the ID of the VM running on *dataset*, or None when that cannot be told.
+
+    The check lives with the pool-migrate one that shares its evidence; it is
+    imported here because that dialog module builds on the page modules. Any
+    failure reads as "no VM running", and is logged: a volume whose VM cannot
+    be asked about is attached as before, never refused on a guess.
+    """
+    try:
+        from pool_migrate_dialogs import running_vm_using_volume
+
+        return running_vm_using_volume(dataset)
+    except Exception as exc:
+        log_msg(f"WARN: Could not check whether a VM runs on {dataset}: {exc}")
+        return None
+
+
+def _refuse_live_disk(app, dataset, vmid):
+    """Refuse the live disk of running VM *vmid*; mount one of its snapshots instead.
+
+    A live disk changes while it is read, so its filesystems refuse to mount
+    or read inconsistently. The dialog offers the volume's newest snapshot —
+    or to take one and mount it when the volume has none — and Cancel.
+    Returns None when a snapshot was mounted in its place, otherwise a
+    reason string.
+    """
+    repo = _repo(app)
+    log_msg(f"WARN: {dataset} is the live disk of running VM {vmid}")
+    try:
+        newest = repo.newest_snapshot(dataset)
+    except (subprocess.CalledProcessError, FileNotFoundError) as e:
+        newest = None
+        log_msg(f"WARN: Could not list the snapshots of {dataset}: {e}")
+    dialog = create_dialog(
+        f"Live disk of running VM {vmid}",
+        app,
+        [
+            (Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL),
+            (
+                "Mount newest snapshot" if newest else "Snapshot and mount",
+                _RESPONSE_MOUNT_SNAPSHOT,
+            ),
+        ],
+        default_response=_RESPONSE_MOUNT_SNAPSHOT,
+    )
+    message = Gtk.Label()
+    message.set_line_wrap(True)
+    message.set_max_width_chars(60)
+    message.set_halign(Gtk.Align.START)
+    message.set_text(
+        f"{dataset} is the live disk of running VM {vmid}.\n\n"
+        "A live disk changes while it is read, so its filesystems may refuse "
+        "to mount or read inconsistently.\n\n"
+        + (
+            f"Mount its newest snapshot ({newest}) instead?"
+            if newest
+            else "It has no snapshot. Take one now and mount it?"
+        )
+    )
+    dialog.get_content_area().add(message)
+    dialog.show_all()
+    response = run_dialog(dialog)
+    dialog.destroy()
+    if response != _RESPONSE_MOUNT_SNAPSHOT:
+        return f"{dataset}: live disk of running VM {vmid}; mount one of its snapshots"
+    if newest is None:
+        newest = datetime.now().strftime("manual-%Y-%m-%dT%H:%M")
+        if not _snapshot_one(app, dataset, newest):
+            return f"{dataset}: could not take a snapshot to mount"
+    reason = _mount_one_volume_snapshot({"dataset": dataset, "name": newest}, repo, app)
+    if reason is None:
+        log_msg(f"INFO: Expand {dataset}@{newest} to mount its partitions")
+    return reason
+
+
+def _snapshot_loop_attached(repo, full_snap):
+    """Return True while a loop device is attached to a volume snapshot's device.
+
+    Also True when that cannot be read: a snapshot that cannot be verified is
+    never treated as free to destroy or roll back.
+    """
+    try:
+        return repo.loop_find(zvol_device_path(full_snap)) is not None
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return True
+
+
+def _mount_one_volume_snapshot(item, repo, app):
+    """Attach a volume snapshot to a read-only loop device; return None if processed.
+
+    A volume snapshot has no device of its own unless the volume's snapshot
+    devices are exposed, so the volume's snapdev is made visible first and its
+    own setting restored when the last attached snapshot of the volume detaches
+    (zvol_snapshot_devices). The snapshot device is read-only in the kernel,
+    and so is the attach: a point-in-time copy of the volume, safe to browse
+    while the volume itself is in use. The snapshot row's children are
+    reloaded afterwards so its partitions appear in the tree. Returns a reason
+    string when the snapshot was not attached.
+    """
+    volume = item["dataset"]
+    full_snap = f"{volume}@{item['name']}"
+    device = zvol_device_path(full_snap)
+    try:
+        with zlm.lock(volume, "w", f"loop-mount {full_snap}"):
+            loop_dev = repo.loop_find(device)
+            if not loop_dev:
+                reason = expose_volume_snapshots(repo, volume)
+                if reason:
+                    log_msg(f"WARN: Cannot mount {full_snap}: {reason}")
+                    return f"{full_snap}: {reason}"
+                if not repo.wait_for_device(device):
+                    log_msg(f"WARN: Cannot mount {full_snap}: its device did not appear")
+                    return f"{full_snap}: its device did not appear"
+                loop_dev = repo.loop_attach(device)
+                if not loop_dev:
+                    log_msg(f"WARN: Error attaching {full_snap} to a loop device")
+                    return f"{full_snap}: could not attach a loop device"
+                log_msg(f"INFO: Attached {full_snap} to read-only loop device {loop_dev}")
+            tree_iter = find_tree_iter_by_full_name(app.datasets_store, full_snap)
+            if tree_iter is not None:
+                reload_row_children(app.datasets_store, tree_iter, repo=repo)
+            return None
+    except RuntimeError as exc:
+        log_msg(f"WARN: cannot attach loop device for {full_snap}: {exc}")
+        return f"{full_snap}: {exc}"
+    except (subprocess.CalledProcessError, FileNotFoundError) as e:
+        log_msg(f"WARN: Error attaching loop device for {full_snap}: {e}")
+        return f"{full_snap}: {e}"
+
+
 def _mount_one_volume_partition(item, repo, app):
     """Mount a loop partition at its derived mountpoint; return None if mounted.
 
-    The loop device is read-only, so the partition mounts read-only. Returns
-    a one-line reason string when the partition was not mounted.
+    The loop device is read-only, so the partition mounts read-only, and its
+    journal or log is never replayed (mount_diagnostics.readonly_mount_options).
+    When mount refuses, the kernel's own messages are read back and explained,
+    so the operator never has to open the kernel log to learn why. Returns a
+    reason string when the partition was not mounted.
     """
     device = item["device"]
+    fstype = item.get("fstype") or ""
     if not item.get("has_filesystem", False):
-        log_msg(f"WARN: Cannot mount {device}: no filesystem detected")
-        return f"{device}: no filesystem detected"
+        return _refuse_unmountable_partition(device, fstype)
     mountpoint = _volume_partition_mountpoint(item)
     try:
         os.makedirs(mountpoint, exist_ok=True)
     except OSError as e:
         log_msg(f"WARN: Error creating mountpoint {mountpoint}: {e}")
         return f"{device}: could not create mountpoint {mountpoint} ({e})"
+    mount_type, options = readonly_mount_options(fstype)
+    command = ["sudo", "mount"]
+    if mount_type:
+        command += ["-t", mount_type]
+    command += ["-o", ",".join(options), device, mountpoint]
+    started = datetime.now().isoformat(timespec="seconds")
     result = subprocess.run(
-        ["sudo", "mount", "-o", "ro", device, mountpoint],
+        command,
         capture_output=True,
         text=True,
         errors="replace",
         check=False,
     )
     if result.returncode != 0:
-        log_msg(f"WARN: Error mounting {device}: {result.stderr.strip()}")
-        return f"{device}: {result.stderr.strip()}"
+        return _explain_mount_failure(device, result.stderr, repo, started)
     log_msg(f"INFO: Mounted {device} at {mountpoint} (read-only)")
     return None
+
+
+def _refuse_unmountable_partition(device, fstype):
+    """Log and return the reason a loop partition holds nothing mountable."""
+    signature = unmountable_signature(fstype)
+    if signature:
+        log_msg(f"WARN: Cannot mount {device}: holds {signature}, not a filesystem")
+        return f"{device}: holds {signature}, not a filesystem"
+    log_msg(f"WARN: Cannot mount {device}: no filesystem detected")
+    return f"{device}: no filesystem detected"
+
+
+def _explain_mount_failure(device, stderr, repo, since):
+    """Log and return the reason a read-only mount was refused."""
+    log_msg(f"WARN: Error mounting {device}: {stderr.strip()}")
+    failure = explain_mount_failure(device, stderr, repo.kernel_messages(since=since))
+    for line in failure.kernel_lines[:_KERNEL_LINES_SHOWN]:
+        log_msg(f"WARN: kernel: {line}")
+    if failure.next_step:
+        log_msg(f"WARN: {failure.next_step}")
+    reason = f"{device}: {failure.headline}"
+    if failure.next_step:
+        reason += f"\n  {failure.next_step}"
+    for line in failure.kernel_lines[:_KERNEL_LINES_SHOWN]:
+        reason += f"\n  kernel: {line}"
+    return reason
+
+
+def _report_kernel_errors(loop_dev, repo):
+    """Report the kernel errors logged for *loop_dev* while it was attached.
+
+    The attach is read-only, so nothing reaches the volume — but a volume in
+    use changes while it is read, and the kernel logs errors for what it then
+    finds. Left in the kernel log, those read like damage; read back here,
+    they say what happened and what to mount instead.
+    """
+    review = kernel_error_review(loop_dev, repo.kernel_messages())
+    if not review.errors:
+        return
+    for line in review.errors[:_KERNEL_LINES_SHOWN]:
+        log_msg(f"WARN: kernel: {line}")
+    count = len(review.errors)
+    summary = (
+        f"WARN: {loop_dev}: kernel logged {count} error{'s' if count != 1 else ''} while attached."
+    )
+    if review.next_step:
+        summary += f" {review.next_step}"
+    log_msg(summary)
+    if review.cleanup:
+        log_msg(
+            f"INFO: {len(review.cleanup)} 'unable to release extent buffer' lines: "
+            "the kernel freed memory those errors left behind; nothing was written."
+        )
 
 
 def on_datasets_mount(app):
@@ -1901,8 +2149,14 @@ def run_mount_repair(app, scope=None):
 
 
 def _unmount_one_snapshot(item, repo, app):
-    """Unmount a single snapshot; return True on success."""
+    """Unmount a single snapshot; return True on success.
+
+    A snapshot of a filesystem is unmounted at its .zfs path. A snapshot of a
+    volume has its loop device detached (_unmount_one_volume_snapshot).
+    """
     full_snap = f"{item['dataset']}@{item['name']}"
+    if item.get("parent_type") == "volume":
+        return _unmount_one_volume_snapshot(item, repo, app)
     try:
         path = get_snapshot_mountpoint(item["dataset"], item["name"], repo=repo)
     except (subprocess.CalledProcessError, FileNotFoundError) as e:
@@ -2061,92 +2315,138 @@ def _unmount_one_volume_partition(item, repo, app):
         return False
 
 
+def _detach_loop_device(name, device, repo, app):
+    """Unmount every mounted partition of *device*'s loop device, then detach it.
+
+    Returns ``(True, loop device)`` when it was detached, and ``(True, None)``
+    when no loop device was attached — the page row may simply be stale, and
+    that is an idempotent success. Returns ``(False, None)`` after a refusal,
+    whose dialog or FATAL line has already said why. Every partition is
+    unmounted by device (see _unmount_device_layers), so foreign mounts
+    stacked on a partition's mountpoint are never touched and every mount of
+    each device comes off. Nothing is unmounted unless no partition is busy,
+    so a busy partition never leaves the device half-unmounted.
+    """
+    try:
+        loop_dev = repo.loop_find(device)
+    except (subprocess.CalledProcessError, FileNotFoundError) as e:
+        log_msg(f"FATAL: Error finding loop device for {name}: {e}")
+        return False, None
+    if not loop_dev:
+        log_msg(f"VERB: {name} is not loop-attached; nothing to unmount")
+        return True, None
+
+    try:
+        parts = repo.loop_partitions(loop_dev)
+    except (subprocess.CalledProcessError, FileNotFoundError) as e:
+        log_msg(f"FATAL: Error listing partitions on {loop_dev}: {e}")
+        return False, None
+
+    # Live mount state per device — the lsblk listing may be stale.
+    live_mounted = []
+    for part in parts:
+        try:
+            mountpoint = repo.device_mountpoint(part.device)
+        except (subprocess.CalledProcessError, FileNotFoundError) as e:
+            log_msg(f"FATAL: Error resolving mountpoint for {part.device}: {e}")
+            return False, None
+        if mountpoint:
+            live_mounted.append((part.device, mountpoint))
+
+    # Refuse before unmounting anything if any partition is busy, so a
+    # busy partition never leaves the device half-unmounted.
+    for part_device, mountpoint in live_mounted:
+        procs = get_busy_processes(mountpoint)
+        if procs:
+            proc_list = "\n".join(f"  • {name_} (PID {pid})" for pid, name_ in procs)
+            _warn_busy(
+                app,
+                "Partition is busy",
+                f"{part_device} is currently in use by:\n\n{proc_list}\n\n"
+                "Please close the listed application(s), then try unmounting again.",
+            )
+            log_msg(f"FATAL: Partition {part_device} is busy; unmount aborted")
+            return False, None
+
+    for part_device, _mountpoint in live_mounted:
+        if not _unmount_device_layers(part_device, repo):
+            return False, None
+
+    if not repo.loop_detach(loop_dev):
+        held = []
+        try:
+            held = [p for p in repo.loop_partitions(loop_dev) if p.mountpoint]
+        except (subprocess.CalledProcessError, FileNotFoundError):
+            pass
+        if held:
+            held_list = ", ".join(f"{p.device} at {p.mountpoint}" for p in held)
+            log_msg(
+                f"FATAL: Error detaching {loop_dev} from {name}: "
+                f"still mounted: {held_list}. Close what is using them and try again."
+            )
+        else:
+            log_msg(
+                f"FATAL: Error detaching {loop_dev} from {name}: "
+                "no partition reports mounted, so a process is holding the loop "
+                "device itself open. Close it and try again."
+            )
+        return False, None
+    return True, loop_dev
+
+
 def _unmount_one_volume(item, repo, app):
     """Detach a volume's loop device, unmounting its partitions first.
 
-    Every partition is unmounted by device (see _unmount_device_layers), so
-    foreign mounts stacked on a partition's mountpoint are never touched and
-    every mount of each device comes off. A volume with no loop device
-    attached is an idempotent success — the page row may simply be stale,
-    and returning True refreshes it. The whole sequence holds the volume's
-    write lock, like every other dataset action.
+    The sequence is _detach_loop_device, run under the volume's write lock
+    like every other dataset action. A volume with no loop device attached
+    is an idempotent success: the page row may simply be stale, and returning
+    True refreshes it.
     """
     dataset = item["name"]
     try:
         with zlm.lock(dataset, "w", f"loop-unmount {dataset}"):
-            try:
-                loop_dev = repo.loop_find(zvol_device_path(dataset))
-            except (subprocess.CalledProcessError, FileNotFoundError) as e:
-                log_msg(f"FATAL: Error finding loop device for {dataset}: {e}")
-                return False
-            if not loop_dev:
-                log_msg(f"VERB: {dataset} is not loop-attached; nothing to unmount")
-                return True
-
-            try:
-                parts = repo.loop_partitions(loop_dev)
-            except (subprocess.CalledProcessError, FileNotFoundError) as e:
-                log_msg(f"FATAL: Error listing partitions on {loop_dev}: {e}")
-                return False
-
-            # Live mount state per device — the lsblk listing may be stale.
-            live_mounted = []
-            for part in parts:
-                try:
-                    mountpoint = repo.device_mountpoint(part.device)
-                except (subprocess.CalledProcessError, FileNotFoundError) as e:
-                    log_msg(f"FATAL: Error resolving mountpoint for {part.device}: {e}")
-                    return False
-                if mountpoint:
-                    live_mounted.append((part.device, mountpoint))
-
-            # Refuse before unmounting anything if any partition is busy, so a
-            # busy partition never leaves the volume half-unmounted.
-            for device, mountpoint in live_mounted:
-                procs = get_busy_processes(mountpoint)
-                if procs:
-                    proc_list = "\n".join(f"  • {name} (PID {pid})" for pid, name in procs)
-                    _warn_busy(
-                        app,
-                        "Partition is busy",
-                        f"{device} is currently in use by:\n\n{proc_list}\n\n"
-                        "Please close the listed application(s), then try unmounting again.",
-                    )
-                    log_msg(f"FATAL: Partition {device} is busy; unmount aborted")
-                    return False
-
-            for device, _mountpoint in live_mounted:
-                if not _unmount_device_layers(device, repo):
-                    return False
-
-            if not repo.loop_detach(loop_dev):
-                held = []
-                try:
-                    held = [p for p in repo.loop_partitions(loop_dev) if p.mountpoint]
-                except (subprocess.CalledProcessError, FileNotFoundError):
-                    pass
-                if held:
-                    held_list = ", ".join(f"{p.device} at {p.mountpoint}" for p in held)
-                    log_msg(
-                        f"FATAL: Error detaching {loop_dev} from {dataset}: "
-                        f"still mounted: {held_list}. Close what is using "
-                        "them and try again."
-                    )
-                else:
-                    log_msg(
-                        f"FATAL: Error detaching {loop_dev} from {dataset}: "
-                        "no partition reports mounted, so a process is "
-                        "holding the loop device itself open. Close it and "
-                        "try again."
-                    )
-                return False
+            detached, loop_dev = _detach_loop_device(dataset, zvol_device_path(dataset), repo, app)
+            if not detached or loop_dev is None:
+                return detached
             log_msg(f"INFO: Detached {dataset} from loop device {loop_dev}")
+            _report_kernel_errors(loop_dev, repo)
             tree_iter = find_tree_iter_by_full_name(app.datasets_store, dataset)
             if tree_iter is not None:
                 reload_row_children(app.datasets_store, tree_iter, repo=repo)
             return True
     except RuntimeError as exc:
         log_msg(f"FATAL: cannot unmount {dataset}: {exc}")
+        return False
+
+
+def _unmount_one_volume_snapshot(item, repo, app):
+    """Detach a volume snapshot's loop device; return True on success.
+
+    The sequence is _detach_loop_device. When this was the last attached
+    snapshot of its volume, the volume's own snapdev setting is restored and
+    its snapshot devices disappear again (zvol_snapshot_devices). A snapshot
+    with no loop device attached is an idempotent success, like a volume.
+    """
+    volume = item["dataset"]
+    full_snap = f"{volume}@{item['name']}"
+    try:
+        with zlm.lock(volume, "w", f"loop-unmount {full_snap}"):
+            detached, loop_dev = _detach_loop_device(
+                full_snap, zvol_device_path(full_snap), repo, app
+            )
+            if not detached or loop_dev is None:
+                return detached
+            log_msg(f"INFO: Detached {full_snap} from loop device {loop_dev}")
+            _report_kernel_errors(loop_dev, repo)
+            reason = release_volume_snapshots(repo, volume)
+            if reason:
+                log_msg(f"WARN: {reason}; the snapshot devices of {volume} stay exposed")
+            tree_iter = find_tree_iter_by_full_name(app.datasets_store, full_snap)
+            if tree_iter is not None:
+                reload_row_children(app.datasets_store, tree_iter, repo=repo)
+            return True
+    except RuntimeError as exc:
+        log_msg(f"FATAL: cannot unmount {full_snap}: {exc}")
         return False
 
 
