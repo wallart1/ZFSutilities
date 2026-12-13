@@ -77,7 +77,7 @@ workflow, and nothing merges without review.
 - **No alerts for OS packages.** GitHub's advisory database covers language
   package registries and GitHub Actions. It holds no OS packages.
 - **No versions for floor-style requirements.** A requirement such as
-  `pytest>=7.4` is listed without a version.
+  `pytest>=9.2.0` is listed without a version.
 - **Test-environment-only packages.** `share/dev/install-test-deps.sh` also
   installs `shellcheck`, `xvfb`, and `xauth` for the test suites. The
   installers do not require them, so they are not listed.
