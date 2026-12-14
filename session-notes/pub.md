@@ -118,3 +118,20 @@ PREEXISTING.md, not here.
     the dialog were checked on a private display. The GUI is judged on
     production.
   - Changelog entry is for the publication pass.
+- 2026-12-13: 0.146.0 three-lane merge (`pub2` then `pub3` into `pub`).
+  - `CONFIG_VERSION` collision: `pub` kept `_migrate_34_to_35` (`autoproceed`),
+    `pub3`'s `expect_absent` refresh was renumbered `_migrate_35_to_36`
+    (`CONFIG_VERSION = 36`), and `test_config_migrations.py`,
+    `data-structures.md`, `testing.md`, and `changelog.md` followed.
+  - Both `pub2` and `pub3` still edited `SESSION_NOTES.md` (branched before
+    `session-notes/` landed); `SESSION_NOTES.md` stayed pruned and each lane's
+    in-cycle notes moved into `session-notes/pub2.md` and `session-notes/pub3.md`.
+  - `j22-function-survey` with `ITF_SURVEY_WORLD=busy` and `ITF_SURVEY_SEED=7443`
+    passed against the merged tree (`run-20261213-204825-j22-function-survey`);
+    its draw replaced `tests/integrated/survey/archives/survey-archive.json`
+    (universe digest `f21740e0839d59b1`, adding `cli-zfsauditholds` and
+    `gui-b-offsite-Audit Holds`). The pre-existing `IFS=$'\t'` CLI-profile drop
+    was visible in `steps.tsv` and stays tracked in `PREEXISTING.md`.
+  - Follow-up: `~/bashinit` on the dev host still points at `pub2`; the five
+    pool-free `test_backup_payload_e2e` scenarios skipped for that reason while
+    the rest of the full suite ran green.

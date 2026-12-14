@@ -133,3 +133,11 @@
 - Where: `python/offsite_page.py:142` (`viewport.set_vscroll_policy`), `python/retention_page.py:214` (`viewport.set_vscroll_policy`), and `python/retention_actions.py:92,101` (`entry.set_activates_default` / `entry.get_text` after `combo.get_child()`). Discovered 2026-12-13 while running `pyright -p python/pyrightconfig.json` on modified Python files.
 - Cause: `Gtk.ScrolledWindow.get_child()` and `Gtk.ComboBoxText.get_child()` are typed as returning `Widget | None`, and the existing call sites check `hasattr(viewport, ...)` or use `entry` directly without a `is not None` narrowing check.
 - Fix direction: guard `viewport is not None` before calling `viewport.set_vscroll_policy(...)` and assert/narrow `entry is not None` in `on_retention_add_policy`.
+
+---
+
+## Seven code lines from the 0.146.0 pub2 lane exceed the 100-character limit
+
+- Where: `bin/clone-vm:589` (104 chars), `lib/node-lib.sh:585` (105 chars), `python/profile_runner.py:1212` (101 chars), `tests/integrated/lib/runlock-lib.sh:430` (105 chars), `tests/test-archive-engine:517` (104 chars), and `tests/test-node-lib:1109,1121` (104 and 108 chars). Found 2026-12-13 during the 0.146.0 post-merge line-length scan.
+- Cause: Ruff's enabled rule set omits `E501` and ShellCheck does not check line length, so these seven lines in `pub2`'s committed work passed the lint gates.
+- Fix direction: wrap each line byte-identically under 100 characters (`coding-policies.md`).
