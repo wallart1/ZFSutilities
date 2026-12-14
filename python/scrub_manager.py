@@ -841,20 +841,28 @@ class ScrubQueue:
         except TimeoutError:
             log_msg(f"WARN: scrub queue busy — {description} skipped this cycle")
 
-    def tick_locked(self, states, timeout_s: float = 5.0):
+    def tick_locked(self, states_factory, timeout_s: float = 5.0):
         """reload()+tick() as one transaction, skipping on contention.
 
-        The queue's zpool start/pause calls run inside the lock (they are
-        sub-second; pool-state gathering stays outside). On contention the
-        cycle is skipped with a WARN — state converges on the next cycle
-        from live zpool status.
+        *states_factory* is a zero-argument callable returning the live
+        pool states; it runs only after the lock is granted, so this call
+        never reconciles against a snapshot gathered before a contending
+        ticker's writes (verified scrub transitions hold the lock for up
+        to ~2 minutes a pool). Returns the states dict the tick used, or
+        None when the lock was not granted in time and the cycle was
+        skipped (with a WARN) — state converges on the next cycle from
+        live zpool status. The queue's zpool start/pause calls also run
+        inside the lock; they are sub-second.
         """
         try:
             with self.transaction(timeout_s=timeout_s):
                 self.reload()
+                states = states_factory()
                 self.tick(states)
+            return states
         except TimeoutError:
             log_msg("WARN: scrub queue state busy — skipping this tick cycle")
+            return None
 
     def reload(self):
         """Re-read the persisted queue state from disk.

@@ -238,9 +238,11 @@ archive.
   the walk, the config rows: per-pool retention policies (plus the
   `<offsite>` and `default` keys), an active send/receive step and an
   inactive pull step, an offsite step with string includes/excludes,
-  and schedule profiles seeded into a survey-owned state dir
+  and schedule profiles, core session logs, and matching completed backup
+  history seeded into the survey-owned state dir and sessions log dir
   (`ZFSUTILITIES_STATE_DIR` pins every reader there; all profiles
-  inactive, so nothing fires via cron). The pinned payload config's
+  inactive, so nothing fires via cron; teardown sweeps the survey-named
+  logs and state dir). The pinned payload config's
   schema version is read from the enumerated tree — never a constant.
   The config seeding is deterministic in the run's scratch names and
   deliberately outside the world digest, which pins the ladder plan, so
@@ -296,7 +298,14 @@ archive.
   ifupdown). The GUI probe runs under the pinned survey config (both
   `ZFSCONFIG_PATH` and `ZFSUTILITIES_CONFIG_PATH` — the GUI's Python
   side reads the latter name) and with `GTK_USE_PORTAL=0`, so native
-  dialogs stay in-process on every distro.
+  dialogs stay in-process on every distro. Multi-table pages resolve
+  their primary selectable view through `gui_catalog.PRIMARY_VIEW_ATTRS`,
+  wait boundedly (`SURVEY_READY_TIMEOUT`, default 30 s) for async page
+  refreshes (Performance Alignment, Disk Inventory, Dashboard Tasks,
+  Schedule), and ensure the needed rows exist (one for single-row roles,
+  two for `select-multi`, across both L2 widgets and L3 composites) via
+  action buttons, inline page Add buttons, or product state helpers
+  before running each item.
 - **No back-porting.** A release-mode finding goes to `FINDINGS.md`,
   is fixed forward in the dev tree, and is verified by replaying the
   same archive against the fixed tree; `upgrade-zfsutilities` remains

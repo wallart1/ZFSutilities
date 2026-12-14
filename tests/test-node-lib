@@ -1025,6 +1025,169 @@ EOF
     assert_contains "$argv" "transfer_rate_limit='' bash -s"
 }
 
+# Interrupted shipped runs. A killed local ssh client leaves the remote
+# payload running (no terminal to hang up), so every shipped run carries a
+# ZFSU_RUN_ID tag and an interrupt reaps the tagged tree on the node.
+
+# Executable ssh stand-in on PATH: skips the option words up to root@<host>,
+# then runs the remote command string the way a remote login shell would. The
+# command runs in its own session, so a signal to the local process group
+# spares it — exactly what a real remote payload does. stdin passes through.
+# The reap tests replace node_reap_remote_run with stubs; keep the real
+# definition to put back afterwards.
+_real_reap_fn=$(declare -f node_reap_remote_run)
+
+make_ssh_stub_bin() {
+    local bin_dir="$1"
+    mkdir -p "$bin_dir"
+    cat > "$bin_dir/ssh" << 'STUB'
+#!/usr/bin/bash
+while [[ $# -gt 0 && "$1" != root@* ]]; do shift; done
+shift
+setsid bash -c "$*" <&0 &
+wait $!
+STUB
+    chmod +x "$bin_dir/ssh"
+}
+
+test_on_storage_remote_tags_the_run() {
+    test_start "on_storage: remote command carries a ZFSU_RUN_ID tag"
+
+    storage_host="stewie-remote"
+    compute_host=$(hostname -s)
+    # shellcheck disable=SC2034  # read by sourced _node_ssh_payload
+    transfer_rate_limit="75M"
+    local ssh_argv_file="$tmp_dir/ssh-argv-tag"
+    ssh() {
+        echo "$*" > "$ssh_argv_file"
+        cat > /dev/null
+        return 0
+    }
+    on_storage << 'EOF'
+true
+EOF
+    unset -f ssh
+    assert_contains "$(cat "$ssh_argv_file")" "ZFSU_RUN_ID='"
+}
+
+test_on_storage_remote_propagates_exit_status() {
+    test_start "on_storage: remote branch returns the payload's exit status"
+
+    storage_host="stewie-remote"
+    compute_host=$(hostname -s)
+    ssh() { cat > /dev/null; return 7; }
+    local rc=0
+    on_storage << 'EOF' || rc=$?
+true
+EOF
+    unset -f ssh
+    assert_rc 7 "$rc"
+}
+
+test_reap_if_active_noop_after_normal_finish() {
+    test_start "_node_reap_if_active: does nothing once the run is cleared"
+
+    local called="$tmp_dir/reap-called"
+    rm -f "$called"
+    node_reap_remote_run() { echo called > "$called"; echo 0; }
+    _node_remote_run_active=""
+    _node_reap_if_active "stewie" "run-1"
+    local seen="no"
+    [[ -e "$called" ]] && seen="yes"
+    eval "$_real_reap_fn"
+    assert_equals "no" "$seen"
+}
+
+test_reap_if_active_reaps_and_reports() {
+    test_start "_node_reap_if_active: an active run is reaped and reported"
+
+    clear_test_log_file
+    node_reap_remote_run() { echo 3; }
+    _node_remote_run_active="run-2"
+    _node_reap_if_active "stewie" "run-2"
+    eval "$_real_reap_fn"
+    assert_contains "$(cat "$(get_test_log_file)")" "stopped 3 leftover process(es) on stewie" || return
+    assert_equals "" "$_node_remote_run_active"
+}
+
+test_reap_if_active_unreachable_host_warns() {
+    test_start "_node_reap_if_active: an unreachable host gets an actionable warning"
+
+    clear_test_log_file
+    node_reap_remote_run() { return 255; }
+    _node_remote_run_active="run-3"
+    _node_reap_if_active "stewie" "run-3"
+    eval "$_real_reap_fn"
+    assert_contains "$(cat "$(get_test_log_file)")" "Could not stop the interrupted run on stewie" || return
+    assert_contains "$(cat "$(get_test_log_file)")" "Check stewie for leftover dd and zfs processes"
+}
+
+test_reap_remote_run_stops_only_the_tagged_tree() {
+    test_start "node_reap_remote_run: stops the tagged tree (TERM-proof too), spares others"
+
+    local bin_dir="$tmp_dir/reap-bin" out
+    make_ssh_stub_bin "$bin_dir"
+    local polite_pid stubborn_pid other_pid
+    ZFSU_RUN_ID=reap-t1 sleep 120 & polite_pid=$!
+    ZFSU_RUN_ID=reap-t1 bash -c 'trap "" TERM; sleep 120' & stubborn_pid=$!
+    ZFSU_RUN_ID=reap-other sleep 120 & other_pid=$!
+    out=$(PATH="$bin_dir:$PATH" ZFSU_REAP_GRACE=1 node_reap_remote_run localhost reap-t1)
+    # Counted: the polite sleep and the stubborn one (bash execs its last command).
+    local polite_alive=no stubborn_alive=no other_alive=no
+    kill -0 "$polite_pid" 2>/dev/null \
+        && ! grep -q '^State:[[:space:]]*Z' "/proc/$polite_pid/status" 2>/dev/null \
+        && polite_alive=yes
+    kill -0 "$stubborn_pid" 2>/dev/null \
+        && ! grep -q '^State:[[:space:]]*Z' "/proc/$stubborn_pid/status" 2>/dev/null \
+        && stubborn_alive=yes
+    kill -0 "$other_pid" 2>/dev/null && other_alive=yes
+    kill -KILL "$other_pid" "$polite_pid" "$stubborn_pid" 2>/dev/null
+    wait "$other_pid" "$polite_pid" "$stubborn_pid" 2>/dev/null
+    assert_equals "2 no no yes" "$out $polite_alive $stubborn_alive $other_alive"
+}
+
+test_interrupt_of_shipped_run_stops_remote_payload() {
+    test_start "on_storage: an interrupt stops the payload still running on the node"
+
+    local bin_dir="$tmp_dir/int-bin" work="$tmp_dir/int-work"
+    make_ssh_stub_bin "$bin_dir"
+    mkdir -p "$work"
+    mkfifo "$work/ready"
+    cat > "$work/driver" << DRIVER
+#!/usr/bin/bash
+export NODE_CONF="$node_conf" PATH="$bin_dir:\$PATH" ZFSU_REAP_GRACE=2
+source "$mydir/lib/node-lib.sh"
+source "$mydir/bin/bashinit"
+storage_host=other-host-xyz
+compute_host=\$(hostname -s)
+transfer_rate_limit=""
+on_storage << 'PAYLOAD'
+sleep 120 &
+echo \$! > "$work/payload.pid"
+echo ready > "$work/ready"
+wait
+PAYLOAD
+DRIVER
+    chmod +x "$work/driver"
+    setsid "$work/driver" > "$work/driver.log" 2>&1 &
+    local driver_pid=$!
+    local ready=""
+    read -r -t 20 ready < "$work/ready"
+    # A terminal interrupt reaches the whole local group; the payload runs in
+    # its own session on the node and survives it.
+    kill -TERM -- "-$driver_pid" 2>/dev/null
+    wait "$driver_pid" 2>/dev/null
+    local payload_pid alive=no
+    payload_pid=$(cat "$work/payload.pid" 2>/dev/null)
+    if [[ -n "$payload_pid" ]] && kill -0 "$payload_pid" 2>/dev/null \
+        && ! grep -q '^State:[[:space:]]*[ZX]' "/proc/$payload_pid/status" 2>/dev/null; then
+        alive=yes
+        kill -KILL "$payload_pid" 2>/dev/null
+    fi
+    assert_equals "ready no" "$ready $alive" || return
+    assert_contains "$(cat "$work/driver.log")" "leftover process(es) on other-host-xyz"
+}
+
 test_path_under_mount_never_doubles_slash() {
     test_start "path_under_mount: absolute suffix and trailing-slash mount join cleanly"
 
@@ -1089,6 +1252,13 @@ test_on_storage_local_runs_payload_with_args_and_functions
 test_on_storage_local_propagates_exit_status
 test_on_storage_remote_ships_payload_with_rate_prefix
 test_on_compute_remote_ships_payload_with_rate_prefix
+test_on_storage_remote_tags_the_run
+test_on_storage_remote_propagates_exit_status
+test_reap_if_active_noop_after_normal_finish
+test_reap_if_active_reaps_and_reports
+test_reap_if_active_unreachable_host_warns
+test_reap_remote_run_stops_only_the_tagged_tree
+test_interrupt_of_shipped_run_stops_remote_payload
 test_path_under_mount_never_doubles_slash
 
 test_gen_mac_format

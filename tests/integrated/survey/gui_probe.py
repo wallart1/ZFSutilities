@@ -39,6 +39,7 @@ from typing import ClassVar
 OP_TIMEOUT_DEFAULT = int(os.environ.get("SURVEY_OP_TIMEOUT", "300"))
 MAX_DIALOG_RESPONSES_PER_OP = 6
 RESOURCE_INTERVAL_DEFAULT = int(os.environ.get("SURVEY_RESOURCE_INTERVAL", "25"))
+READY_TIMEOUT_DEFAULT = float(os.environ.get("SURVEY_READY_TIMEOUT", "30"))
 
 # Native file-chooser dialogs must stay in-process on every distro.  On a
 # desktop OS (the mint leg) GTK routes GtkFileChooserNative through
@@ -181,6 +182,9 @@ class GuiProbe:
         self._handled_dialogs = set()
         self._window_grace = {}
         self._ensure_created = {}
+        self._ensure_created_logs = []
+        self._ensure_seq = 0
+        self._ensure_dialog_entry_text = None
 
         sys.path.insert(0, os.path.join(repo, "python"))
         import gi
@@ -293,12 +297,13 @@ class GuiProbe:
     def select_scratch_or_first(self, page, needle_key="SURVEY_DS"):
         """Prefer a survey-owned row (by name needle), else row 0."""
         needle = os.environ.get(needle_key, "")
-        views = self.treeviews(page)
-        if not views:
+        view = self._resolve_view(page, "select-first")
+        if view is None:
             return False
-        view = views[0]
         if needle:
             store = view.get_model()
+            if store is None:
+                return False
             # Search the first text column for the needle.
             for col_idx in range(store.get_n_columns()):
                 col = view.get_column(col_idx)
@@ -387,6 +392,11 @@ class GuiProbe:
                 dlg.response(Gtk.ResponseType.NO)
                 chosen = "response:no"
         else:  # accept
+            fill_text = getattr(self, "_ensure_dialog_entry_text", None)
+            if fill_text:
+                for entry in self.walk(dlg, lambda w: isinstance(w, Gtk.Entry)):
+                    if not entry.get_text().strip():
+                        entry.set_text(fill_text)
             if affirmative is not None:
                 affirmative.clicked()
                 chosen = f"click:{self._label_of(affirmative)!r}"
@@ -518,7 +528,7 @@ class GuiProbe:
     # -- L2 order safety: per-item ensure-precondition -----------------------
 
     # Roles whose blocked verdict is "no rows on the page" — the only
-    # outcomes an Add-control click can rescue.  Widget-missing roles
+    # outcomes row preparation / creation can rescue.  Widget-missing roles
     # (combo, entry, spin, check, dry-run) are never ensure targets.
     ROW_ROLES: ClassVar[frozenset] = frozenset(
         {
@@ -532,66 +542,361 @@ class GuiProbe:
         }
     )
 
-    def _role_target_empty(self, page, role):
-        """True when run_widget_role's row path would report "blocked:
-        no rows" — mirrors its per-role view resolution exactly.
+    def _catalog(self):
+        survey_dir = os.path.dirname(os.path.abspath(__file__))
+        if survey_dir not in sys.path:
+            sys.path.insert(0, survey_dir)
+        import gui_catalog
+
+        return gui_catalog
+
+    def _resolve_view(self, page, role="select-first"):
+        """Return the target TreeView for *(page, role)*, or None if none exist.
+
+        Multi-view pages name their primary selectable view in
+        ``gui_catalog.PRIMARY_VIEW_ATTRS`` so depth-first walks never land on
+        a hardware-dependent or read-only sibling table (Disks' Enclosures,
+        Performance's L2ARC/SLOG, Check Against's derived table).  Falls back
+        to ``views[0]`` when the attribute is absent (older releases, fakes).
+        """
+        views = self.treeviews(page)
+        if not views:
+            return None
+        if role == "select-second" and len(views) > 1:
+            return views[1]
+        attr = self._catalog().PRIMARY_VIEW_ATTRS.get(page)
+        if attr:
+            named = getattr(self.win, attr, None)
+            if named is not None and isinstance(named, self.Gtk.TreeView):
+                return named
+        return views[0]
+
+    def _store_row_count(self, page, store):
+        """Count real selectable rows in *store*.
+
+        The Dashboard Tasks table renders a synthetic ``"No tasks"`` row
+        (empty ``state`` in column 4) when no live or completed tasks exist;
+        treat that placeholder as zero rows so preconditions seed a real task.
+        """
+        if store is None:
+            return 0
+        count = store.iter_n_children(None)
+        if count == 0:
+            return 0
+        if page == "dashboard" and count == 1 and store.get_n_columns() >= 5:
+            it = store.iter_nth_child(None, 0)
+            if it is not None and not store.get_value(it, 4):
+                return 0
+        return count
+
+    @staticmethod
+    def _min_rows_for_role(role):
+        return 2 if role == "select-multi" else 1
+
+    def _target_views_for_role(self, page, role):
+        """Return the candidate TreeViews that must satisfy *(page, role)*."""
+        views = self.treeviews(page)
+        if not views:
+            return []
+        if role == "select-second" and len(views) > 1:
+            return [views[1]]
+        primary = self._resolve_view(page, role)
+        if role in ("toggle-active", "edit-cell", "edit-spin-cell"):
+            # When the catalog pins a page's primary editable/spin table
+            # (Check Against's _ca_view, Retention's _ret_view), inspect that
+            # table directly so rows in read-only siblings never mask an
+            # empty editable store.
+            attr = self._catalog().PRIMARY_VIEW_ATTRS.get(page)
+            if attr and getattr(self.win, attr, None) is primary and primary is not None:
+                return [primary]
+            return views
+        return [primary] if primary is not None else [views[0]]
+
+    def _role_row_count(self, page, role):
+        """Return the highest selectable row count across the role's targets."""
+        candidates = self._target_views_for_role(page, role)
+        if not candidates:
+            return 0
+        return max(self._store_row_count(page, v.get_model()) for v in candidates)
+
+    def _role_target_empty(self, page, role, min_rows=1):
+        """True when *(page, role)* has fewer than *min_rows* selectable rows.
 
         A page with no treeview at all returns False: that is the
         census-dumped FAILURE condition, never an ensure target.
         """
-        views = self.treeviews(page)
-        if not views:
+        candidates = self._target_views_for_role(page, role)
+        if not candidates:
             return False
-        if role == "select-second" and len(views) > 1:
-            candidates = [views[1]]
-        elif role in ("toggle-active", "edit-cell", "edit-spin-cell"):
-            # These roles walk every view until one carries rows.
-            candidates = views
-        else:
-            # select-first / select-multi / expand-first resolve views[0]
-            # (select-second too, when the page has only one view).
-            candidates = [views[0]]
-        return all(
-            view.get_model() is None or view.get_model().iter_n_children(None) == 0
-            for view in candidates
-        )
+        return all(self._store_row_count(page, view.get_model()) < min_rows for view in candidates)
+
+    def _wait_until(self, predicate, timeout_s=None, interval=0.05):
+        """Pump GTK events until *predicate()* is True or *timeout_s* elapses."""
+        limit = READY_TIMEOUT_DEFAULT if timeout_s is None else timeout_s
+        deadline = time.monotonic() + max(0.0, limit)
+        while True:
+            self.pump(5)
+            if predicate():
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(interval, remaining))
+
+    def _wait_for_page_ready(self, page, role=None, timeout_s=None):
+        """Wait (bounded) for async page refreshes before judging row counts."""
+        if page == "memory" and role in self.ROW_ROLES:
+            radios = getattr(self.win, "_memory_view_radios", None)
+            if isinstance(radios, dict) and "alignment" in radios:
+                align_radio = radios["alignment"]
+                if not align_radio.get_active():
+                    align_radio.set_active(True)
+                    self.pump(5)
+            view = self._resolve_view("memory", role)
+            store = view.get_model() if view is not None else None
+            if self._store_row_count("memory", store) == 0 and not getattr(
+                self.win, "_alignment_refresh_pending", False
+            ):
+                with suppress(ImportError):
+                    import memory_page
+
+                    memory_page.refresh_memory_page(self.win)
+            if getattr(self.win, "_alignment_refresh_pending", False):
+                self._wait_until(
+                    lambda: not getattr(self.win, "_alignment_refresh_pending", False),
+                    timeout_s=timeout_s,
+                )
+                self.pump(5)
+        elif page == "disks":
+            cache = getattr(self.win, "_disks_inventory_cache", None)
+            view = getattr(self.win, "disks_view", None)
+            store = view.get_model() if view is not None else None
+            if cache is not None and self._store_row_count("disks", store) == 0:
+                if not getattr(cache, "_refreshing", False):
+                    with suppress(ImportError):
+                        import disks_page
+
+                        disks_page.refresh_disks_page(self.win)
+                if getattr(cache, "_refreshing", False):
+                    self._wait_until(
+                        lambda: not getattr(cache, "_refreshing", False),
+                        timeout_s=timeout_s,
+                    )
+                    self.pump(10)
+                if self._store_row_count("disks", store) == 0:
+                    with suppress(ImportError):
+                        import disks_page
+
+                        disks_page.refresh_disks_page(self.win)
+                        self.pump(5)
+        elif page == "dashboard":
+            view = getattr(self.win, "dashboard_tasks_view", None)
+            store = view.get_model() if view is not None else None
+            if store is not None and self._store_row_count("dashboard", store) == 0:
+                if not getattr(self.win, "_dashboard_refresh_in_progress", False):
+                    with suppress(ImportError):
+                        import dashboard_page
+
+                        dashboard_page.refresh_dashboard_page(self.win)
+                if getattr(self.win, "_dashboard_refresh_in_progress", False):
+                    self._wait_until(
+                        lambda: not getattr(self.win, "_dashboard_refresh_in_progress", False),
+                        timeout_s=timeout_s,
+                    )
+                    self.pump(10)
+        elif page == "schedule" and getattr(self.win, "_schedule_refresh_in_progress", False):
+            self._wait_until(
+                lambda: not getattr(self.win, "_schedule_refresh_in_progress", False),
+                timeout_s=timeout_s,
+            )
+            self.pump(10)
+
+    def _record_ensured_log(self, path):
+        logs = getattr(self, "_ensure_created_logs", None)
+        if logs is None:
+            logs = []
+            self._ensure_created_logs = logs
+        logs.append(path)
+
+    def cleanup_ensured_artifacts(self):
+        """Remove any session log files created by ensure_precondition."""
+        for path in list(getattr(self, "_ensure_created_logs", [])):
+            with suppress(OSError):
+                if os.path.exists(path):
+                    os.remove(path)
+
+    def _click_ensure_button(self, button, entry_text=None):
+        """Click an Add control with the dialog responder forced to accept.
+
+        Precondition setup is not a test of the Add dialog's decline/cancel
+        branches: an item's own cancel/decline/invalid profile must not
+        abort the dialog that creates the row it needs.
+        """
+        saved_profile = getattr(self, "profile", "decline")
+        saved_budget = getattr(self, "dialog_budget", MAX_DIALOG_RESPONSES_PER_OP)
+        saved_fill = getattr(self, "_ensure_dialog_entry_text", None)
+        try:
+            self.profile = "accept"
+            self.dialog_budget = max(saved_budget, 2)
+            self._ensure_dialog_entry_text = entry_text
+            button.clicked()
+            self.pump(10)
+        finally:
+            self.profile = saved_profile
+            self.dialog_budget = saved_budget
+            self._ensure_dialog_entry_text = saved_fill
+
+    def _ensure_state_row(self, page):
+        """Create one survey-owned state row via the product's own helpers."""
+        from datetime import datetime, timezone
+
+        seq = getattr(self, "_ensure_seq", 0) + 1
+        self._ensure_seq = seq
+        if page == "logs":
+            import logs_page
+            import session_log
+
+            log_path = session_log.create_session_log_file("backup", f"survey-ensure-{seq}")
+            if not log_path:
+                return None
+            session_log.write_raw_line(log_path, "INFO: Survey precondition log")
+            session_log.write_session_trailer(log_path, time.time(), rc=0)
+            self._record_ensured_log(log_path)
+            logs_page._sync_log_list(self.win)
+            self.pump(5)
+            return "session-log"
+        if page == "dashboard":
+            import backup_history
+            import dashboard_page
+            import session_log
+
+            log_path = session_log.create_session_log_file("backup", f"survey-ensure-task-{seq}")
+            if log_path:
+                session_log.write_raw_line(log_path, "INFO: Survey precondition task log")
+                session_log.write_session_trailer(log_path, time.time(), rc=0)
+                self._record_ensured_log(log_path)
+            entry = backup_history.build_entry(
+                timestamp=datetime.now(timezone.utc).isoformat(),
+                run_type="backup",
+                name=f"root-backup-survey-ensure-{seq}",
+                duration=1.0,
+                result="success",
+                bytes_transferred=0,
+                log_file=log_path,
+            )
+            backup_history.add_history_entry(entry)
+            dashboard_page.refresh_dashboard_page(self.win, sync=True)
+            self.pump(5)
+            return "history-entry"
+        if page == "schedule":
+            import profile_manager
+            import schedule_page
+
+            ds = os.environ.get("SURVEY_DS", "zfstest1/survey")
+            ds2 = os.environ.get("SURVEY_DS2", "zfstest2/survey")
+            profile = {
+                "profile_name": f"root-backup-survey-ensure-{seq}",
+                "tab_type": "backup",
+                "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S"),
+                "config": {
+                    "variables": {"label": "dailybackup"},
+                    "pull_steps": [],
+                    "pull_steps_active": True,
+                    "send_receive_steps": [
+                        {"active": True, "source": ds, "dest": ds2 + "-recv"},
+                    ],
+                    "post_steps": {"remove_snapfile": True, "run_retention": True},
+                },
+                "dry_run": True,
+                "cron": {
+                    "minute": "30",
+                    "hour": "1",
+                    "day": "*",
+                    "month": "*",
+                    "weekday": "*",
+                    "condition": "",
+                },
+                "active": False,
+                "comment": "seeded by j22 gui_probe ensure_precondition",
+            }
+            profile_manager.save_profile(profile)
+            schedule_page.refresh_schedule_page(self.win, sync=True)
+            self.pump(5)
+            return "schedule-profile"
+        return None
 
     def ensure_precondition(self, page, role):
-        """Create the row a row-needing role needs, via the page's own
-        Add control, when the catalog's ensure spec allows it.
+        """Ensure the rows a row-needing role needs exist before it runs.
 
-        Returns the clicked button's label, or None when nothing was
-        attempted.  Never raises for a missing button or an Add that
-        produced no row (a decline-profile dialog answer, say): the role
-        then takes its normal blocked verdict — ensure must never
-        convert a blocked into a fail.
+        Uses the catalog's ensure spec for *page* (action button, inline
+        page Add button, or product state seeding), bounded by
+        ``max_create`` creations per page per run.  Returns the label of the
+        action taken, or None when nothing was attempted.  Never raises: a
+        missing control or failed creation leaves the role to take its
+        normal blocked verdict — ensure must never convert a blocked into a
+        fail.
         """
-        if role not in self.ROW_ROLES or not self._role_target_empty(page, role):
+        if role not in self.ROW_ROLES:
             return None
-        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-        import gui_catalog
-
-        spec = gui_catalog.ENSURE_PRECONDITIONS.get(page)
+        min_rows = self._min_rows_for_role(role)
+        if not self._role_target_empty(page, role, min_rows=min_rows):
+            return None
+        spec = self._catalog().ENSURE_PRECONDITIONS.get(page)
         if not spec:
             return None
-        created = self._ensure_created.get(page, 0)
-        if created >= spec["max_create"]:
-            self.dialog_log.append(
-                f"ensure: {page} max_create reached ({created}); staying blocked"
-            )
-            return None
-        button = self._button_by_label(page, spec["button"])
-        if button is None:
-            self.dialog_log.append(
-                f"ensure: no '{spec['button']}' button on {page}; staying blocked"
-            )
-            return None
-        self._ensure_created[page] = created + 1
-        button.clicked()
-        self.pump(10)  # an Add dialog (if any) is answered by the responder
-        grew = not self._role_target_empty(page, role)
-        self.dialog_log.append(f"ensure: clicked '{spec['button']}' ({page}), row appeared={grew}")
-        return spec["button"]
+
+        used_label = None
+        while self._role_target_empty(page, role, min_rows=min_rows):
+            created = self._ensure_created.get(page, 0)
+            if created >= spec["max_create"]:
+                self.dialog_log.append(
+                    f"ensure: {page} max_create reached ({created}); staying blocked"
+                )
+                break
+            before = self._role_row_count(page, role)
+            kind = spec.get("kind", "button")
+            if kind == "state":
+                self._ensure_created[page] = created + 1
+                try:
+                    label = self._ensure_state_row(page)
+                except Exception as exc:
+                    self.dialog_log.append(f"ensure: state seed failed ({page}): {exc}")
+                    break
+                after = self._role_row_count(page, role)
+                grew = after > before
+                self.dialog_log.append(
+                    f"ensure: seeded '{label or page}' ({page}), row appeared={grew}"
+                )
+                if label:
+                    used_label = label
+                if not grew:
+                    break
+                continue
+
+            scope = spec.get("scope", "action")
+            button = self._button_by_label(page, spec["button"], scope=scope)
+            if button is None:
+                self.dialog_log.append(
+                    f"ensure: no '{spec['button']}' button on {page}; staying blocked"
+                )
+                break
+            self._ensure_created[page] = created + 1
+            self._click_ensure_button(button)
+            after = self._role_row_count(page, role)
+            label = spec["button"]
+            if after <= before and spec.get("fallback_button"):
+                fb_btn = self._button_by_label(page, spec["fallback_button"], scope=scope)
+                if fb_btn is not None:
+                    self._click_ensure_button(fb_btn, entry_text="x")
+                    after = self._role_row_count(page, role)
+                    if after > before:
+                        label = spec["fallback_button"]
+            grew = after > before
+            self.dialog_log.append(f"ensure: clicked '{label}' ({page}), row appeared={grew}")
+            used_label = label
+            if not grew:
+                break
+        return used_label
 
     def run_widget_role(self, page, role):
         Gtk = self.Gtk
@@ -621,9 +926,9 @@ class GuiProbe:
         if role in ("select-first", "select-second", "select-multi"):
             if not views:
                 raise RuntimeError(f"no treeview on page ({self._census(page)})")
-            view = views[1] if (role == "select-second" and len(views) > 1) else views[0]
+            view = self._resolve_view(page, role)
             extra = 1 if role == "select-multi" else 0
-            if not self.select_row(view, 0, extra=extra):
+            if view is None or not self.select_row(view, 0, extra=extra):
                 return "blocked: no rows to select"
             count = view.get_selection().count_selected_rows()
             return f"selected {count} row(s)"
@@ -632,9 +937,9 @@ class GuiProbe:
                 raise RuntimeError(f"no treeview on page ({self._census(page)})")
             # Pages can stack several views whose rows differ (Check
             # Against: derived read-only views plus the USER view) — walk
-            # them until one carries an activatable cell.
+            # the role's candidate views until one carries an activatable cell.
             saw_rows = False
-            for view in views:
+            for view in self._target_views_for_role(page, role):
                 store = view.get_model()
                 if store is None or store.iter_n_children(None) == 0:
                     continue
@@ -656,7 +961,7 @@ class GuiProbe:
             if not views:
                 raise RuntimeError(f"no treeview on page ({self._census(page)})")
             saw_rows = False
-            for view in views:
+            for view in self._target_views_for_role(page, role):
                 store = view.get_model()
                 if store is None or store.iter_n_children(None) == 0:
                     continue
@@ -692,7 +997,7 @@ class GuiProbe:
             if not views:
                 raise RuntimeError(f"no treeview on page ({self._census(page)})")
             saw_rows = False
-            for view in views:
+            for view in self._target_views_for_role(page, role):
                 store = view.get_model()
                 if store is None or store.iter_n_children(None) == 0:
                     continue
@@ -781,8 +1086,8 @@ class GuiProbe:
             views = self.treeviews(page)
             if not views:
                 raise RuntimeError(f"no treeview on page ({self._census(page)})")
-            view = views[0]
-            store = view.get_model()
+            view = self._resolve_view(page, "expand-first")
+            store = view.get_model() if view is not None else None
             if store is None or store.iter_n_children(None) == 0:
                 return "blocked: no rows"
             view.expand_row(store.get_path(store.iter_nth_child(None, 0)), False)
@@ -792,7 +1097,8 @@ class GuiProbe:
             views = self.treeviews(page)
             if not views:
                 raise RuntimeError(f"no treeview on page ({self._census(page)})")
-            views[0].collapse_all()
+            view = self._resolve_view(page, "collapse-all")
+            view.collapse_all()
             self.pump(5)
             return "collapsed tree"
         raise RuntimeError(f"unknown widget role: {role}")
@@ -818,12 +1124,22 @@ class GuiProbe:
     # Each returns (ok, detail).  Asserts are the linkage between central
     # content state and the action buttons.
 
-    def _button_by_label(self, page, needle):
+    def _button_by_label(self, page, needle, scope="action"):
         Gtk = self.Gtk
-        panel = getattr(self.win, "action_box", None)
-        scope = panel if panel is not None else self.page_widget(page)
-        for w in self.walk(scope, lambda x: isinstance(x, Gtk.Button)):
-            if needle.lower() in (self._label_of(w) or "").lower():
+        if scope == "page":
+            search_root = self.page_widget(page)
+        else:
+            panel = getattr(self.win, "action_box", None)
+            search_root = panel if panel is not None else self.page_widget(page)
+        if search_root is None:
+            return None
+        buttons = self.walk(search_root, lambda x: isinstance(x, Gtk.Button))
+        needle_low = needle.lower()
+        for w in buttons:
+            if (self._label_of(w) or "").replace("_", "").strip().lower() == needle_low:
+                return w
+        for w in buttons:
+            if needle_low in (self._label_of(w) or "").lower():
                 return w
         return None
 
@@ -840,10 +1156,10 @@ class GuiProbe:
             return False, "Snapshot button not found"
         detail = [f"initial Snapshot sensitive={snap}"]
         ok = True
-        views = self.treeviews("datasets")
-        if not views:
+        view = self._resolve_view("datasets", "select-first")
+        if view is None:
             return False, "no dataset tree"
-        sel = views[0].get_selection()
+        sel = view.get_selection()
         sel.unselect_all()
         self.pump(5)
         none_sensitive = self._sensitivity_of("datasets", "Snapshot")
@@ -875,10 +1191,14 @@ class GuiProbe:
 
     def comp_backup_edit_dirty_save_revert(self):
         self.navigate("backup")
+        self.ensure_precondition("backup", "toggle-active")
         views = self.treeviews("backup")
         if not views:
             return False, "no step table"
-        view = views[0]
+        view = next(
+            (v for v in views if v.get_model() is not None and v.get_model().iter_n_children(None)),
+            views[0],
+        )
         store = view.get_model()
         if store is None or store.iter_n_children(None) == 0:
             return True, "blocked: no step rows to toggle"
@@ -942,11 +1262,9 @@ class GuiProbe:
         ok = True
         start = self._sensitivity_of("pools", "Start Scrub")
         detail.append(f"initial Start Scrub sensitive={start}")
-        views = self.treeviews("pools")
-        if not views:
+        scrub_view = self._resolve_view("pools", "select-second")
+        if scrub_view is None:
             return False, "no pools view"
-        # The scrub view is the second treeview when present.
-        scrub_view = views[1] if len(views) > 1 else views[0]
         sel = scrub_view.get_selection()
         sel.unselect_all()
         self.pump(5)
@@ -962,43 +1280,48 @@ class GuiProbe:
 
     def comp_schedule_selection_actions(self):
         self.navigate("schedule")
-        views = self.treeviews("schedule")
-        if not views:
+        self._wait_for_page_ready("schedule", "select-first")
+        self.ensure_precondition("schedule", "select-first")
+        view = self._resolve_view("schedule", "select-first")
+        if view is None:
             return False, "no schedule list"
-        if not self.select_row(views[0], 0):
+        if not self.select_row(view, 0):
             return True, "blocked: no schedule entries"
         run_now = self._sensitivity_of("schedule", "Run Now")
         delete = self._sensitivity_of("schedule", "Delete")
-        views[0].get_selection().unselect_all()
+        view.get_selection().unselect_all()
         self.pump(5)
         detail = f"with selection: Run Now={run_now}, Delete={delete}"
         return True, detail
 
     def comp_logs_selection_delete(self):
         self.navigate("logs")
-        views = self.treeviews("logs")
-        if not views:
+        self.ensure_precondition("logs", "select-first")
+        view = self._resolve_view("logs", "select-first")
+        if view is None:
             return False, "no log list"
         delete = self._sensitivity_of("logs", "Delete Selected")
-        if not self.select_row(views[0], 0):
+        if not self.select_row(view, 0):
             return True, "blocked: no log rows"
         with_sel = self._sensitivity_of("logs", "Delete Selected")
-        views[0].get_selection().unselect_all()
+        view.get_selection().unselect_all()
         # decline whatever confirmation appears (profile applied)
         return True, f"delete sensitive {delete} -> {with_sel} with selection"
 
     def comp_dashboard_selection_actions(self):
         self.navigate("dashboard")
-        views = self.treeviews("dashboard")
-        if not views:
+        self._wait_for_page_ready("dashboard", "select-first")
+        self.ensure_precondition("dashboard", "select-first")
+        view = self._resolve_view("dashboard", "select-first")
+        if view is None:
             return False, "no task list"
         cancel = self._sensitivity_of("dashboard", "Cancel Selected Tasks")
         view_log = self._sensitivity_of("dashboard", "View Log")
-        if not self.select_row(views[0], 0):
+        if not self.select_row(view, 0):
             return True, "blocked: no task rows"
         cancel_sel = self._sensitivity_of("dashboard", "Cancel Selected Tasks")
         view_log_sel = self._sensitivity_of("dashboard", "View Log")
-        views[0].get_selection().unselect_all()
+        view.get_selection().unselect_all()
         return True, (f"cancel {cancel}->{cancel_sel}, view-log {view_log}->{view_log_sel}")
 
     def comp_checkagainst_add_remove_row(self):
@@ -1043,14 +1366,15 @@ class GuiProbe:
 
     def comp_disks_selection_wipe_sensitivity(self):
         self.navigate("disks")
-        views = self.treeviews("disks")
-        if not views:
+        self._wait_for_page_ready("disks", "select-first")
+        view = self._resolve_view("disks", "select-first")
+        if view is None:
             return False, "no disks view"
         wipe = self._sensitivity_of("disks", "Wipe Labels")
-        if not self.select_row(views[0], 0):
+        if not self.select_row(view, 0):
             return True, "blocked: no disk rows"
         wipe_sel = self._sensitivity_of("disks", "Wipe Labels")
-        views[0].get_selection().unselect_all()
+        view.get_selection().unselect_all()
         return True, f"wipe sensitive {wipe} -> {wipe_sel} with selection"
 
     def comp_sidebar_visits_every_page(self):
@@ -1062,10 +1386,9 @@ class GuiProbe:
 
     def comp_datasets_expand_collapse(self):
         self.navigate("datasets")
-        views = self.treeviews("datasets")
-        if not views:
+        view = self._resolve_view("datasets", "expand-first")
+        if view is None:
             return False, "no dataset tree"
-        view = views[0]
         store = view.get_model()
         if store is None or store.iter_n_children(None) == 0:
             return True, "blocked: no rows"
@@ -1112,6 +1435,7 @@ class GuiProbe:
             kind = op["kind"]
             if kind == "gui-button":
                 self.navigate(op["page"])
+                self._wait_for_page_ready(op["page"])
                 self.select_scratch_or_first(op["page"])
                 self.run_button(op["page"], op["name"])
                 detail = "dispatched without exception; window alive"
@@ -1124,15 +1448,17 @@ class GuiProbe:
                 ensured = None
                 if role != "navigate":
                     self.navigate(op["page"])
+                    self._wait_for_page_ready(op["page"], role)
                     # Order safety, the gui-button branch's
                     # select_scratch_or_first precedent: when the role
-                    # needs a row the page no longer has, the page's own
-                    # Add control may recreate it (ensure spec).
+                    # needs rows the page does not yet have, ensure creates
+                    # them (Add control or product state helper).
                     ensured = self.ensure_precondition(op["page"], role)
                 detail = self.run_widget_role(op["page"], role)
+                is_blocked = isinstance(detail, str) and detail.startswith("blocked")
                 if ensured:
                     detail = f"[ensure:{ensured}] {detail}"
-                if isinstance(detail, str) and detail.startswith("blocked"):
+                if is_blocked:
                     verdict = "blocked"
             elif kind == "gui-composite":
                 impl = op.get("impl") or self._impl_for_l3(op_id)
@@ -1141,7 +1467,10 @@ class GuiProbe:
                     verdict, detail = "blocked", f"no composite impl {impl!r}"
                 else:
                     ok, text = func(self)
-                    verdict = "pass" if ok else "fail"
+                    if ok and isinstance(text, str) and text.startswith("blocked"):
+                        verdict = "blocked"
+                    else:
+                        verdict = "pass" if ok else "fail"
                     detail = text
             else:
                 verdict, detail = "blocked", f"unknown kind {kind!r}"
@@ -1165,9 +1494,7 @@ class GuiProbe:
         }
 
     def _role_for_l2(self, op_id):
-        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-        import gui_catalog
-
+        gui_catalog = self._catalog()
         for page_name, inters in gui_catalog.L2_INTERACTIONS.items():
             for inter in inters:
                 if f"gui-w-{page_name}-{inter['suffix']}" == op_id:
@@ -1175,9 +1502,7 @@ class GuiProbe:
         return "select-first"
 
     def _impl_for_l3(self, op_id):
-        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-        import gui_catalog
-
+        gui_catalog = self._catalog()
         for comp in gui_catalog.L3_COMPOSITES:
             if f"gui-c-{comp['id']}" == op_id:
                 return comp["impl"]
@@ -1284,6 +1609,8 @@ def main(argv=None):
         log_resources("end", len(pending))
     finally:
         if probe is not None:
+            with suppress(Exception):
+                probe.cleanup_ensured_artifacts()
             with suppress(Exception):
                 probe.win.destroy()
         if xvfb is not None:

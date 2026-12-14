@@ -40,8 +40,9 @@ class FakeWidget:
 
 
 class FakeStore:
-    def __init__(self, rows=0):
+    def __init__(self, rows=0, values=None):
         self.n = rows
+        self._values = values
 
     def iter_n_children(self, _parent):
         return self.n
@@ -53,7 +54,14 @@ class FakeStore:
         return SimpleNamespace(to_string=lambda: str(it[1]))
 
     def get_n_columns(self):
+        if self._values:
+            return len(self._values[0])
         return 1
+
+    def get_value(self, it, col_idx):
+        if self._values is not None:
+            return self._values[it[1]][col_idx]
+        return ""
 
     def get_column_type(self, _n):
         return SimpleNamespace(name="gchararray")
@@ -93,19 +101,37 @@ class FakeTreeView(FakeWidget):
 
 
 class FakeButton(FakeWidget):
-    def __init__(self, label, on_click=None):
+    def __init__(self, label, on_click=None, sensitive=True):
         super().__init__()
         self.label = label
         self.clicks = 0
         self._on_click = on_click
+        self._sensitive = sensitive
 
     def get_label(self):
         return self.label
+
+    def get_sensitive(self):
+        return self._sensitive
 
     def clicked(self):
         self.clicks += 1
         if self._on_click is not None:
             self._on_click()
+
+
+class FakeRadio:
+    def __init__(self, active=False, on_activate=None):
+        self._active = active
+        self._on_activate = on_activate
+
+    def get_active(self):
+        return self._active
+
+    def set_active(self, value):
+        self._active = bool(value)
+        if self._active and self._on_activate is not None:
+            self._on_activate()
 
 
 class FakeCellRendererToggle:
@@ -280,12 +306,13 @@ def test_ensure_no_ops_when_target_not_empty():
 
 
 def test_ensure_skips_pages_without_a_spec():
-    # An Add Row button present on a page with no ensure spec (backup):
-    # the page lookup fails before any button is considered.
-    button = FakeButton("Add Row")
+    # An Add button present on a page with no ensure spec (pools — whose rows
+    # come from live ZFS pools): the page lookup fails before any button is
+    # considered.
+    button = FakeButton("Add")
     view = FakeTreeView(FakeStore(0))
     probe = make_probe(FakeWidget(view), action_box=FakeWidget(button))
-    assert probe.ensure_precondition("backup", "select-first") is None
+    assert probe.ensure_precondition("pools", "select-first") is None
     assert button.clicks == 0
 
 
@@ -420,3 +447,312 @@ def test_backup_dirty_composite_blocked_without_toggles():
     probe.win.stack.get_child_by_name = lambda _name: FakeWidget(view)
     ok, detail = probe.comp_backup_edit_dirty_save_revert()
     assert ok is True and detail.startswith("blocked: no activatable toggle")
+
+
+# ---------------------------------------------------------------------------
+# Multi-view targeting, async readiness, and expanded ensure preconditions
+# ---------------------------------------------------------------------------
+
+
+def _wire_page(probe, page_name):
+    """Make navigate(page_name) succeed on a bare fake probe."""
+    probe.win._page_rows[page_name] = object()
+    shown = [page_name]
+    probe.win.stack.set_visible_child_name = lambda n: shown.__setitem__(0, n)
+    probe.win.stack.get_visible_child_name = lambda: shown[0]
+
+
+def test_resolve_view_uses_primary_attr_for_disks_memory_and_checkagainst():
+    empty_enclosures = FakeTreeView(FakeStore(0))
+    filled_disks = FakeTreeView(FakeStore(3))
+    probe = make_probe(FakeWidget(empty_enclosures, filled_disks))
+    probe.win.disks_view = filled_disks
+
+    assert probe._resolve_view("disks", "select-first") is filled_disks
+    assert probe._role_target_empty("disks", "select-first") is False
+    assert probe.run_widget_role("disks", "select-first") == "selected 1 row(s)"
+    assert probe.run_widget_role("disks", "select-multi") == "selected 2 row(s)"
+
+    # Performance page: L2ARC/SLOG/Enclosures precede the Blocksize scan.
+    empty_l2 = FakeTreeView(FakeStore(0))
+    filled_chain = FakeTreeView(FakeStore(4))
+    probe_mem = make_probe(FakeWidget(empty_l2, filled_chain))
+    probe_mem.win._alignment_chain_view = filled_chain
+    assert probe_mem._resolve_view("memory", "select-first") is filled_chain
+    assert probe_mem.run_widget_role("memory", "select-first") == "selected 1 row(s)"
+
+    # Check Against: filled read-only backup-derived view does not mask empty _ca_view.
+    filled_derived = FakeTreeView(FakeStore(2))
+    empty_user = FakeTreeView(FakeStore(0))
+    probe_ca = make_probe(FakeWidget(filled_derived, empty_user))
+    probe_ca.win._ca_view = empty_user
+    assert probe_ca._role_target_empty("checkagainst", "select-first") is True
+    assert probe_ca._role_target_empty("checkagainst", "edit-cell") is True
+    assert probe_ca.run_widget_role("checkagainst", "edit-cell") == "blocked: no rows to edit"
+
+
+def test_resolve_view_falls_back_to_first_view_when_attr_absent():
+    first = FakeTreeView(FakeStore(1))
+    second = FakeTreeView(FakeStore(0))
+    probe = make_probe(FakeWidget(first, second))
+    assert probe._resolve_view("disks", "select-first") is first
+    assert probe._resolve_view("pools", "select-second") is second
+
+
+def test_dashboard_placeholder_row_counts_as_empty():
+    placeholder = FakeStore(1, values=[["No tasks", "", "", "", "", "", "", ""]])
+    real_task = FakeStore(
+        1, values=[["2026-12-13", "backup", "root-backup", "OK", "completed", "", "", ""]]
+    )
+    view = FakeTreeView(placeholder)
+    probe = make_probe(FakeWidget(view))
+    probe.win.dashboard_tasks_view = view
+    assert probe._role_target_empty("dashboard", "select-first") is True
+
+    view._store = real_task
+    assert probe._role_target_empty("dashboard", "select-first") is False
+
+
+def test_wait_for_page_ready_activates_alignment_radio_and_waits():
+    chain_store = FakeStore(0)
+    chain_view = FakeTreeView(chain_store)
+    probe = make_probe(FakeWidget(FakeTreeView(FakeStore(0)), chain_view))
+    probe.win._alignment_chain_view = chain_view
+    probe.win._alignment_refresh_pending = False
+
+    def on_activate():
+        probe.win._alignment_refresh_pending = True
+
+    align_radio = FakeRadio(active=False, on_activate=on_activate)
+    probe.win._memory_view_radios = {"charts": FakeRadio(active=True), "alignment": align_radio}
+
+    pumps = [0]
+
+    def pump(_rounds=10):
+        pumps[0] += 1
+        if probe.win._alignment_refresh_pending and pumps[0] >= 3:
+            chain_store.n = 5
+            probe.win._alignment_refresh_pending = False
+
+    probe.pump = pump
+    probe._wait_for_page_ready("memory", "select-first", timeout_s=1.0)
+    assert align_radio.get_active() is True
+    assert probe.win._alignment_refresh_pending is False
+    assert chain_store.n == 5
+
+
+def test_wait_for_page_ready_waits_for_disks_dashboard_and_schedule():
+    # Disks cache async wait
+    disks_store = FakeStore(0)
+    disks_view = FakeTreeView(disks_store)
+    probe = make_probe(FakeWidget(disks_view))
+    probe.win.disks_view = disks_view
+    cache = SimpleNamespace(_refreshing=True)
+    probe.win._disks_inventory_cache = cache
+
+    calls = [0]
+
+    def pump_disks(_rounds=10):
+        calls[0] += 1
+        if calls[0] >= 2:
+            disks_store.n = 2
+            cache._refreshing = False
+
+    probe.pump = pump_disks
+    probe._wait_for_page_ready("disks", "select-first", timeout_s=1.0)
+    assert cache._refreshing is False
+    assert disks_store.n == 2
+
+    # Schedule async wait + bounded timeout safety
+    probe.win._schedule_refresh_in_progress = True
+    probe.pump = lambda rounds=10: None
+    # Must return promptly at the timeout cap instead of hanging.
+    probe._wait_for_page_ready("schedule", "select-first", timeout_s=0.01)
+    assert probe.win._schedule_refresh_in_progress is True
+
+
+def test_ensure_forces_accept_profile_and_restores_item_profile():
+    store = FakeStore(0)
+    view = FakeTreeView(store)
+    observed = []
+
+    def on_add():
+        observed.append((probe.profile, probe._ensure_dialog_entry_text))
+        if probe.profile == "accept":
+            store.n += 1
+
+    button = FakeButton("Add Policy", on_click=on_add)
+    probe = make_probe(FakeWidget(view), action_box=FakeWidget(button))
+    probe.profile = "cancel"
+    probe.dialog_budget = 6
+
+    ensured = probe.ensure_precondition("retention", "select-first")
+    assert ensured == "Add Policy"
+    assert observed == [("accept", None)]
+    assert probe.profile == "cancel"
+    assert probe.dialog_budget == 6
+    assert store.n == 1
+
+
+def test_ensure_retention_falls_back_to_add_bucket_when_policy_adds_no_rows():
+    store = FakeStore(0)
+    view = FakeTreeView(store)
+    seen = []
+
+    add_policy = FakeButton("Add Policy", on_click=lambda: seen.append(("policy", probe.profile)))
+
+    def on_add_bucket():
+        seen.append(("bucket", probe.profile, probe._ensure_dialog_entry_text))
+        store.n += 1
+
+    add_bucket = FakeButton("Add Bucket", on_click=on_add_bucket)
+    probe = make_probe(FakeWidget(view), action_box=FakeWidget(add_policy, add_bucket))
+    probe.profile = "decline"
+
+    ensured = probe.ensure_precondition("retention", "edit-spin-cell")
+    assert ensured == "Add Bucket"
+    assert seen == [("policy", "accept"), ("bucket", "accept", "x")]
+    assert probe.profile == "decline"
+    assert store.n == 1
+
+
+def test_ensure_clicks_page_scoped_add_on_backup_and_offsite():
+    store = FakeStore(0)
+    view = FakeTreeView(store)
+    add_btn = FakeButton("Add", on_click=lambda: setattr(store, "n", store.n + 1))
+    # Action panel holds "Add Profile to Schedule" — page-scoped lookup must
+    # find the exact inline "Add" inside the page widget instead.
+    action_btn = FakeButton("Add Profile to Schedule")
+    probe = make_probe(FakeWidget(view, add_btn), action_box=FakeWidget(action_btn))
+
+    assert probe.ensure_precondition("backup", "select-first") == "Add"
+    assert add_btn.clicks == 1
+    assert action_btn.clicks == 0
+    assert store.n == 1
+
+    store.n = 0
+    assert probe.ensure_precondition("offsite", "edit-cell") == "Add"
+    assert add_btn.clicks == 2
+    assert store.n == 1
+
+
+def test_ensure_state_seeds_multiple_rows_for_select_multi_and_handles_errors():
+    store = FakeStore(0)
+    view = FakeTreeView(store)
+    probe = make_probe(FakeWidget(view))
+    probe.win.logs_view = view
+    seeded = []
+
+    def fake_seed(page):
+        seeded.append(page)
+        store.n += 1
+        return "session-log"
+
+    probe._ensure_state_row = fake_seed
+    ensured = probe.ensure_precondition("logs", "select-multi")
+    assert ensured == "session-log"
+    assert seeded == ["logs", "logs"]
+    assert store.n == 2
+    assert probe.run_widget_role("logs", "select-multi") == "selected 2 row(s)"
+
+    # Exceptions inside state seeding stay fail-soft (blocked, not raised).
+    empty_view = FakeTreeView(FakeStore(0))
+    probe2 = make_probe(FakeWidget(empty_view))
+    probe2.win.logs_view = empty_view
+
+    def boom(_page):
+        raise OSError("disk full")
+
+    probe2._ensure_state_row = boom
+    assert probe2.ensure_precondition("logs", "select-first") is None
+    assert any("state seed failed" in entry for entry in probe2.dialog_log)
+
+
+def test_execute_keeps_blocked_verdict_when_ensure_fails_to_add_row():
+    # Regression: prepending "[ensure:...]" before checking startswith("blocked")
+    # previously converted an unsuccessful ensure into a false "pass".
+    view = FakeTreeView(FakeStore(0))
+    button = FakeButton("Add Policy")  # no row created
+    probe = make_probe(FakeWidget(view), action_box=FakeWidget(button))
+    rec = probe.execute(
+        {
+            "id": "gui-w-retention-select-policy",
+            "kind": "gui-widget",
+            "name": "select a retention policy row",
+            "page": "retention",
+            "profile": "cancel",
+        }
+    )
+    assert rec["verdict"] == "blocked"
+    assert rec["detail"] == "[ensure:Add Policy] blocked: no rows to select"
+
+
+def test_composites_use_primary_view_and_preconditions():
+    # Disks composite skips empty enclosures_view and selects from disks_view.
+    enclosures = FakeTreeView(FakeStore(0))
+    disks = FakeTreeView(FakeStore(2))
+    wipe_btn = FakeButton("Wipe Labels", sensitive=False)
+    probe = make_probe(FakeWidget(enclosures, disks), action_box=FakeWidget(wipe_btn))
+    probe.win.disks_view = disks
+    _wire_page(probe, "disks")
+    rec = probe.execute(
+        {
+            "id": "gui-c-disks-selection-drives-wipe",
+            "kind": "gui-composite",
+            "name": "disk selection drives Wipe Labels sensitivity",
+            "page": "disks",
+            "profile": "decline",
+        }
+    )
+    assert rec["verdict"] == "pass"
+    assert "blocked" not in rec["detail"]
+
+    # Logs composite invokes state ensure when logs_store starts empty.
+    logs_store = FakeStore(0)
+    logs_view = FakeTreeView(logs_store)
+    del_btn = FakeButton("Delete Selected", sensitive=True)
+    probe_logs = make_probe(FakeWidget(logs_view), action_box=FakeWidget(del_btn))
+    probe_logs.win.logs_view = logs_view
+    _wire_page(probe_logs, "logs")
+    probe_logs._ensure_state_row = lambda _p: (
+        setattr(logs_store, "n", logs_store.n + 1) or "session-log"
+    )
+    rec_logs = probe_logs.execute(
+        {
+            "id": "gui-c-logs-selection-drives-delete",
+            "kind": "gui-composite",
+            "name": "log selection drives Delete Selected",
+            "page": "logs",
+            "profile": "decline",
+        }
+    )
+    assert rec_logs["verdict"] == "pass"
+    assert logs_store.n == 1
+    assert "blocked" not in rec_logs["detail"]
+
+    # A genuinely blocked composite is reported as "blocked", not "pass".
+    empty_logs = FakeTreeView(FakeStore(0))
+    probe_blk = make_probe(FakeWidget(empty_logs), action_box=FakeWidget(del_btn))
+    probe_blk.win.logs_view = empty_logs
+    _wire_page(probe_blk, "logs")
+    probe_blk._ensure_state_row = lambda _p: None
+    rec_blk = probe_blk.execute(
+        {
+            "id": "gui-c-logs-selection-drives-delete",
+            "kind": "gui-composite",
+            "name": "log selection drives Delete Selected",
+            "page": "logs",
+            "profile": "decline",
+        }
+    )
+    assert rec_blk["verdict"] == "blocked"
+
+
+def test_cleanup_ensured_artifacts_removes_probe_logs(tmp_path):
+    log_a = tmp_path / "2026-12-13_00-00-01_backup_profile-survey-ensure-1.log"
+    log_a.write_text("hi\n", encoding="utf-8")
+    probe = make_probe(FakeWidget())
+    probe._record_ensured_log(str(log_a))
+    probe._record_ensured_log(str(tmp_path / "already-deleted.log"))
+    probe.cleanup_ensured_artifacts()
+    assert not log_a.exists()

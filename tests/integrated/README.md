@@ -58,7 +58,8 @@ a concurrent starter WAITS (heartbeats every 30 s, up to
 `ITF_RUNLOCK_WAIT=7200` s; `0` refuses instantly) and names the active
 holder — including which repo lane holds it. The lock dies with the
 holder's process, so it can never go stale. `itf status` shows the
-holder under `== run lock ==`. Each run also writes
+holder — and every run still waiting for the lock — under
+`== run lock ==`. Each run also writes
 `lock-timeline.txt` in its run directory: lock-versus-process snapshots
 at every phase boundary and from a background sampler
 (`ITF_LOCKPROBE_INTERVAL`, default 5 s; `0` disables the sampler). A
@@ -119,7 +120,7 @@ is running right now, not just what already finished.
 | `lib/guest-lib.sh` | guest lifecycle (create/clone/start/stop/snapshot/destroy), ISO fetch/upload (Debian + PVE), preseed/answer rendering, IP discovery |
 | `lib/template-lib.sh` | post-install baseline templates — four profiles sharing one build/stamp/status/destroy machinery: storage (Debian + product), compute (PVE from the ISO), ubuntu (Ubuntu Server probe leg), mint (Linux Mint Cinnamon desktop leg) |
 | `lib/report-lib.sh` | progressive PASS/FAIL/SKIP run reports |
-| `lib/runlock-lib.sh` | **the serialization fence**: `journey run` and `template build` take a machine-wide kernel lock (flock) so only one run executes per dev host at a time — concurrent starters from ANY repo worktree wait with heartbeats (or refuse with `ITF_RUNLOCK_WAIT=0`), and the holder (journey, pid, start time, repo) is recorded for `itf status`. Acquire also runs the **orphan fence**: guests recorded by INTERRUPTED runs that still exist on a base (a dev restart frees the lock but not the guests) refuse the new start, naming each leftover and its recovery (`journey run <same> --rerun` to reuse, `itf guest destroy` to discard); a rerun exempts its own takeover guests, and an unreachable base fails closed |
+| `lib/runlock-lib.sh` | **the serialization fence**: `journey run` and `template build` take a machine-wide kernel lock (flock) so only one run executes per dev host at a time — concurrent starters from ANY repo worktree wait with heartbeats (or refuse with `ITF_RUNLOCK_WAIT=0`), and the holder (journey, pid, start time, repo) is recorded for `itf status`; blocked starters also register in a `<lock>.waiters/` directory (entries count only while their pid lives with matching start ticks), so `itf status` lists who waits, by arrival, without promising an order. Acquire also runs the **orphan fence**: guests recorded by INTERRUPTED runs that still exist on a base (a dev restart frees the lock but not the guests) refuse the new start, naming each leftover and its recovery (`journey run <same> --rerun` to reuse, `itf guest destroy` to discard); a rerun exempts its own takeover guests, and an unreachable base fails closed |
 | `lib/lockprobe-lib.sh` | **the lock evidence trail**: observation-only snapshots of the run lock (kernel flock probe, `/proc/locks`, `fuser`/`lsof`) beside the recorded holder's state (pid alive, fd 9 on the lock file) and the run's process tree, written to `<run-dir>/lock-timeline.txt` at phase boundaries and by a background sampler that holds no lock; `lock timeline` / `lock anomaly` INFO steps land in `report.md` |
 | `lib/serial_console.py` | `qm terminal` driver for OS-install automation (python3 stdlib) |
 | `journeys/` | end-user journeys (see `journeys/README.md`) |

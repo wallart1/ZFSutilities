@@ -657,7 +657,7 @@ def test_gui_catalog_covers_every_page():
 
 
 def test_gui_catalog_ensure_schema():
-    """Ensure specs map to real pages and real Add buttons, with a bound."""
+    """Ensure specs map to real pages, valid kinds/scopes, real buttons, and a bound."""
     import action_dispatch
     import gui_catalog
 
@@ -665,14 +665,35 @@ def test_gui_catalog_ensure_schema():
     assert ensure, "the ensure map should name at least one page"
     for page, spec in ensure.items():
         assert page in gui_catalog.L2_INTERACTIONS, f"ensure names unknown page: {page}"
-        assert isinstance(spec["button"], str) and spec["button"], spec
         assert isinstance(spec["max_create"], int) and spec["max_create"] >= 1, spec
-        # The button must be a real action button on that page — an
-        # ensure spec pointing at a nonexistent control could never fire
-        # and would silently reduce coverage.
-        assert spec["button"] in action_dispatch.ACTION_HANDLERS[page], (
-            f"ensure button missing from {page}'s action handlers: {spec['button']}"
-        )
+        kind = spec.get("kind", "button")
+        assert kind in ("button", "state"), spec
+        if kind == "button":
+            assert isinstance(spec["button"], str) and spec["button"], spec
+            scope = spec.get("scope", "action")
+            assert scope in ("action", "page"), spec
+            if scope == "action":
+                # Action-panel specs must name real handlers — a nonexistent
+                # control could never fire and would silently reduce coverage.
+                assert spec["button"] in action_dispatch.ACTION_HANDLERS[page], (
+                    f"ensure button missing from {page}'s action handlers: {spec['button']}"
+                )
+                fallback = spec.get("fallback_button")
+                if fallback is not None:
+                    assert fallback in action_dispatch.ACTION_HANDLERS[page], (
+                        f"fallback ensure button missing from {page}: {fallback}"
+                    )
+
+
+def test_gui_catalog_primary_view_attrs_valid():
+    """PRIMARY_VIEW_ATTRS names only real catalog pages and attribute identifiers."""
+    import gui_catalog
+
+    attrs = gui_catalog.PRIMARY_VIEW_ATTRS
+    assert attrs
+    for page, attr in attrs.items():
+        assert page in gui_catalog.L2_INTERACTIONS, f"unknown page in PRIMARY_VIEW_ATTRS: {page}"
+        assert isinstance(attr, str) and attr.isidentifier(), (page, attr)
 
 
 # ---------------------------------------------------------------------------

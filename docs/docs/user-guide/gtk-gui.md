@@ -920,14 +920,16 @@ pools in the scrub table along with all settings (simultaneous count,
 refresh interval, and system scrub toggles). The profile runner starts
 the scrubs and polls until they finish.
 
-While polling, the runner may find every remaining scrub **paused** —
-usually because another profile is running: backup steps pause scrubs on
-the pools they copy and resume them when the step finishes. While any
-other profile is running, the scrub profile waits without limit for that
-window to close. If nothing else is running and the paused scrubs stay
-paused for about ten minutes, the profile stops waiting (the run still
-ends successfully), and the paused pools remain paused — resume them from
-the Pools tab when you are ready.
+While polling, the runner may find every remaining scrub **paused**.
+Every pause the queue records has an owner: another profile (backup steps
+pause scrubs on the pools they copy and resume them when the step
+finishes) or you — the Pools tab **Pause** button and an external
+`zpool scrub -p` both count. The scrub profile waits out either one
+without limit; its Dashboard task stays until the queue drains. Resume
+the pools from the Pools tab whenever you are ready, and the profile
+carries on from there. (A paused entry the queue cannot attribute to
+anyone still stops the wait after about ten minutes and ends the run as
+failed — defensive only, because the queue marks every pause it records.)
 
 ---
 

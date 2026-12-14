@@ -621,7 +621,7 @@ if is_single_node; then
         fi
         if [[ "${restore_action[$i]}" == "redo" ]]; then
             log_msg "INFO:   Removing unmarked leftover ${new_zvol}..."
-            zfs destroy -r "$new_zvol"
+            archive_destroy_leftover "$new_zvol" || exit 1
         fi
 
         orig_vbs="unknown"
@@ -684,7 +684,11 @@ newvmid="$3"
 restore_actions="$4"
 # The orchestrator's progress display mode: this payload's own stderr is
 # a pipe when it runs over ssh, so it cannot test the operator's terminal.
+# The orchestrator's "tty" therefore becomes "force" here: without -f, pv
+# prints nothing into a pipe. Its in-place updates (carriage returns) still
+# render as one live line on the operator's terminal.
 archive_progress_mode="$5"
+[[ "$archive_progress_mode" == "tty" ]] && archive_progress_mode="force"
 shift 5
 
 archive_datasets=("${@:1:$dataset_count}")
@@ -704,7 +708,7 @@ for i in "${!archive_datasets[@]}"; do
     fi
     if [[ "$action" == "x" ]]; then
         log_msg "INFO:   Removing unmarked leftover ${new_zvol}..."
-        zfs destroy -r "$new_zvol"
+        archive_destroy_leftover "$new_zvol" || exit 1
     fi
 
     orig_vbs="unknown"

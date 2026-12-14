@@ -622,7 +622,7 @@ for zvol in $zvols; do
         if [[ "$state" == "partial" ]]; then
             log_msg "WARN: Incomplete archive dataset from an interrupted run:"
             log_msg "WARN:   removing and re-archiving ${archive_dataset}"
-            zfs destroy -r "$archive_dataset"
+            archive_destroy_leftover "$archive_dataset" || exit 1
         elif [[ "$state" == "complete" ]]; then
             log_msg "INFO:   ✓ Already archived (verified) — skipping: ${archive_dataset}"
             # Back-fill the sidecar key lines a prior run may not have
@@ -687,7 +687,11 @@ vmid="$5"
 config_b64="$6"
 # The orchestrator's progress display mode: this payload's own stderr is a
 # pipe when it runs over ssh, so it cannot test the operator's terminal.
+# The orchestrator's "tty" therefore becomes "force" here: without -f, pv
+# prints nothing into a pipe. Its in-place updates (carriage returns) still
+# render as one live line on the operator's terminal.
 archive_progress_mode="${7:-}"
+[[ "$archive_progress_mode" == "tty" ]] && archive_progress_mode="force"
 
 # Re-run idempotency: a verified archive is skipped; an unverified leftover
 # from an interrupted run is removed and re-made below.
@@ -695,7 +699,7 @@ state=$(archive_completion_state "$archive_dataset" "$archive_mount" "$zvol")
 if [[ "$state" == "partial" ]]; then
     log_msg "WARN: Incomplete archive dataset from an interrupted run:"
     log_msg "WARN:   removing and re-archiving ${archive_dataset}"
-    zfs destroy -r "$archive_dataset"
+    archive_destroy_leftover "$archive_dataset" || exit 1
 fi
 if [[ "$state" == "complete" ]]; then
     log_msg "INFO:   ✓ Already archived (verified) — skipping: ${archive_dataset}"

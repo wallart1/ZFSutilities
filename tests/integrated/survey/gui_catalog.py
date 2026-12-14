@@ -138,19 +138,56 @@ L2_INTERACTIONS = {
     ],
 }
 
-# Per-page ensure specs: when a row-needing role meets an empty target
-# store, the probe may click the page's own creation control (the label
-# below) to create the row it needs, bounded by max_create clicks per
-# run.  Only pages whose central area owns a row-creating action button
-# carry a spec — Retention's Add Policy and Check Against's Add Row are
-# the only ones (Backup/Offsite/Schedule rows are config-borne with no
-# add control; Pools' Add feeds the always-populated registry, not the
-# scrub queue; the system-state pages have no creation control at all).
-# Pages without a spec keep the empty-store BLOCKED verdict: that is
-# cold-start coverage, not a defect.
+# Primary selectable TreeView attribute on the main window for multi-view
+# pages.  Depth-first widget walks hit secondary or hardware-dependent
+# tables first on several pages (Disks' Enclosures before Disk Inventory,
+# Performance's L2ARC/SLOG/Enclosures before the Alignment Blocksize scan,
+# Check Against's read-only backup-derived table before User entries).
+# Naming the window attribute keeps the probe on the table the catalog
+# entry actually describes, while falling back to views[0] when absent
+# (older release trees and minimal unit fakes).
+PRIMARY_VIEW_ATTRS = {
+    "disks": "disks_view",
+    "memory": "_alignment_chain_view",
+    "checkagainst": "_ca_view",
+    "logs": "logs_view",
+    "dashboard": "dashboard_tasks_view",
+    "schedule": "schedule_view",
+    "retention": "_ret_view",
+}
+
+# Per-page ensure specs: when a row-needing role or composite meets a
+# target store with too few selectable rows, the probe creates the needed
+# rows before running the item, bounded by max_create creations per page
+# per run:
+#   kind="button", scope="action" — click an action-panel button
+#   kind="button", scope="page"   — click an inline Add button inside the
+#                                   page widget (Backup / Offsite step tables)
+#   kind="state"                  — seed through the product's own state
+#                                   helpers (session logs, history, profiles)
+#                                   and resync the page's store
+# Pages whose rows come from live pools/disks/datasets (Pools, Datasets,
+# Disks, Performance Alignment) are populated by real guest state and
+# async-refresh waiting rather than row creation.
 ENSURE_PRECONDITIONS = {
-    "retention": {"button": "Add Policy", "max_create": 3},
-    "checkagainst": {"button": "Add Row", "max_create": 3},
+    "retention": {
+        "kind": "button",
+        "scope": "action",
+        "button": "Add Policy",
+        "fallback_button": "Add Bucket",
+        "max_create": 3,
+    },
+    "checkagainst": {
+        "kind": "button",
+        "scope": "action",
+        "button": "Add Row",
+        "max_create": 3,
+    },
+    "backup": {"kind": "button", "scope": "page", "button": "Add", "max_create": 3},
+    "offsite": {"kind": "button", "scope": "page", "button": "Add", "max_create": 3},
+    "logs": {"kind": "state", "max_create": 4},
+    "dashboard": {"kind": "state", "max_create": 4},
+    "schedule": {"kind": "state", "max_create": 4},
 }
 
 # L3 composites: impl = gui_probe function key; the probe asserts every

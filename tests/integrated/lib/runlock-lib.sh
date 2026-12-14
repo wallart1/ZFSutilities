@@ -36,6 +36,16 @@
 # is correct across dev restarts) refuse the new start until they are
 # reused (`journey run <same> --rerun`) or discarded (`guest destroy`).
 #
+# Waiters register themselves too: while blocked, a starter keeps one
+# entry file in "${ITF_RUN_LOCK}.waiters/" (description, pid, queue time,
+# repo root, process start ticks), so `itf status` can name who is
+# waiting as well as who holds.  Like the lock itself, the registry
+# cannot go stale: an entry counts only while its pid is alive AND its
+# start ticks still match (a recycled pid does not revive it), and each
+# new waiter prunes the dead ones.  flock does not hand the lock out in
+# queue order, so the listing is ordered by arrival time but promises no
+# position.
+#
 # Knobs (environment):
 #   ITF_RUN_LOCK          lock file (default /tmp/itf-active-run.lock;
 #                         tests MUST point this at a private path)
@@ -50,6 +60,79 @@ itf_runlock_holder() {
     local lock="${ITF_RUN_LOCK:-/tmp/itf-active-run.lock}"
     [[ -r "$lock" ]] || return 0
     head -n 1 "$lock" 2>/dev/null || true
+    return 0
+}
+
+# The waiter registry directory for the configured lock file.
+_itf_runlock_waiters_dir() {
+    printf '%s.waiters' "${ITF_RUN_LOCK:-/tmp/itf-active-run.lock}"
+}
+
+# Start ticks of a pid (field 22 of /proc/<pid>/stat), empty when the pid
+# is gone.  The comm field may contain spaces, so strip through the last
+# ")" first.
+_itf_runlock_ticks() {
+    local stat
+    stat="$(cat "/proc/$1/stat" 2>/dev/null)" || return 0
+    stat="${stat##*) }"
+    # Remaining fields start at field 3; start ticks is field 22 → 20th.
+    awk '{print $20}' <<< "$stat"
+}
+
+# Print the live waiter entries, oldest arrival first, as
+# "<queue-epoch>|<entry line>"; entries whose pid is dead or recycled
+# are skipped.  Never mutates.
+_itf_runlock_live_waiters() {
+    local dir f pid want have line q
+    dir="$(_itf_runlock_waiters_dir)"
+    [[ -d "$dir" ]] || return 0
+    for f in "$dir"/*; do
+        [[ -f "$f" ]] || continue
+        pid="${f##*/}"
+        [[ "$pid" =~ ^[0-9]+$ ]] || continue
+        IFS= read -r line < "$f" 2>/dev/null || continue
+        # Record: "<epoch>|<ticks>|<display line>"
+        q="${line%%|*}"
+        want="${line#*|}"; want="${want%%|*}"
+        have="$(_itf_runlock_ticks "$pid")"
+        [[ -n "$have" && "$have" == "$want" ]] || continue
+        printf '%s|%s\n' "$q" "${line#*|*|}"
+    done | sort -t'|' -k1,1n
+    return 0
+}
+
+# Register this process as a waiter (best-effort) and prune dead
+# entries.  $1 = holder description.
+_itf_runlock_waiter_register() {
+    local dir f pid
+    dir="$(_itf_runlock_waiters_dir)"
+    mkdir -p "$dir" 2>/dev/null || return 0
+    for f in "$dir"/*; do
+        [[ -f "$f" ]] || continue
+        pid="${f##*/}"
+        if ! _itf_runlock_live_waiters | grep -q "pid ${pid} |"; then
+            rm -f "$f" 2>/dev/null || true
+        fi
+    done
+    printf '%s|%s|%s | pid %s | queued %s | %s\n' \
+        "$(date +%s)" "$(_itf_runlock_ticks "$$")" "$1" "$$" \
+        "$(date '+%Y-%m-%d %H:%M:%S %Z')" "$(_itf_runlock_repo_root)" \
+        > "$dir/$$" 2>/dev/null || true
+    return 0
+}
+
+# Drop this process's waiter entry (best-effort).
+_itf_runlock_waiter_unregister() {
+    rm -f "$(_itf_runlock_waiters_dir)/$$" 2>/dev/null || true
+    return 0
+}
+
+# Print the live waiters, one per line (empty when none).
+itf_runlock_waiters() {
+    local entry
+    while IFS= read -r entry; do
+        [[ -n "$entry" ]] && printf '%s\n' "${entry#*|}"
+    done < <(_itf_runlock_live_waiters)
     return 0
 }
 
@@ -98,9 +181,13 @@ itf_runlock_acquire() {
         return 0
     fi
 
-    local holder
+    local holder nwait
     holder="$(itf_runlock_holder)"
     echo "itf: another itf run is active${holder:+ — $holder}" >&2
+    nwait="$(itf_runlock_waiters | grep -c . || true)"
+    if (( ${nwait:-0} > 0 )); then
+        echo "itf: ${nwait} other run(s) already waiting (see: itf status)" >&2
+    fi
     echo "itf: concurrent runs share HTTP port ${ITF_HTTP_PORT:-8000}, the" >&2
     echo "itf: installer-syslog listener, and the base hosts' guest budget," >&2
     echo "itf: so this run will not start until that one finishes." >&2
@@ -108,12 +195,14 @@ itf_runlock_acquire() {
         echo "itf: refusing now (ITF_RUNLOCK_WAIT=0). See: itf status" >&2
         return 1
     fi
+    _itf_runlock_waiter_register "$desc"
     echo "itf: waiting up to $(( max_wait / 60 )) min (ITF_RUNLOCK_WAIT);" >&2
     echo "itf: heartbeats every ${hb}s; the run starts the moment the lock frees." >&2
 
     local waited=0
     while :; do
         if flock -w "$hb" 9; then
+            _itf_runlock_waiter_unregister
             echo "itf: run lock acquired after ${waited}s." >&2
             printf '%s | pid %s | started %s | %s\n' \
                 "$desc" "$$" "$(date '+%Y-%m-%d %H:%M:%S %Z')" \
@@ -122,6 +211,7 @@ itf_runlock_acquire() {
         fi
         waited=$(( waited + hb ))
         if (( waited >= max_wait )); then
+            _itf_runlock_waiter_unregister
             echo "itf: run lock still held after ${waited}s — giving up" >&2
             echo "itf: (ITF_RUNLOCK_WAIT). Holder at timeout:" >&2
             echo "itf: $(itf_runlock_holder)" >&2
@@ -134,6 +224,7 @@ itf_runlock_acquire() {
 
 # Release explicitly (tests; normal runs release by process exit).
 itf_runlock_release() {
+    _itf_runlock_waiter_unregister
     exec 9>&- 2>/dev/null || true
     return 0
 }
@@ -316,22 +407,32 @@ itf_runlock_orphan_fence() {
     return 1
 }
 
-# One-line lock state for `itf status`: names the holder when held. The
-# probe runs in a subshell so its own lock attempt cannot linger.
+# Lock state for `itf status`: names the holder when held, then the
+# runs waiting for it.  The probe runs in a subshell so its own lock
+# attempt cannot linger.
 itf_runlock_status() {
     local lock="${ITF_RUN_LOCK:-/tmp/itf-active-run.lock}"
-    if [[ ! -e "$lock" ]]; then
-        echo "  free"
-        return 0
-    fi
     local state=held
-    if ( exec 9>>"$lock" && flock -n 9 ) 2>/dev/null; then
+    if [[ ! -e "$lock" ]] || ( exec 9>>"$lock" && flock -n 9 ) 2>/dev/null; then
         state=free
-        echo "  free"
-    else
+    fi
+    if [[ "$state" == "held" ]]; then
         echo "  held — $(itf_runlock_holder)"
+    else
+        echo "  free"
     fi
     _itf_runlock_status_holder "$lock" "$state"
+    local -a waiters=()
+    mapfile -t waiters < <(itf_runlock_waiters)
+    if (( ${#waiters[@]} == 0 )); then
+        echo "  waiting: none"
+    else
+        echo "  waiting (${#waiters[@]}, listed by arrival; the lock goes to whichever starter wins it):"
+        local w
+        for w in "${waiters[@]}"; do
+            echo "    $w"
+        done
+    fi
     return 0
 }
 

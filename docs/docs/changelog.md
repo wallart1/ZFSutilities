@@ -68,6 +68,13 @@
   the life of each suite so the source-time orphan sweep never removes a
   live suite's directory, and retained-log stamps now identify their
   script and PID.
+- **Integrated test framework (ITF) waiter visibility and j22 GUI survey
+  readiness.** `itf status` now lists runs waiting on the active-run lock
+  (with stale-PID pruning by process start ticks). The j22 GUI survey probe
+  now targets primary tables on multi-view pages, waits boundedly for async
+  page refreshes, and seeds missing rows through page controls and state
+  helpers so GUI items exercise live rows instead of blocking on empty
+  stores.
 
 ### Fixed
 
@@ -112,6 +119,26 @@
   mechanics tests from the host's `~/bashinit` symlink; and fixed
   pytest-xdist captured-output capping and process-group helper
   portability.
+- **Interrupted two-node `archive-vm` and `unarchive-vm` runs stop cleanly.**
+  Interrupting a shipped payload over SSH used to leave the storage-node
+  copy running with its zvols still open, causing a re-run's cleanup to fail
+  with `dataset is busy`. Shipped payloads now carry a per-run tag so an
+  interrupt signals and stops the remote process tree, and leftover dataset
+  removal retries bounded `dataset is busy` refusals before failing with a
+  clear message. In two-node runs, terminal progress mode also forces `pv`
+  output over the SSH pipe so live progress remains visible.
+- **`clone-vm` recovers from failed copies and `set -e` option capture.**
+  `transfer_do` no longer aborts silently under `set -e` when `shopt -p`
+  reports disabled glob options. When a clone copy fails mid-transfer,
+  `clone-vm` removes the run's snapshot and partial destination, releases
+  its advisory locks, and removes stale leftover snapshots on retry.
+- **Scrub manager respects user-paused scrubs and gathers state inside the lock.**
+  An operator pause on the Pools tab no longer trips the scrub profile's
+  ten-minute idle timeout (which previously exited with status 0 and
+  dropped the Dashboard task). Unowned idle-timeout exits now return status
+  1 instead of reporting success. `ScrubQueue.tick_locked` now gathers live
+  pool scrub states inside the lock transaction so a contending ticker
+  cannot reconcile against a pre-lock snapshot.
 
 ### Removed
 

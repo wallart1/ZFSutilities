@@ -648,6 +648,42 @@ archive_method_of() {
     echo "${method:-raw}"
 }
 
+# Destroy an unverified leftover dataset from an interrupted run (and its
+# children). A copy that was just interrupted can still hold the zvol open
+# for a moment, so a "dataset is busy" refusal is retried for a bounded
+# time (ZFSU_LEFTOVER_WAIT seconds, default 30, polled every
+# ZFSU_LEFTOVER_POLL seconds, default 1) before giving up. Any other
+# refusal fails at once. The failure lines say where it is and what to do.
+# Returns 0 when the dataset is gone, 1 otherwise.
+# Usage: archive_destroy_leftover <dataset>
+archive_destroy_leftover() {
+    local dataset="$1"
+    local wait_s="${ZFSU_LEFTOVER_WAIT:-30}" poll_s="${ZFSU_LEFTOVER_POLL:-1}"
+    local waited=0 err_file err="" rc=0
+    # The refusal text goes to a file, not a command substitution: the
+    # destroy must run in this shell (a subshell would hide its effects
+    # from callers that wrap zfs).
+    err_file=$(mktemp "${TMPDIR:-/tmp}/zfsu-destroy.XXXXXX") || return 1
+    while ! zfs destroy -r "$dataset" 2> "$err_file"; do
+        err=$(< "$err_file")
+        if [[ "$err" != *"dataset is busy"* ]]; then
+            log_msg "FATAL: Cannot remove ${dataset} on $(hostname -s): ${err}"
+            rc=1
+            break
+        fi
+        if (( waited >= wait_s )); then
+            log_msg "FATAL: ${dataset} on $(hostname -s) is still in use"
+            log_msg "FATAL:   An interrupted copy may still run: zfs-diagnose-busy"
+            rc=1
+            break
+        fi
+        sleep "$poll_s"
+        waited=$((waited + 1))
+    done
+    rm -f "$err_file"
+    return "$rc"
+}
+
 # Classify an archive dataset for re-run idempotency. Prints one word:
 #   absent   — the dataset does not exist
 #   partial  — it exists without post-verification evidence (no @archive

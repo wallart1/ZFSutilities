@@ -533,6 +533,40 @@ test_transfer_do_failure_logs_fatal() {
     assert_contains "$log" "FATAL: Send/receive failed. RC=3"
 }
 
+# clone-vm calls transfer_do bare under `set -euo pipefail`. `shopt -p`
+# returns 1 when any listed option is off, which ended such a caller silently
+# before the pipeline ran. The subshell pins the default (all off) state.
+test_transfer_do_survives_bare_call_under_errexit() {
+    test_start "transfer_do returns 0 when called bare under set -e with default shopt state"
+    reset_state
+    local out
+    out=$(
+        shopt -u nullglob extglob failglob
+        set -euo pipefail
+        transfer_do "Clone copy" "" "-o compression=lz4" "N" "0" "src@snap" "pool/dest" \
+            2>/dev/null
+        echo SURVIVED
+    )
+    assert_contains "$out" "SURVIVED"
+}
+
+test_transfer_do_failure_logs_fatal_under_errexit() {
+    test_start "transfer_do logs its FATAL before a bare set -e caller exits on failure"
+    reset_state
+    _mock_zfs_cmd_rc=3
+    (
+        shopt -u nullglob extglob failglob
+        set -euo pipefail
+        transfer_do "Clone copy" "" "-o compression=lz4" "N" "0" "src@snap" "pool/dest" \
+            2>/dev/null
+        echo SURVIVED
+    ) >/dev/null
+    assert_rc 3 "$?"
+    local log
+    log=$(get_log)
+    assert_contains "$log" "FATAL: Clone copy failed. RC=3"
+}
+
 # ---------------------------------------------------------------------------
 # A resumed receive that ZFS refuses to start
 # ---------------------------------------------------------------------------
@@ -969,6 +1003,8 @@ test_transfer_do_with_pacer_and_pv_when_inherit
 test_transfer_do_with_pacer_headless
 test_transfer_do_incremental_appends_second_target
 test_transfer_do_failure_logs_fatal
+test_transfer_do_survives_bare_call_under_errexit
+test_transfer_do_failure_logs_fatal_under_errexit
 test_refused_by_live_receive
 test_refused_unusable_token
 test_token_stale_corrupt
