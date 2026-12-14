@@ -440,7 +440,7 @@ def create_memory_page(app):
     # would then crush every table window toward that minimum — the
     # two-rows-per-table defect.
     viewport = scrolled.get_child()
-    if hasattr(viewport, "set_vscroll_policy"):
+    if viewport is not None and hasattr(viewport, "set_vscroll_policy"):
         viewport.set_vscroll_policy(Gtk.ScrollablePolicy.NATURAL)
 
     # Title + refresh controls

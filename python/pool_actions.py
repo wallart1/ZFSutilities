@@ -241,7 +241,7 @@ def on_pools_add(app):
     dialog = create_dialog(
         "Add Pool",
         app,
-        [(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL), (Gtk.STOCK_OK, Gtk.ResponseType.OK)],
+        [("Cancel", Gtk.ResponseType.CANCEL), ("OK", Gtk.ResponseType.OK)],
         default_response=Gtk.ResponseType.OK,
     )
     content = dialog.get_content_area()
@@ -322,7 +322,7 @@ def _show_pool_import_details(app, pool_name, details):
     dialog = create_dialog(
         f"Import Details: {pool_name}",
         app,
-        [(Gtk.STOCK_CLOSE, Gtk.ResponseType.CLOSE)],
+        [("Close", Gtk.ResponseType.CLOSE)],
         size=(550, 400),
     )
     add_scrolled_text_view(dialog.get_content_area(), details)
@@ -397,7 +397,7 @@ def on_pools_import(app):
         "Import Pool",
         app,
         [
-            (Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL),
+            ("Cancel", Gtk.ResponseType.CANCEL),
             ("Details", Gtk.ResponseType.APPLY),
             ("Import", Gtk.ResponseType.OK),
         ],

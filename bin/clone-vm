@@ -405,7 +405,8 @@ for key in "${disk_keys[@]}"; do
 
     # Resolve the source disk number so we can acquire advisory locks on the
     # source and destination zvols locally (where the Dashboard reads them).
-    disknum=$(ssh root@"$storage_host" bash -s "$target" "$old_lun" <<'DISKEOF'
+    disknum=$(node_ssh_bash_s root@"$storage_host" bash -s "$target" "$old_lun" \
+        <<'DISKEOF'
 mydir=$(realpath /usr/local/lib/zfsutilities/current/bin)
 source "$mydir/bashinit"
 bashinit
@@ -458,7 +459,7 @@ DISKEOF
     fi
     lock_dst="$zfslock_id"
 
-    new_lun=$(ssh root@"$storage_host" bash -s \
+    new_lun=$(node_ssh_bash_s root@"$storage_host" bash -s \
         "$target" "$srcvmid" "$dstvmid" "$old_lun" "$pool" "$disknum" << 'SSHEOF'
 mydir=$(realpath /usr/local/lib/zfsutilities/current/bin)
 source "$mydir/bashinit"
@@ -586,7 +587,8 @@ SSHEOF
         # own snapshot and partial copy); free the advisory locks held here.
         zfslock_release "$lock_dst" || true
         zfslock_release "$lock_src" || true
-        log_msg "FATAL: Failed to clone ${key}; see the messages above for the cause on ${storage_host}"
+        log_msg "FATAL: Failed to clone ${key}; see the messages above" \
+            "for the cause on ${storage_host}"
         exit 1
     }
 

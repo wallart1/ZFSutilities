@@ -607,7 +607,7 @@ test_print_once_markers_live_under_run_dir() {
     set_online_pools z22tb
     local run_dir
     run_dir=$(mktemp -d)
-    local rc=0 out marker
+    local rc=0 out marker run_key
     # The command substitution is a subshell, so checkagainst keys its
     # marker on this shell's $PPID. Re-source paths.sh with the run dir
     # redirected so the marker directory is recomposed from it, as a
@@ -620,7 +620,8 @@ test_print_once_markers_live_under_run_dir() {
     ) || rc=$?
     assert_rc 5 "$rc"
     assert_contains "$out" "WARN: No eligible entries in the checkagainst array"
-    marker="$run_dir/checkagainst/canoentryprinted.$PPID"
+    run_key=$(checkagainst_run_key "$PPID")
+    marker="$run_dir/checkagainst/canoentryprinted.$run_key"
     if [[ -f "$marker" ]]; then
         test_pass
     else
@@ -628,11 +629,47 @@ test_print_once_markers_live_under_run_dir() {
         listing=$(ls -R "$run_dir" 2>&1)
         test_fail "marker not under the run dir: expected $marker (run dir listing: $listing)"
     fi
-    if [[ -e "/tmp/canoentryprinted.$PPID" ]]; then
-        rm -f "/tmp/canoentryprinted.$PPID"
+    if [[ -e "/tmp/canoentryprinted.$PPID" || -e "/tmp/canoentryprinted.$run_key" ]]; then
+        rm -f "/tmp/canoentryprinted.$PPID" "/tmp/canoentryprinted.$run_key"
         test_fail "marker still written to /tmp"
     fi
     rm -rf "$run_dir"
+}
+
+test_run_key_pairs_pid_with_process_start_time() {
+    test_start "A marker key is the PID and its process's start time"
+    local key ticks rc=0 out
+    key=$(checkagainst_run_key "$$") || rc=$?
+    assert_rc 0 "$rc"
+    # No key, and no output at all, for a number that names no process:
+    # pid_max itself is never handed out.
+    ticks=$(proc_start_ticks "$$")
+    assert_equals "$$.$ticks" "$key"
+    local absent
+    absent=$(< /proc/sys/kernel/pid_max)
+    rc=0
+    out=$(checkagainst_run_key "$absent" 2>&1) || rc=$?
+    assert_rc 1 "$rc"
+    assert_equals "" "$out"
+}
+
+test_stale_bare_pid_marker_cannot_silence_notes() {
+    test_start "A marker left under a bare PID cannot silence the WARN"
+    reset_mocks
+    checkagainst_sweep_print_once_markers
+    _zfscheckagainst_checkagainst_lines=("poolB/data <offsite>/poolB/data offsite")
+    set_online_pools z22tb
+    # A sweep can be missed (an interrupted run). Keyed on the PID alone, the
+    # next process the kernel gives that number would find the leftover and
+    # report its first pass as a repeat. Plant what such a run leaves under
+    # this shell's PPID - the process checkagainst's subshell keys on.
+    local stale="$ZFSUTILITIES_CHECKAGAINST_MARKER_DIR/canoentryprinted.$PPID"
+    local rc=0 out
+    printf '%s\n' "poolA/data" > "$stale"
+    out=$(checkagainst "poolA/data@offsite-2025-01-01T10:00-05:00-s" 2>&1) || rc=$?
+    rm -f "$stale"
+    assert_rc 5 "$rc"
+    assert_contains "$out" "WARN: No eligible entries in the checkagainst array"
 }
 
 test_planted_tmp_marker_cannot_silence_notes() {
@@ -641,10 +678,16 @@ test_planted_tmp_marker_cannot_silence_notes() {
     checkagainst_sweep_print_once_markers
     _zfscheckagainst_checkagainst_lines=("poolB/data <offsite>/poolB/data offsite")
     set_online_pools z22tb
-    # checkagainst (run in a subshell) keys on this shell's $PPID; plant
-    # the table marker and the no-entry marker for that key where a local
-    # user could, before the root-owned location is consulted.
-    local planted=("/tmp/fssalreadyprinted.$PPID" "/tmp/canoentryprinted.$PPID")
+    # checkagainst (run in a subshell) keys on this shell's PPID; plant
+    # the table marker and the no-entry marker for that process, under the
+    # bare number and under its run key, where a local user could, before
+    # the root-owned location is consulted.
+    local run_key
+    run_key=$(checkagainst_run_key "$PPID")
+    local planted=(
+        "/tmp/fssalreadyprinted.$PPID" "/tmp/canoentryprinted.$PPID"
+        "/tmp/fssalreadyprinted.$run_key" "/tmp/canoentryprinted.$run_key"
+    )
     touch "${planted[@]}"
     local rc=0 out
     out=$(checkagainst "poolA/data@offsite-2025-01-01T10:00-05:00-s" 2>&1) || rc=$?
@@ -1039,6 +1082,8 @@ test_expect_absent_with_genuine_absent_logs_info
 test_noentry_warn_once_per_dataset_then_verb
 test_noentry_warn_new_dataset_rewarns
 test_print_once_markers_live_under_run_dir
+test_run_key_pairs_pid_with_process_start_time
+test_stale_bare_pid_marker_cannot_silence_notes
 test_planted_tmp_marker_cannot_silence_notes
 test_no_marker_dir_reports_every_pass_without_error
 test_unwritable_marker_dir_reports_every_pass_without_error

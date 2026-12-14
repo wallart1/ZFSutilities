@@ -19,6 +19,8 @@ refusal reads the same as every other refused Datasets-page action.
 import json
 import os
 import subprocess
+from collections.abc import Callable
+from contextlib import AbstractContextManager, ExitStack, nullcontext
 
 from logging_config import log_msg
 from paths import get_snapshot_device_exposure_path
@@ -64,7 +66,9 @@ def save_exposures(exposures: dict[str, dict[str, str]], state_path: str | None 
     path = state_path or get_snapshot_device_exposure_path()
     temporary = f"{path}.tmp"
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        # A bare file name has no directory to make.
+        if os.path.dirname(path):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(temporary, "w") as handle:
             json.dump({"volumes": exposures}, handle, indent=2)
         os.replace(temporary, path)
@@ -165,17 +169,31 @@ def release_volume_snapshots(repo, volume: str, state_path: str | None = None) -
     return None
 
 
-def reconcile_volume_snapshots(repo, state_path: str | None = None) -> list[str]:
-    """Release every recorded volume with no snapshot attached.
+def reconcile_volume_snapshots(
+    repo,
+    state_path: str | None = None,
+    lock: Callable[[str], AbstractContextManager] | None = None,
+) -> list[tuple[str, str]]:
+    """Release every recorded volume that has no snapshot attached.
 
-    This is the GUI-crash path: it runs once per GUI start. Returns the reason
-    strings of the volumes that could not be released.
+    This is the GUI-crash path: the Datasets page runs it once per GUI
+    start. *lock*, when given, is called with each volume's name and must
+    return a context manager that holds that volume's dataset write lock
+    while it is released (the page passes its lock manager's); a volume
+    whose lock cannot be had stays recorded. Returns ``(volume, reason)``
+    for each volume that could not be released.
     """
     reasons = []
     for volume in load_exposures(state_path):
-        reason = release_volume_snapshots(repo, volume, state_path)
+        with ExitStack() as held:
+            try:
+                held.enter_context(lock(volume) if lock is not None else nullcontext())
+            except RuntimeError as exc:
+                reasons.append((volume, f"could not lock {volume} ({exc})"))
+                continue
+            reason = release_volume_snapshots(repo, volume, state_path)
         if reason:
-            reasons.append(reason)
+            reasons.append((volume, reason))
     return reasons
 
 

@@ -3657,8 +3657,8 @@ class TestCronOutputSilencing(unittest.TestCase):
                 f,
             )
 
-    def _run_main_subprocess(self, tmp, from_cron):
-        self._seed_daily_backup_off(tmp)
+    def _runner_env(self, tmp):
+        """The runner's environment, pinned into the temp tree."""
         env = os.environ.copy()
         env.update(
             {
@@ -3671,8 +3671,18 @@ class TestCronOutputSilencing(unittest.TestCase):
                 "ZFSUTILITIES_CRON_FILE": os.path.join(tmp, "cron.d", "zfsutilities"),
                 "ZFSUTILITIES_LOGROTATE_FILE": os.path.join(tmp, "logrotate.d", "zfsutilities"),
                 "XDG_CONFIG_HOME": os.path.join(tmp, "xdg-config"),
+                # Pinned, never inherited: with the migration on and the state
+                # dir redirected, startup logs one "migration skipped" line
+                # before the output fence exists, and that line lands in the
+                # cron log the redirect test reads.
+                "ZFSUTILITIES_DISABLE_MIGRATION": "1",
             }
         )
+        return env
+
+    def _run_main_subprocess(self, tmp, from_cron):
+        self._seed_daily_backup_off(tmp)
+        env = self._runner_env(tmp)
         if from_cron:
             env["ZFSUTILITIES_FROM_CRON"] = "Y"
         else:
@@ -3725,18 +3735,7 @@ class TestCronOutputSilencing(unittest.TestCase):
         drop-in targets are pinned into the tmp tree so startup convergence
         never looks at the real /etc.
         """
-        env = os.environ.copy()
-        env.update(
-            {
-                "ZFSUTILITIES_LOG_DIR": os.path.join(tmp, "logs"),
-                "ZFSUTILITIES_STATE_DIR": os.path.join(tmp, "state"),
-                "ZFSUTILITIES_LOCK_DIR": os.path.join(tmp, "locks"),
-                "ZFSUTILITIES_PROFILE_LOCK_DIR": os.path.join(tmp, "plocks"),
-                "ZFSUTILITIES_CRON_FILE": os.path.join(tmp, "cron.d", "zfsutilities"),
-                "ZFSUTILITIES_LOGROTATE_FILE": os.path.join(tmp, "logrotate.d", "zfsutilities"),
-                "XDG_CONFIG_HOME": os.path.join(tmp, "xdg-config"),
-            }
-        )
+        env = self._runner_env(tmp)
         env.pop("ZFSUTILITIES_FROM_CRON", None)
         self._seed_daily_backup_off(tmp)
         os.makedirs(os.path.dirname(path), exist_ok=True)

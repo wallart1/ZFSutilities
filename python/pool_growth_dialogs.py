@@ -910,7 +910,7 @@ def show_add_vdev_dialog(app, pools, eligibility, preselected_pool):
     dialog, content = create_scrolled_dialog(
         "Add Data Vdev",
         app,
-        [(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL)],
+        [("Cancel", Gtk.ResponseType.CANCEL)],
         size=(820, 700),
     )
     confirm_btn = dialog.add_button("Add", _RESPONSE_CONFIRM)
@@ -1201,7 +1201,7 @@ def show_attach_dialog(app, pools, topologies, eligibility, disks, preselected_p
     dialog, content = create_scrolled_dialog(
         "Expand Vdev",
         app,
-        [(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL)],
+        [("Cancel", Gtk.ResponseType.CANCEL)],
         size=(820, 700),
     )
     confirm_btn = dialog.add_button("Expand", _RESPONSE_CONFIRM)
@@ -1332,7 +1332,7 @@ def show_replace_dialog(app, pools, topologies, eligibility, disks, preselected_
     dialog, content = create_scrolled_dialog(
         "Replace Device",
         app,
-        [(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL)],
+        [("Cancel", Gtk.ResponseType.CANCEL)],
         size=(820, 700),
     )
     confirm_btn = dialog.add_button("Replace", _RESPONSE_CONFIRM)
@@ -1452,7 +1452,7 @@ def show_detach_dialog(app, pools, topologies, disks, preselected_pool):
     dialog, content = create_scrolled_dialog(
         "Detach Device",
         app,
-        [(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL)],
+        [("Cancel", Gtk.ResponseType.CANCEL)],
         size=(820, 560),
     )
     confirm_btn = dialog.add_button("Detach", _RESPONSE_CONFIRM)
@@ -1557,7 +1557,7 @@ def show_add_infra_vdev_dialog(app, pools, eligibility, preselected_pool):
     dialog, content = create_scrolled_dialog(
         "Add Infrastructure Vdev",
         app,
-        [(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL)],
+        [("Cancel", Gtk.ResponseType.CANCEL)],
         size=(820, 700),
     )
     confirm_btn = dialog.add_button("Add", _RESPONSE_CONFIRM)

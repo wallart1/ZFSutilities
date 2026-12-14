@@ -54,7 +54,7 @@
 # is the canonical entry (an invocation on the storage host delegates over
 # SSH before any qm guard runs — the storage host has no qm), and every
 # zfs/lock/targetcli operation of the cutover runs inside one
-# 'ssh root@<storage_host> bash -s' heredoc under set -e, locks included
+# storage heredoc (node_ssh_bash_s) under set -e, locks included
 # (the move-vm-disk storage-script pattern). Per disk the worker discovers
 # the zvol's iSCSI state by anchored targetcli ls parsing (the
 # rename-vm-disk discover_iscsi_state pattern), tears the LUN and backstore
@@ -218,8 +218,8 @@ human_bytes() {
 # the same second never share (or delete) each other's state file. The whole
 # per-disk
 # cutover runs in a storage-side worker (sever_storage_cutover_script below):
-# a child shell in single-node mode, a 'ssh root@<storage_host> bash -s'
-# heredoc under set -e in two-node mode — locks included, so the x-class
+# a child shell in single-node mode, a storage heredoc under set -e in
+# two-node mode (node_ssh_bash_s) — locks included, so the x-class
 # guards span the destroy→rename window without an unlock gap. The worker
 # owns the phase markers and rewrites the state file at every transition;
 # the parent pushes the file to the storage host before each worker run and
@@ -617,7 +617,8 @@ sever_remote_offer_destroy() {
     local origin="$1" remote_bin
     remote_bin=$(remote_zfsutilities_bin "$storage_host") \
         || remote_bin="/usr/local/lib/zfsutilities/current/bin"
-    ssh -o ConnectTimeout=10 root@"$storage_host" bash -s "$remote_bin" "$origin" << 'SSHEOF'
+    node_ssh_bash_s -o ConnectTimeout=10 root@"$storage_host" \
+        bash -s "$remote_bin" "$origin" << 'SSHEOF'
 # shellcheck disable=SC1091,SC2154
 # (bashinit/helpers are sourced at runtime; zfslock_id is set by the sourced
 # zfslockmanager.)
@@ -784,7 +785,7 @@ sever_cutover() {
 #
 # Run as a child shell on the host where the zvols live — directly in
 # single-node mode, streamed to the storage host as a
-# 'ssh root@<storage_host> bash -s' heredoc in two-node mode (the pattern of
+# node_ssh_bash_s heredoc in two-node mode (the pattern of
 # the Phase-1 transfer worker and move-vm-disk's storage script). Everything
 # that touches zfs, the locks, or targetcli happens INSIDE this worker under
 # set -e, so the destroy-class locks span the whole destroy→rename window
@@ -2079,8 +2080,8 @@ sever_run_storage_worker() {
             || remote_bin="/usr/local/lib/zfsutilities/current/bin"
         if ssh -o ConnectTimeout=10 root@"$storage_host" \
             "cat > '$sever_state_file'" < "$sever_state_file"; then
-            ssh -o ConnectTimeout=10 root@"$storage_host" \
-                env ZFSUTILITIES_LOG_INHERIT="${ZFSUTILITIES_LOG_INHERIT:-}" \
+            node_ssh_bash_s -o ConnectTimeout=10 root@"$storage_host" \
+                ZFSUTILITIES_LOG_INHERIT="${ZFSUTILITIES_LOG_INHERIT:-}" \
                 bash -s "$remote_bin" two "$cmd" "$sever_state_file" "$results" "$zvol" \
                 <<< "$(sever_storage_cutover_script)" || rc=$?
         else
@@ -2222,7 +2223,8 @@ gather_storage_records() {
         fi
     else
         if [[ "$arg_mode" == "vmid" ]]; then
-            ssh -o ConnectTimeout=10 root@"$storage_host" bash -s vmid "$vmid" << 'SSHEOF'
+            node_ssh_bash_s -o ConnectTimeout=10 root@"$storage_host" \
+                bash -s vmid "$vmid" << 'SSHEOF'
 mode="$1"
 shift
 zfs list -H -p -o name,origin,used,referenced,encryption -t volume 2>/dev/null \
@@ -2232,7 +2234,7 @@ echo '--POOLS--'
 zpool list -H -p -o name,free 2>/dev/null
 SSHEOF
         else
-            ssh -o ConnectTimeout=10 root@"$storage_host" \
+            node_ssh_bash_s -o ConnectTimeout=10 root@"$storage_host" \
                 bash -s datasets "${datasets[@]}" << 'SSHEOF'
 mode="$1"
 shift
@@ -2378,7 +2380,7 @@ sever_gather_origin_stats() {
     if is_single_node; then
         records=$(sever_emit_origin_stats "${origins[@]}") || return 1
     else
-        records=$(ssh -o ConnectTimeout=10 root@"$storage_host" \
+        records=$(node_ssh_bash_s -o ConnectTimeout=10 root@"$storage_host" \
             bash -s "${origins[@]}" << 'SSHEOF'
 for s in "$@"; do
     u=$(zfs get -Hp -o value used "$s" 2>/dev/null) || u=""
@@ -2893,8 +2895,8 @@ sever_transfer_remote() {
         || remote_bin="/usr/local/lib/zfsutilities/current/bin"
     # || rc=$?: under set -e a failed worker ssh must reach the return below,
     # not kill this shell mid-function (the caller owns the FATAL handling).
-    ssh -o ConnectTimeout=10 root@"$storage_host" \
-        env ZFSUTILITIES_LOG_INHERIT="${ZFSUTILITIES_LOG_INHERIT:-}" \
+    node_ssh_bash_s -o ConnectTimeout=10 root@"$storage_host" \
+        ZFSUTILITIES_LOG_INHERIT="${ZFSUTILITIES_LOG_INHERIT:-}" \
         bash -s "$remote_bin" "$results" "$@" \
         <<< "$(sever_storage_transfer_script)" || rc=$?
     [[ $rc -eq 0 ]] || return "$rc"

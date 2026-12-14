@@ -161,6 +161,8 @@ zfs() {
         hold)
             local tag="$2" snap="$3"
             if [[ "$snap" == "${FAIL_HOLD_SNAP:-}" ]]; then
+                # Real zfs says why on stderr; the WARN under --fix carries it.
+                echo "mock zfs: cannot hold ${tag} on ${snap}: injected failure" >&2
                 return 1
             fi
             local cur="${HOLDS_MAP[$snap]:-}"
@@ -174,6 +176,7 @@ zfs() {
         release)
             local tag="$2" snap="$3"
             if [[ "$snap" == "${FAIL_RELEASE_SNAP:-}" ]]; then
+                echo "mock zfs: cannot release ${tag} on ${snap}: injected failure" >&2
                 return 1
             fi
             local cur="${HOLDS_MAP[$snap]:-}" next="" t found=0
@@ -736,10 +739,12 @@ test_release_counterparts_failure_warns_and_unlocks() {
     if [[ "$_ah_out" == *"REL_RC=1"* \
         && "$_ah_out" == *"Failed to release counterpart hold"* \
         && "$_ah_out" == *"zfsauditholds"* \
+        && "$_ah_out" == *"on poolB/poolA/ds@offsite-1 (mock zfs: cannot release"* \
         && "$_ah_events" == *"UNLOCK:lock:poolB/poolA/ds"* ]]; then
         test_pass
     else
-        test_fail "Expected rc=1 WARN + unlock. out=$_ah_out events=$_ah_events"
+        test_fail "Expected rc=1 WARN with zfs's own error + unlock." \
+            "out=$_ah_out events=$_ah_events"
     fi
 }
 
@@ -765,11 +770,16 @@ test_audit_fix_failure_reports_failed_and_unlocks() {
     "
     if [[ "$_ah_rc" -eq 1 \
         && "$_ah_out" == *"0 applied, 0 released, 2 failed"* \
+        && "$_ah_out" == *"Failed to apply hold 'offsite-poolB' on poolA/ds@offsite-1:"* \
+        && "$_ah_out" == *"mock zfs: cannot hold"* \
+        && "$_ah_out" == *"Failed to release stale hold 'offsite-poolA'"* \
+        && "$_ah_out" == *"poolB/poolA/gone@offsite-1 (mock zfs: cannot release"* \
         && "$_ah_events" == *"UNLOCK:lock:poolA/ds"* \
         && "$_ah_events" == *"UNLOCK:lock:poolB/poolA/gone"* ]]; then
         test_pass
     else
-        test_fail "Expected rc=1 with 2 failed and locks unlocked. rc=$_ah_rc out=$_ah_out"
+        test_fail "Expected rc=1, both failures named with zfs's own error, locks unlocked." \
+            "rc=$_ah_rc out=$_ah_out"
     fi
 }
 

@@ -2150,7 +2150,9 @@ class ZfsRepository:
         failure.
         """
         result = self._run(self._zfs("get", "-H", "-o", "value,source", prop, dataset))
-        value, _, source = result.stdout.strip().partition("\t")
+        # Only the line end goes: an empty value is nothing before the tab,
+        # and stripping whitespace would take that tab and swap the two.
+        value, _, source = result.stdout.rstrip("\r\n").partition("\t")
         return value, source
 
     def inherit_property(self, dataset: str, prop: str) -> bool:

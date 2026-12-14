@@ -1938,6 +1938,19 @@ _survey_sendcopy_target() {
     printf '%s/%s\n' "$SURVEY_DS2" "$SURVEY_DS"
 }
 
+# _survey_clear_nextsnap <ip>
+#
+# Snapfile hygiene before an item whose command builds its snapshot name
+# through zfssnapbuild (zfssend, zfsrestore, zfsdailybackup). An earlier
+# item can leave a nextsnap file behind — zfssendoffsite keeps its snapfile
+# — and zfssnapbuild's reuse PROMPT then eats the first line of the item's
+# feed before the command reads it (run-20261213-154233: zfssend hit EOF
+# before copying; run-20261124-002726: the same for zfsdailybackup).
+_survey_clear_nextsnap() {
+    # shellcheck disable=SC2016  # the $ expansions run in the guest
+    itf_guest_exec "$1" 'rm -f /run/zfsutilities/nextsnap_*' > /dev/null 2>&1 || true
+}
+
 survey_recipe_zfssend() {
     local ip="$1" id="$2" profile="$3" log="$4"
     local feed="\\n"
@@ -1957,9 +1970,25 @@ survey_recipe_zfssend() {
         zfs destroy -r '$target' 2>/dev/null || true
         zfs snapshot '$SURVEY_DS$extra' 2>/dev/null || true
     " > /dev/null 2>&1
+    _survey_clear_nextsnap "$ip"
     _survey_guest_run "$ip" "$feed" "$log" \
         ./bin/zfssend "sourcefs=$SURVEY_DS destfs=$SURVEY_DS2 autoproceed=Y"
     itf_artifact "item-$id" "$log"
+    # Busy-world acquire-or-refuse: zfssend takes the scratch source's
+    # lock, which the background zfsdailybackup can hold, so this item's
+    # copy can honestly lose it (only the full holder-naming refusal
+    # passes — any other holder still fails).
+    if _survey_busy_lock_refusal "$log"; then
+        # shellcheck disable=SC2016  # the $ expansions run in the guest
+        itf_guest_exec "$ip" "
+            source /root/survey-env.sh
+            zfs destroy -r '$SURVEY_DS$extra' 2>/dev/null || true
+        " > /dev/null 2>&1
+        itf_step pass "item $id" \
+            "[bespoke/$profile] zfssend — [busy-refused] lock holder named \
+(see items/$id.log)"
+        return 0
+    fi
     local -a landed=()
     mapfile -t landed < <(_survey_snap_names "$ip" "$target")
     local name offender=""
@@ -1999,6 +2028,7 @@ survey_recipe_zfsrestore() {
         zfs destroy -r '$target' 2>/dev/null || true
         zfs snapshot '$SURVEY_DS$extra' 2>/dev/null || true
     " > /dev/null 2>&1
+    _survey_clear_nextsnap "$ip"
     _survey_guest_run "$ip" "\\n" "$log" \
         ./bin/zfsrestore "$restore_args autoproceed=Y"
     itf_artifact "item-$id" "$log"
@@ -2473,14 +2503,8 @@ survey_recipe_zfsdailybackup() {
     # scratch receive tree.  The full-function leg lives in stage F
     # (_survey_full_function_zfsdailybackup): the site-adapted pair with
     # NO overrides.
-    # Snapfile hygiene first: an earlier item's zfssnapbuild can leave a
-    # nextsnap file whose reuse PROMPT would eat the feed's one newline,
-    # starving the script's own press-enter (live-observed,
-    # run-20261124-002726: rc 1 right after the banner, the sends had
-    # already run inside the overrides' send-receive call).
-    # shellcheck disable=SC2016  # the $ expansions run in the guest
-    itf_guest_exec "$ip" 'rm -f /run/zfsutilities/nextsnap_*' \
-        > /dev/null 2>&1 || true
+    # Snapfile hygiene first (_survey_clear_nextsnap).
+    _survey_clear_nextsnap "$ip"
     _survey_guest_run "$ip" "\\n" \
         "$log" \
         ./bin/zfsdailybackup "pull_rocky='N';pull_tweety='N';pull_stewie='N';\
@@ -2688,6 +2712,66 @@ survey_recipe_resize_vm_disk() {
     fi
     itf_step fail "item $id" "[bespoke/$profile] see items/$id.log"
     return 1
+}
+
+# ---------------------------------------------------------------------------
+# CLI items (stage I)
+# ---------------------------------------------------------------------------
+
+# _survey_split_line <line> <var>... — assign a tab-separated line's columns
+# to the named variables, column for column.
+#
+# Tab is IFS whitespace to `read`, which folds a run of tabs: an empty
+# column vanishes and every column after it shifts one place left. The tabs
+# are swapped for a unit separator first — not whitespace, so `read` keeps
+# each column's place.
+_survey_split_line() {
+    local line="$1"
+    shift
+    # A separator already in the line cannot pass for a column break.
+    line="${line//$'\x1f'/}"
+    line="${line//$'\t'/$'\x1f'}"
+    local IFS=$'\x1f'
+    read -r "$@" <<< "$line"
+}
+
+# itf_survey_run_cli_items <storage guest ip>
+#
+# Run the selection's CLI items, in archived order, each through
+# itf_survey_run_cli_item with the response profile the archive drew for
+# it. Returns 1 when any item failed.
+#
+# survey-items.tsv is the sampler's list (sample.py _emit): id, kind, name,
+# page, profile. A CLI item has no page — an empty column, two adjacent
+# tabs — so an IFS-tab read handed every CLI item an empty profile (seen in
+# run-20261213-154233).
+itf_survey_run_cli_items() {
+    local guest_ip="$1"
+    local failed=0
+    local id kind _name _page profile line
+    local row command depth invoke profiles rcs feeds assert node
+    while IFS= read -r line; do
+        _survey_split_line "$line" id kind _name _page profile
+        [[ -n "$id" ]] || continue
+        if [[ "$kind" != "cli" ]]; then
+            continue   # GUI items run as one probe pass in their own stage
+        fi
+        row="$(awk -F'\t' -v i="$id" '$1==i' "$ITF_ROOT/survey/universe.tsv")"
+        # Column order is id,command,lab,node,depth,invoke,profiles,rcs,
+        # feeds,assert,busy — the read consumes all eleven (id and lab
+        # into fillers: the selection already resolved the lab shape).
+        _survey_split_line "$row" _ command _lab node depth invoke profiles rcs feeds \
+            assert busy_mark
+        if [[ -z "$command" ]]; then
+            itf_step fail "item $id" "no universe.tsv row for selected id"
+            failed=1
+            continue
+        fi
+        itf_survey_run_cli_item "$guest_ip" "$id" "$command" "$depth" \
+            "$invoke" "$profiles" "$rcs" "$feeds" "$assert" "$profile" \
+            "$node" "$busy_mark" || failed=1
+    done < "$SURVEY_ITEMS"
+    return "$failed"
 }
 
 # ---------------------------------------------------------------------------

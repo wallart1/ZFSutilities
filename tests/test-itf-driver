@@ -849,8 +849,10 @@ test_status_lists_lock_waiters() {
         test_fail "holder never recorded itself"
         return
     fi
+    # Both waiters start back to back. The listing order is pinned by
+    # test_status_lists_waiters_by_arrival with entries of its own: live
+    # starters can queue in the same second, which has no order to assert.
     w1=$(_runlock_wait_bg "$lk" "journey run first-waiter" 60)
-    sleep 1.1   # distinct arrival seconds → deterministic listing order
     w2=$(_runlock_wait_bg "$lk" "journey run second-waiter" 60)
     if ! _runlock_wait_waiters "$lk" 2; then
         kill "$w1" "$w2" "$hpid" 2>/dev/null; wait 2>/dev/null
@@ -867,12 +869,49 @@ test_status_lists_lock_waiters() {
     assert_contains "$run_out" "waiting (2"
     assert_contains "$run_out" "first-waiter"
     assert_contains "$run_out" "second-waiter"
+}
+
+# Two waiters that queued in different seconds are listed oldest arrival
+# first, whatever their pids: the later arrival runs under the lower pid
+# here. The entries are written the way a live starter writes them (queue
+# second, start ticks, description, pid), so the liveness check passes.
+# shellcheck disable=SC2016 # bodies are expanded by the child shell
+test_status_lists_waiters_by_arrival() {
+    test_start "itf status lists waiting runs by arrival, oldest first"
+    local lk="$tmp_dir/rl-order.lock" later_pid earlier_pid run_out run_rc
+    mkdir -p "$lk.waiters"
+    sleep 60 &
+    later_pid=$!
+    sleep 60 &
+    earlier_pid=$!
+    ITF_RUN_LOCK="$lk" bash -c '
+        source "$(dirname "$1")/lib/runlock-lib.sh"
+        dir="$(_itf_runlock_waiters_dir)"
+        printf "%s|%s|journey run earlier-waiter | pid %s | queued x | repo\n" \
+            1700000000 "$(_itf_runlock_ticks "$2")" "$2" > "$dir/$2"
+        printf "%s|%s|journey run later-waiter | pid %s | queued x | repo\n" \
+            1700000001 "$(_itf_runlock_ticks "$3")" "$3" > "$dir/$3"
+    ' _ "$ITF_DRIVER" "$earlier_pid" "$later_pid"
+    run_out=""
+    run_rc=0
+    run_out=$(ITF_RUN_LOCK="$lk" ITF_SITE_CONFIG="$tmp_dir/site.conf" \
+        bash "$ITF_DRIVER" status 2>"$tmp_dir/run.err") || run_rc=$?
+    kill "$later_pid" "$earlier_pid" 2>/dev/null
+    wait "$later_pid" "$earlier_pid" 2>/dev/null
+    rm -rf "$lk.waiters"
+    assert_rc 0 "$run_rc"
     local first_line second_line
-    first_line=$(grep -n "first-waiter" <<< "$run_out" | head -1 | cut -d: -f1)
-    second_line=$(grep -n "second-waiter" <<< "$run_out" | head -1 | cut -d: -f1)
+    first_line=$(grep -n "earlier-waiter" <<< "$run_out" | head -1 | cut -d: -f1)
+    second_line=$(grep -n "later-waiter" <<< "$run_out" | head -1 | cut -d: -f1)
+    if [[ "$run_out" != *"waiting (2"* ]]; then
+        test_fail "crafted waiters not listed: $run_out"
+        return
+    fi
     if [[ -z "$first_line" || -z "$second_line" ]] || (( first_line > second_line )); then
         test_fail "waiters not listed by arrival: $run_out"
+        return
     fi
+    test_pass
 }
 
 test_status_waiters_none_when_nobody_waits() {
@@ -1926,6 +1965,7 @@ test_runlock_status_holder_reads_lock_arg_proc_fallback_and_itf_boundary
 test_lockprobe_is_inert_without_a_run_dir
 test_lockprobe_report_notes_timeline_and_only_real_anomalies
 test_status_lists_lock_waiters
+test_status_lists_waiters_by_arrival
 test_status_waiters_none_when_nobody_waits
 test_runlock_waiter_entry_removed_on_giveup_and_acquire
 test_runlock_waiters_ignore_dead_and_recycled_pids

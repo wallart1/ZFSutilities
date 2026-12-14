@@ -37,9 +37,18 @@ The library also defines helper functions used throughout these scripts:
 | `is_known_pool <pool>`      | Returns 0 if the pool is in `pool_target` (always 1 in single-node)      |
 | `find_zfsutility_script <name>` | Locates a sibling script across repo or deployed layouts; respects `ZFSUTILITIES_BIN_DIR`, `ZFSUTILITIES_CURRENT_BIN_DIR`, and `ZFSUTILITIES_SYSTEM_LIB_DIR` overrides |
 | `remote_zfsutility_script <host> <name>` | Returns the remote path to `<name>` on `<host>`, or just `<name>` on failure |
+| `node_ssh_bash_s [-o option]... root@<host> [env NAME=value...] bash -s [args...]` | Runs a payload read from standard input on `<host>`, the shape of a raw `ssh … bash -s` here-document, with a run tag so an interrupt stops it there; returns the payload's exit status, or `8` for any other command line |
 
 The script-specific Arguments and Globals tables below omit these unless a
 script uses one in a non-obvious way.
+
+**Interrupts.** Each payload these scripts send to the other node carries a
+run tag. An interrupt of the sending script — Ctrl-C, TERM or HUP — stops
+that payload on the node, and so does a local ssh client that was killed. The
+log then names what was stopped, or what to check on the node when the stop
+could not be confirmed. [node-lib.sh](modules.md#node-libsh) describes the
+mechanism and [its messages](../messages/index.md#node-libsh) are listed
+apart.
 
 ## Dashboard iSCSI Issues (two-node GUI)
 
@@ -398,7 +407,7 @@ sudo ./bin/deploy-version [version] [group ...]
 5. Create launcher symlinks `zfsutilities-gui` → `../python/zfsutilities_gui.py` and `zfsutilities-docs` → `../python/docs_viewer.py` in the versioned `bin/` directory.
 6. Copy the `VERSION` file into the version directory.
 7. Rebuild the static MkDocs site in the versioned `docs/` directory.
-8. Validate that critical scripts (`zfs-diagnose-busy`, `zfsdelsnap`, `zfscleanup`, `zfsretain`, `zfs-send-receive`) are present in the deployed `bin/` directory.
+8. Validate that critical scripts (`zfs-diagnose-busy`, `zfsdelsnap`, `zfsauditholds`, `zfscleanup`, `zfsretain`, `zfs-send-receive`, `rootcheck`) are present in the deployed `bin/` directory.
 9. `rsync` the version directory to each remote host in the selected groups.
 
 **Return codes / side effects:**
@@ -440,7 +449,8 @@ wholesale into the version directory. The `VERSION` file is copied separately. E
 are limited to build artifacts such as `__pycache__/` and `*.pyc`.
 
 After copying files, `deploy-version` validates that critical scripts
-(`zfs-diagnose-busy`, `zfsdelsnap`, `zfscleanup`, `zfsretain`, `zfs-send-receive`)
+(`zfs-diagnose-busy`, `zfsdelsnap`, `zfsauditholds`, `zfscleanup`, `zfsretain`,
+`zfs-send-receive`, `rootcheck`)
 are present in the versioned `bin/` directory. If any are missing, a warning is
 printed so the operator knows the deployment is incomplete.
 
@@ -1447,8 +1457,8 @@ sudo sever-vm-clone <dataset> [dataset...]
    resume token on re-run.
 6. **Phase 2 — cutover (the owning VMs must be stopped; enforced with
    `qm status`):** write the cutover state file, then per disk, inside one
-   storage-side worker under `set -e` (a child shell; an
-   `ssh root@<storage_host> bash -s` heredoc in two-node mode — locks
+   storage-side worker under `set -e` (a child shell; a payload shipped
+   to the storage host with `node_ssh_bash_s` in two-node mode — locks
    included, so the destroy-class locks span the destroy→rename window):
     - Take a `@sever-<UTC timestamp>-cutover` snapshot and receive a catch-up
       incremental through the engine, so every write made during Phase 1 lands

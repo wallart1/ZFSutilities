@@ -14,8 +14,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-# Disable the automatic Step-5 migration so tests do not touch production paths.
-os.environ.setdefault("ZFSUTILITIES_DISABLE_MIGRATION", "1")
+# Disable the automatic Step-5 migration so tests do not touch production
+# paths.  Set outright, not with setdefault: an inherited empty value (or
+# "0") leaves the migration on for this process and for every subprocess a
+# test launches with a copy of its environment.
+os.environ["ZFSUTILITIES_DISABLE_MIGRATION"] = "1"
 
 # Ensure the Python source directory is on the path.
 REPO_ROOT = os.path.realpath(os.path.join(os.path.dirname(__file__), "../.."))
@@ -766,8 +769,6 @@ def mock_gtk(fresh=False):
     gtk_mock.MenuItem = MagicMock()
     gtk_mock.Clipboard = MagicMock()
     gtk_mock.Image = MagicMock()
-    gtk_mock.STOCK_CANCEL = "gtk-cancel"
-    gtk_mock.STOCK_OK = "gtk-ok"
     gtk_mock.ResponseType = MagicMock()
     gtk_mock.ResponseType.CANCEL = 0
     gtk_mock.ResponseType.OK = 1

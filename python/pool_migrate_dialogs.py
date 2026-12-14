@@ -1213,7 +1213,7 @@ def show_migrate_dialog(
     dialog, content = create_scrolled_dialog(
         "Migrate",
         app,
-        [(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL)],
+        [("Cancel", Gtk.ResponseType.CANCEL)],
         size=(860, 760),
     )
     migrate_btn = dialog.add_button("Migrate", _RESPONSE_MIGRATE)
@@ -1716,7 +1716,7 @@ def _show_cutover_confirm(app, request: MigrationRequest) -> bool:
     dialog = create_dialog(
         "Confirm Cutover",
         app,
-        [(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL)],
+        [("Cancel", Gtk.ResponseType.CANCEL)],
         size=(640, 320),
     )
     ok_btn = dialog.add_button("Cut Over", _RESPONSE_MIGRATE)
@@ -1840,7 +1840,7 @@ def _show_disruptive_confirm(
     dialog = create_dialog(
         "Disruptive steps follow",
         app,
-        [(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL)],
+        [("Cancel", Gtk.ResponseType.CANCEL)],
         size=(640, 420),
     )
     proceed_btn = dialog.add_button("Proceed", _RESPONSE_MIGRATE)
@@ -1919,7 +1919,7 @@ def _show_running_vms_warning(app, source_pool: str, running: dict[str, list[str
     dialog = create_dialog(
         "Running VMs on source pool",
         app,
-        [(Gtk.STOCK_NO, Gtk.ResponseType.NO)],
+        [("No", Gtk.ResponseType.NO)],
         size=(640, 360),
     )
     continue_btn = dialog.add_button("Continue", Gtk.ResponseType.YES)

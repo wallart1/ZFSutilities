@@ -525,7 +525,7 @@ test_rollback_offline_override_and_caller_var_isolation() {
             [[ "$1" == "list" && "${4:-}" == "pool" ]] && { echo "pool"; return 0; }
             return 1
         }
-        # shellcheck disable=SC2034
+        # shellcheck disable=SC2034  # read by the sourced zfsauditholds preflight
         offsite_hold_checkagainst_verified='Y'
         doincrementals='Y'; force='N'; autoproceed='Y'
         sourcefsremovequalifiers=2
@@ -544,7 +544,7 @@ test_rollback_offline_override_and_caller_var_isolation() {
             [[ "$1" == "list" && "${4:-}" == "pool" ]] && { echo "pool"; return 0; }
             return 1
         }
-        # shellcheck disable=SC2034
+        # shellcheck disable=SC2034  # read by the sourced zfsauditholds preflight
         allow_offline_counterpart='Y'
         doincrementals='Y'; force='N'; autoproceed='Y'
         sourcefsremovequalifiers=2

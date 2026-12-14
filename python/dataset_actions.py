@@ -17,6 +17,7 @@ import zfs_lock_manager as zlm
 from backup_config import log_msg
 from command_builders import BashStep
 from datasets_page import (
+    loop_mounted_key,
     refresh_datasets_page,
     update_ds_button_sensitivity,
     update_mounted_states,
@@ -85,8 +86,8 @@ def _input_dialog(parent, title, widgets, default="", tooltip=None):
         title,
         parent,
         [
-            (Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL),
-            (Gtk.STOCK_OK, Gtk.ResponseType.OK),
+            ("Cancel", Gtk.ResponseType.CANCEL),
+            ("OK", Gtk.ResponseType.OK),
         ],
         default_response=Gtk.ResponseType.OK,
     )
@@ -330,7 +331,7 @@ def _delete_datasets(app, datasets):
         "Destroy Dataset(s)",
         app,
         [
-            (Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL),
+            ("Cancel", Gtk.ResponseType.CANCEL),
             ("Destroy", Gtk.ResponseType.OK),
         ],
     )
@@ -415,8 +416,10 @@ def _confirm_offline_counterpart_override(parent, offline_holds):
     dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
     dialog.add_button("Delete Anyway (Override)", Gtk.ResponseType.YES)
     dialog.set_default_response(Gtk.ResponseType.CANCEL)
-    response = run_dialog(dialog)
-    dialog.destroy()
+    try:
+        response = run_dialog(dialog)
+    finally:
+        dialog.destroy()
     return response == Gtk.ResponseType.YES
 
 
@@ -1080,7 +1083,7 @@ def _offer_snapshot_parent_mounts(snap_items, repo, app):
         "Mount Snapshot(s)",
         app,
         [
-            (Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL),
+            ("Cancel", Gtk.ResponseType.CANCEL),
             ("Mount All", Gtk.ResponseType.OK),
         ],
     )
@@ -1204,7 +1207,7 @@ def _refuse_live_disk(app, dataset, vmid):
         f"Live disk of running VM {vmid}",
         app,
         [
-            (Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL),
+            ("Cancel", Gtk.ResponseType.CANCEL),
             (
                 "Mount newest snapshot" if newest else "Snapshot and mount",
                 _RESPONSE_MOUNT_SNAPSHOT,
@@ -1256,6 +1259,56 @@ def _snapshot_loop_attached(repo, full_snap):
         return True
 
 
+def _release_exposure(repo, volume):
+    """Put the volume's own snapdev setting back once nothing of it is attached.
+
+    The release keeps the exposure while a snapshot of the volume is still
+    attached, so it is safe to call after any mount or unmount of one.
+    """
+    reason = release_volume_snapshots(repo, volume)
+    if reason:
+        log_msg(f"WARN: {reason}; the snapshot devices of {volume} stay exposed")
+
+
+# How long mounting a volume snapshot waits for the snapshot's device node,
+# and how often it looks. The Datasets-page actions run on the GUI's main
+# thread, so the wait is kept to what the page's other device wait allows
+# (the loop attach settles udev for at most 10 s): a node that has not
+# appeared by then is reported rather than waited on further.
+_SNAP_DEVICE_WAIT_SECONDS = 10.0
+_SNAP_DEVICE_POLL_SECONDS = 0.1
+
+
+def _expose_and_attach(repo, volume, full_snap, device):
+    """Expose *volume*'s snapshot devices and attach *device* to a loop device.
+
+    Returns ``(loop device, None)``, or ``(None, reason)`` after logging the
+    refusal. The exposure is this function's to undo: when the device does
+    not appear or the attach does not succeed, the volume's own snapdev
+    setting is put back at once, so a failed mount leaves nothing exposed
+    for the next GUI start.
+    """
+    reason = expose_volume_snapshots(repo, volume)
+    if reason:
+        log_msg(f"WARN: Cannot mount {full_snap}: {reason}")
+        return None, reason
+    try:
+        if repo.wait_for_device(device, _SNAP_DEVICE_WAIT_SECONDS, _SNAP_DEVICE_POLL_SECONDS):
+            loop_dev = repo.loop_attach(device)
+            if loop_dev:
+                return loop_dev, None
+            log_msg(f"WARN: Error attaching {full_snap} to a loop device")
+            reason = "could not attach a loop device"
+        else:
+            log_msg(f"WARN: Cannot mount {full_snap}: its device did not appear")
+            reason = "its device did not appear"
+    except Exception:
+        _release_exposure(repo, volume)
+        raise
+    _release_exposure(repo, volume)
+    return None, reason
+
+
 def _mount_one_volume_snapshot(item, repo, app):
     """Attach a volume snapshot to a read-only loop device; return None if processed.
 
@@ -1264,9 +1317,10 @@ def _mount_one_volume_snapshot(item, repo, app):
     own setting restored when the last attached snapshot of the volume detaches
     (zvol_snapshot_devices). The snapshot device is read-only in the kernel,
     and so is the attach: a point-in-time copy of the volume, safe to browse
-    while the volume itself is in use. The snapshot row's children are
-    reloaded afterwards so its partitions appear in the tree. Returns a reason
-    string when the snapshot was not attached.
+    while the volume itself is in use. A mount that fails after the devices
+    were exposed restores the volume's setting itself. The snapshot row's
+    children are reloaded afterwards so its partitions appear in the tree.
+    Returns a reason string when the snapshot was not attached.
     """
     volume = item["dataset"]
     full_snap = f"{volume}@{item['name']}"
@@ -1275,17 +1329,9 @@ def _mount_one_volume_snapshot(item, repo, app):
         with zlm.lock(volume, "w", f"loop-mount {full_snap}"):
             loop_dev = repo.loop_find(device)
             if not loop_dev:
-                reason = expose_volume_snapshots(repo, volume)
+                loop_dev, reason = _expose_and_attach(repo, volume, full_snap, device)
                 if reason:
-                    log_msg(f"WARN: Cannot mount {full_snap}: {reason}")
                     return f"{full_snap}: {reason}"
-                if not repo.wait_for_device(device):
-                    log_msg(f"WARN: Cannot mount {full_snap}: its device did not appear")
-                    return f"{full_snap}: its device did not appear"
-                loop_dev = repo.loop_attach(device)
-                if not loop_dev:
-                    log_msg(f"WARN: Error attaching {full_snap} to a loop device")
-                    return f"{full_snap}: could not attach a loop device"
                 log_msg(f"INFO: Attached {full_snap} to read-only loop device {loop_dev}")
             tree_iter = find_tree_iter_by_full_name(app.datasets_store, full_snap)
             if tree_iter is not None:
@@ -1390,6 +1436,11 @@ def _report_kernel_errors(loop_dev, repo):
         )
 
 
+def _mounted_through_loop(item):
+    """True for a row mounted through a loop device: a volume, or a snapshot of one."""
+    return loop_mounted_key(item) is not None
+
+
 def on_datasets_mount(app):
     """Mount all selected filesystems, snapshots, and volume loop devices.
 
@@ -1412,9 +1463,7 @@ def on_datasets_mount(app):
     pending_snaps = [
         i
         for i in targets
-        if i["type"] == "snapshot"
-        and not i.get("mounted", False)
-        and i.get("parent_type") != "volume"
+        if i["type"] == "snapshot" and not i.get("mounted", False) and not _mounted_through_loop(i)
     ]
     if pending_snaps:
         _offer_snapshot_parent_mounts(pending_snaps, repo, app)
@@ -1422,7 +1471,11 @@ def on_datasets_mount(app):
     processed = False
     reasons = []
     for item in targets:
-        if item.get("mounted", False):
+        # A row mounted through a loop device carries loop-attach state,
+        # which its row may hold stale (a device detached outside this page):
+        # the action is its own check there — one already attached is left
+        # as it is and its partitions are reloaded — as Unmount's is.
+        if item.get("mounted", False) and not _mounted_through_loop(item):
             continue
         if item["type"] in ("pool", "dataset") and item.get("zfs_type") == "filesystem":
             reason = _mount_one_dataset(item, repo, app)
@@ -2581,9 +2634,7 @@ def _unmount_one_volume_snapshot(item, repo, app):
                 return detached
             log_msg(f"INFO: Detached {full_snap} from loop device {loop_dev}")
             _report_kernel_errors(loop_dev, repo)
-            reason = release_volume_snapshots(repo, volume)
-            if reason:
-                log_msg(f"WARN: {reason}; the snapshot devices of {volume} stay exposed")
+            _release_exposure(repo, volume)
             tree_iter = find_tree_iter_by_full_name(app.datasets_store, full_snap)
             if tree_iter is not None:
                 reload_row_children(app.datasets_store, tree_iter, repo=repo)
@@ -2619,9 +2670,16 @@ def on_datasets_unmount(app):
                 continue
             changed = _unmount_one_volume_partition(item, repo, app) or changed
         elif item["type"] == "snapshot":
-            if not item.get("mounted", False):
-                continue
-            changed = _unmount_one_snapshot(item, repo, app) or changed
+            if item.get("parent_type") == "volume":
+                # A volume snapshot's state is loop-attach state, which its
+                # row may carry stale: the action is its own check (a snapshot
+                # with no loop device attached is an idempotent success), as
+                # it is for a volume row.
+                changed = _unmount_one_volume_snapshot(item, repo, app) or changed
+            else:
+                if not item.get("mounted", False):
+                    continue
+                changed = _unmount_one_snapshot(item, repo, app) or changed
 
     if changed:
         update_mounted_states(app)

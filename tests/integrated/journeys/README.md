@@ -289,6 +289,15 @@ archive.
   Depth is disclosed per item — `deep` (full flow), `argcheck`
   (argument-validation / graceful-refusal surface), and the wrap-up
   reports the distribution.
+- **CLI items keep their drawn profile.** `survey-items.tsv` carries an
+  empty `page` column on a CLI row. Stage I reads the columns without
+  folding that empty field, so each CLI item runs with the response
+  profile its archive drew. A recipe whose command builds its snapshot
+  name through `zfssnapbuild` (`zfssend`, `zfsrestore`,
+  `zfsdailybackup`) clears an earlier item's `nextsnap_*` file first:
+  the reuse prompt would otherwise eat the first line of the feed. In a
+  busy world, `zfssend` passes only through the clean holder-naming lock
+  refusal.
 - **Template profiles.** The driver's `--template` knob selects the
   storage-side baseline: `storage` (the default — the Debian + product
   template) or `mint` (the bare Cinnamon desktop; the product joins

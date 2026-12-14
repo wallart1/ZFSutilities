@@ -79,8 +79,22 @@ if calledbybash; then myfunc "$@"; fi
 
 ## Exit and Return Handling
 
-**Never use bare `exit` or `return`**. Always source [bashfatal](../commands-and-modules/modules.md#bashfatal) or
-[bashreturn](../commands-and-modules/modules.md#bashreturn):
+Use the control-flow primitive that fits where the code runs. The full
+rule, with examples, is
+[Functions and Modularity](coding-policies.md#functions-and-modularity) in
+the Coding Policies:
+
+- Inside a function, use `return`, with an explicit code when it is not
+  `0`. A function never calls `exit`: that ends the whole process, also
+  when a test or another script sources it.
+- At the top level of a script that is executed, use `exit`.
+- At the top level of a dual-mode script, which can be sourced or
+  executed, source [bashreturn](../commands-and-modules/modules.md#bashreturn).
+  It returns in a sourced context and exits in a direct one.
+- From a sourced helper, where returning an error code is impractical,
+  source [bashfatal](../commands-and-modules/modules.md#bashfatal) or the
+  `die` helper. It ends the whole process, so keep it for errors nothing
+  can recover from.
 
 ```bash
 # Fatal error — always exits regardless of context
@@ -90,8 +104,8 @@ source "$(find_zfsutility_script bashfatal)"
 source "$(find_zfsutility_script bashreturn)" <code>
 ```
 
-These must be sourced **at the point of execution**, not at the top of the
-file. They handle the `sourced vs. executed` context transparently.
+Source both **at the point of execution**, never at the top of the file.
+They handle the `sourced vs. executed` context transparently.
 
 ## Error Logging
 

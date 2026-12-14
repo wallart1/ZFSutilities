@@ -326,7 +326,8 @@ relogin_compute_host() {
         return 0
     fi
 
-    ssh -o ConnectTimeout=10 root@"$compute_host" bash -s -- "$storage_ip" <<'SSHEOF'
+    node_ssh_bash_s -o ConnectTimeout=10 root@"$compute_host" bash -s -- "$storage_ip" \
+        <<'SSHEOF'
 mydir=$(realpath /usr/local/lib/zfsutilities/current/bin)
 source "$mydir/bashinit"
 bashinit

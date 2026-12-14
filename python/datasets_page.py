@@ -55,7 +55,7 @@ from profile_dialogs import (
 from runner_factory import new_dataset_action_runner
 from workload_profiles import ZFS_GET_PROPERTIES, match_profile
 from zfs_repository import block_device_id, find_mount_order_problems, zvol_device_path
-from zvol_snapshot_devices import load_exposures, release_volume_snapshots
+from zvol_snapshot_devices import reconcile_volume_snapshots
 
 # ---------------------------------------------------------------------------
 # Page builder
@@ -72,21 +72,20 @@ def _release_stale_snapshot_devices(app):
     A volume keeps its snapshot devices only while one of its snapshots is
     loop-attached. A GUI that crashed with one attached leaves the volume
     exposed and recorded (zvol_snapshot_devices); the first tree refresh of
-    the next session releases every recorded volume with no snapshot attached.
+    the next session releases every recorded volume with no snapshot attached,
+    each under its own dataset lock.
     """
     global _snapshot_devices_released
     if _snapshot_devices_released:
         return
     _snapshot_devices_released = True
     repo = app.ctx.zfs_repository
-    for volume in load_exposures():
-        try:
-            with zlm.lock(volume, "w", f"hide snapshot devices {volume}"):
-                reason = release_volume_snapshots(repo, volume)
-        except RuntimeError as exc:
-            reason = f"could not lock {volume} ({exc})"
-        if reason:
-            log_msg(f"WARN: Could not hide the snapshot devices of {volume}: {reason}")
+
+    def _lock(volume):
+        return zlm.lock(volume, "w", f"hide snapshot devices {volume}")
+
+    for volume, reason in reconcile_volume_snapshots(repo, lock=_lock):
+        log_msg(f"WARN: Could not hide the snapshot devices of {volume}: {reason}")
 
 
 def create_datasets_page(app):
@@ -264,7 +263,7 @@ def create_datasets_page(app):
     # and the default MINIMUM policy would clamp the page to the window
     # height and shrink-crush it (the dashboard page's pattern).
     viewport = scrolled.get_child()
-    if hasattr(viewport, "set_vscroll_policy"):
+    if viewport is not None and hasattr(viewport, "set_vscroll_policy"):
         viewport.set_vscroll_policy(Gtk.ScrollablePolicy.NATURAL)
     return scrolled
 
@@ -684,10 +683,7 @@ def update_ds_button_sensitivity(app):
     # same way — reports mounted=True, but Browse has no target for the row
     # itself; its partition rows are the browsable leaves, so the row keeps
     # Browse disabled.
-    is_loop_row = single is not None and (
-        (single["type"] in ("pool", "dataset") and single.get("zfs_type") == "volume")
-        or (single["type"] == "snapshot" and single.get("parent_type") == "volume")
-    )
+    is_loop_row = single is not None and loop_mounted_key(single) is not None
     can_browse = single_mounted and not is_loop_row
     can_mount = all_browsable and any(
         _is_mountable(i, volume_loop_attached, canmount_off, lock_fenced) for i in items
@@ -928,7 +924,7 @@ def show_sever_clone_dialog(app, items):
     dialog, content = create_scrolled_dialog(
         "Sever Clone",
         app,
-        [(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL)],
+        [("Cancel", Gtk.ResponseType.CANCEL)],
         size=(640, 520),
     )
     sever_btn = dialog.add_button("Sever", _RESPONSE_SEVER)

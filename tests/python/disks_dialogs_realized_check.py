@@ -71,6 +71,51 @@ def _walk(widget, pred):
     return None
 
 
+def _drain(Gtk, seconds):
+    """Drain events, timers, and idles for *seconds* (bounded)."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        while Gtk.events_pending():
+            Gtk.main_iteration_do(False)
+        time.sleep(0.01)
+
+
+def _settle(Gtk, Gdk, widget, stable_frames=6, timeout=8.0):
+    """Run frames until widget's allocation has held still for
+    stable_frames delivered frames.  Returns True once it has; False at the
+    deadline, where the caller measures what is there.
+
+    GTK sizes a widget on its toplevel's frame clock, and rows a view has
+    just been given are measured in a later pass; under load that pass lands
+    after the show, so a measurement taken earlier reads an allocation that
+    is still growing.  A round counts only once the frame clock has
+    delivered a frame (its counter moved): with nothing pending, bare pumps
+    return before a frame is due, and a loop of them calls the same
+    not-yet-laid-out allocation "stable".
+    """
+    toplevel = widget.get_toplevel()
+    last = None
+    stable = 0
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        window = toplevel.get_window()
+        clock = window.get_frame_clock() if window is not None else None
+        before = clock.get_frame_counter() if clock is not None else None
+        if clock is not None:
+            clock.request_phase(Gdk.FrameClockPhase.PAINT)
+        _drain(Gtk, 0.02)
+        if clock is not None and clock.get_frame_counter() == before:
+            continue  # no frame in this slice: the layout has not run yet
+        alloc = widget.get_allocation()
+        vadj = widget.get_vadjustment()
+        state = (alloc.width, alloc.height, vadj.get_upper(), vadj.get_page_size())
+        stable = stable + 1 if state == last else 0
+        if stable >= stable_frames:
+            return True
+        last = state
+    return False
+
+
 def _picker_state(pgd, rows):
     """Return a picker state whose eligibility list carries *rows* disks."""
     from disk_repository import DiskInfo
@@ -100,7 +145,7 @@ def _build_dialog(pgd, gui_helpers, rows, size):
     Gtk = pgd.Gtk
 
     dialog, content = gui_helpers.create_scrolled_dialog(
-        "Realized Probe", None, [(Gtk.STOCK_CLOSE, Gtk.ResponseType.CLOSE)], size=size
+        "Realized Probe", None, [("Close", Gtk.ResponseType.CLOSE)], size=size
     )
     content.pack_start(
         pgd._build_disk_picker(_picker_state(pgd, rows), lambda: None, "Select disks."),
@@ -109,9 +154,9 @@ def _build_dialog(pgd, gui_helpers, rows, size):
         0,
     )
     dialog.show_all()
-    for _ in range(20):
-        while Gtk.events_pending():
-            Gtk.main_iteration_do(False)
+    from gi.repository import Gdk
+
+    _drain(Gtk, 0.25)
 
     store = pgd.Gtk.ListStore  # real class; the picker's model is a ListStore
     picker_scroll = _walk(
@@ -123,6 +168,7 @@ def _build_dialog(pgd, gui_helpers, rows, size):
         ),
     )
     assert picker_scroll is not None, "picker scrolled window not found"
+    _settle(Gtk, Gdk, picker_scroll)
     return dialog, picker_scroll, picker_scroll.get_child()
 
 
@@ -167,33 +213,6 @@ def _check_real_migrate_dialog():
             while Gtk.events_pending():
                 Gtk.main_iteration_do(False)
 
-    def _settle(widget, stable_rounds=6, timeout=8.0):
-        """Run frames until widget's allocation stops changing.
-
-        GTK sizes a widget on its toplevel's frame clock, and rows a view
-        has just been given are measured in a later pass; under load that
-        pass lands after the show, so a fixed pump can read an allocation
-        that is still growing.
-        """
-        toplevel = widget.get_toplevel()
-        last = None
-        stable = 0
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            window = toplevel.get_window()
-            if window is not None and window.get_frame_clock() is not None:
-                window.get_frame_clock().request_phase(Gdk.FrameClockPhase.PAINT)
-            for _ in range(40):
-                while Gtk.events_pending():
-                    Gtk.main_iteration_do(False)
-            alloc = widget.get_allocation()
-            vadj = widget.get_vadjustment()
-            state = (alloc.width, alloc.height, vadj.get_upper(), vadj.get_page_size())
-            stable = stable + 1 if state == last else 0
-            if stable >= stable_rounds:
-                return
-            last = state
-
     def _node(name, vdev_type, children=()):
         return TopologyNode(name, vdev_type, "ONLINE", 0, 0, 0, None, list(children))
 
@@ -232,6 +251,11 @@ def _check_real_migrate_dialog():
         return dialog, content
 
     outcome = {}
+    # The exception the GTK callback raised.  GLib only prints a callback's
+    # exception, and the dialog then closes with no outcome; it is raised
+    # again after the dialog loop below, so the report carries the assertion
+    # and its measured values, not the lookup of a value never recorded.
+    failure = []
 
     def _measure():
         dialog = captured.get("dialog")
@@ -253,6 +277,8 @@ def _check_real_migrate_dialog():
             scroll = view.get_parent()
             while scroll is not None and not isinstance(scroll, Gtk.ScrolledWindow):
                 scroll = scroll.get_parent()
+            # Measure a laid-out window, never one still being sized.
+            _settle(Gtk, Gdk, scroll)
             outer = _walk(
                 dialog,
                 lambda w: (
@@ -311,7 +337,7 @@ def _check_real_migrate_dialog():
             ds_scroll = ds_view.get_parent()
             while ds_scroll is not None and not isinstance(ds_scroll, Gtk.ScrolledWindow):
                 ds_scroll = ds_scroll.get_parent()
-            _settle(ds_scroll)
+            _settle(Gtk, Gdk, ds_scroll)
             ds_row_h = gui_helpers.treeview_row_height(ds_view)
             ds_alloc = ds_scroll.get_allocation()
             ds_vadj = ds_scroll.get_vadjustment()
@@ -341,6 +367,8 @@ def _check_real_migrate_dialog():
             _pump()
             assert view.is_visible(), "pool picker not back on the pool scope"
             assert not ds_view.is_visible(), "dataset list still shown on the pool scope"
+        except Exception as exc:
+            failure.append(exc)
         finally:
             dialog.response(Gtk.ResponseType.CANCEL)
         return False
@@ -351,6 +379,12 @@ def _check_real_migrate_dialog():
         pmd.show_migrate_dialog(app, state)
     finally:
         pmd.create_scrolled_dialog = orig_create
+    if failure:
+        raise failure[0]
+    missing = [key for key in ("picker_px", "dataset_rows", "dataset_px") if key not in outcome]
+    assert not missing, (
+        f"the Migrate dialog closed before the measurement recorded {missing}; recorded: {outcome}"
+    )
     print(
         f"PASS real Migrate dialog: resized-short window scrolls; picker keeps "
         f"its natural height ({outcome['picker_px']}px); the Datasets scope "

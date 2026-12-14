@@ -332,21 +332,26 @@ test_headless_waits_then_the_hold_lands() {
     _mock_snaps=("tank/data@snap1")
     install_gated_hold_mock "$_mock_holds_file.gate"
     install_short_timer
-    pgrep() { echo "4321 zfs receive -u -s tank/other"; }
+    # The transfer runs until the wait has named it once. From the next
+    # resolve on its process is gone, and the hold lands: the pgrep stand-in
+    # opens the gate on its second call. File-based, because the product
+    # runs it in a process substitution.
+    local _transfer_named="$_mock_holds_file.transfer-named"
+    pgrep() {
+        if [[ -e "$_transfer_named" ]]; then
+            touch "$_mock_holds_file.gate"
+            return 1
+        fi
+        : > "$_transfer_named"
+        echo "4321 zfs receive -u -s tank/other"
+    }
     zpool() { echo "  scan: none requested"; }
     export ZFSHOLD_RESOLVE_AFTER_SECONDS=1 ZFSLOCK_HEADLESS_WAIT_SECONDS=600
     export ZFSUTILITIES_HEADLESS=Y
-    # The transfer ends one resolve cycle in: its process is gone and the
-    # hold lands.
-    (
-        command sleep 0.3
-        touch "$_mock_holds_file.gate"
-    ) &
     zfshold keep tank/data snap1
     local rc=$?
     unset ZFSHOLD_RESOLVE_AFTER_SECONDS ZFSLOCK_HEADLESS_WAIT_SECONDS
     unset ZFSUTILITIES_HEADLESS
-    wait
     local log
     log=$(cat "$(get_test_log_file)")
     local failed=0

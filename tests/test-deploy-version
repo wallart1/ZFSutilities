@@ -172,31 +172,34 @@ EOF
 test_docs_site_is_built
 
 # ------------------------------------------------------------------
-# Replicate the validation logic from deploy-version validate_critical_scripts
+# validate_critical_scripts
 # ------------------------------------------------------------------
+# The function is read from deploy-version itself and run with $version_dir
+# and a log_msg that prints. A hand copy of its logic would pass whatever
+# the product lists, and had drifted from what the product prints.
 _test_validate_logic() {
-    local version_dir="$1"
-    local missing=0
-    for script in zfs-diagnose-busy zfsdelsnap zfsauditholds zfscleanup \
-        zfsretain zfs-send-receive rootcheck; do
-        if [[ ! -f "$version_dir/bin/$script" ]]; then
-            echo "  Missing: $version_dir/bin/$script"
-            ((++missing))
-        fi
-    done
-    if [[ $missing -gt 0 ]]; then
-        echo "  WARNING: $missing critical script(s) missing from deployment."
-    fi
-    return $missing
+    (
+        version_dir="$1"
+        log_msg() { echo "$*"; }
+        eval "$(sed -n '/^validate_critical_scripts() {/,/^}/p' "$mydir/bin/deploy-version")"
+        validate_critical_scripts
+    )
+}
+
+_test_all_critical_scripts() {
+    # The words between "for script in" and "; do", the list the loop reads.
+    sed -n '/^validate_critical_scripts() {/,/^}/p' "$mydir/bin/deploy-version" \
+        | tr '\n' ' ' | sed -n 's/.*for script in \(.*\); do.*/\1/p' \
+        | tr -d '\\' | tr -s ' ' '\n' | sed '/^$/d'
 }
 
 test_validate_all_present() {
     test_start "Validation passes when all critical scripts present"
-    local tmpdir
+    local tmpdir script
     tmpdir=$(mktemp -d)
     mkdir -p "$tmpdir/bin"
-    for script in zfs-diagnose-busy zfsdelsnap zfsauditholds zfscleanup \
-        zfsretain zfs-send-receive rootcheck; do
+    # shellcheck disable=SC2046  # one word per line is what the loop reads
+    for script in $(_test_all_critical_scripts); do
         touch "$tmpdir/bin/$script"
     done
     local output
@@ -219,7 +222,7 @@ test_validate_missing_scripts_warns() {
     touch "$tmpdir/bin/zfscleanup"
     local output
     output=$(_test_validate_logic "$tmpdir" 2>&1)
-    if [[ "$output" == *"Missing:"* && "$output" == *"WARNING:"* ]]; then
+    if [[ "$output" == *"Missing:"* && "$output" == *"critical script(s) missing"* ]]; then
         test_pass
     else
         test_fail "Expected missing-script warnings, got: $output"
@@ -232,16 +235,18 @@ test_validate_missing_scripts_warns
 
 test_rootcheck_validation_warns() {
     test_start "Validation warns when rootcheck is missing"
-    local tmpdir
+    local tmpdir script
     tmpdir=$(mktemp -d)
     mkdir -p "$tmpdir/bin"
-    for script in zfs-diagnose-busy zfsdelsnap zfsauditholds zfscleanup \
-        zfsretain zfs-send-receive; do
+    # Every script but rootcheck.
+    # shellcheck disable=SC2046  # one word per line is what the loop reads
+    for script in $(_test_all_critical_scripts | grep -vx rootcheck); do
         touch "$tmpdir/bin/$script"
     done
     local output
     output=$(_test_validate_logic "$tmpdir" 2>&1)
-    if [[ "$output" == *"Missing: $tmpdir/bin/rootcheck"* && "$output" == *"WARNING:"* ]]; then
+    if [[ "$output" == *"Missing: $tmpdir/bin/rootcheck"* \
+        && "$output" == *"critical script(s) missing"* ]]; then
         test_pass
     else
         test_fail "Expected rootcheck missing warning, got: $output"
@@ -253,19 +258,15 @@ test_rootcheck_validation_warns
 
 test_deploy_version_validates_zfsauditholds() {
     test_start "deploy-version validate_critical_scripts checks zfsauditholds"
-    local fn_body tmpdir output
-    fn_body=$(sed -n '/^validate_critical_scripts() {/,/^}/p' "$mydir/bin/deploy-version")
+    local tmpdir script output
     tmpdir=$(mktemp -d)
     mkdir -p "$tmpdir/bin"
-    for script in zfs-diagnose-busy zfsdelsnap zfscleanup zfsretain zfs-send-receive rootcheck; do
+    # Every script but zfsauditholds: its absence must be what the WARN names.
+    # shellcheck disable=SC2046  # one word per line is what the loop reads
+    for script in $(_test_all_critical_scripts | grep -vx zfsauditholds); do
         touch "$tmpdir/bin/$script"
     done
-    output=$(
-        version_dir="$tmpdir"
-        log_msg() { echo "$*"; }
-        eval "$fn_body"
-        validate_critical_scripts 2>&1
-    )
+    output=$(_test_validate_logic "$tmpdir" 2>&1)
     if [[ "$output" == *"Missing: $tmpdir/bin/zfsauditholds"* ]]; then
         test_pass
     else

@@ -89,6 +89,12 @@ def on_retention_add_policy(app, ctx):
             "Pool the new policy belongs to — a known pool, an online pool, or <offsite>"
         )
         content.add(entry)
+    if entry is None:
+        # A combo box built with new_with_entry() always carries its entry;
+        # the binding types the combo box's child as optional.
+        log_msg("WARN: Add Retention Policy: the pool-name entry is missing")
+        dlg.destroy()
+        return
     entry.set_activates_default(True)
 
     note = Gtk.Label()
@@ -330,9 +336,9 @@ def on_retention_add_bucket(app, ctx):
         destroy_with_parent=True,
     )
     dlg.add_buttons(
-        Gtk.STOCK_CANCEL,
+        "Cancel",
         Gtk.ResponseType.CANCEL,
-        Gtk.STOCK_OK,
+        "OK",
         Gtk.ResponseType.OK,
     )
     dlg.set_default_response(Gtk.ResponseType.OK)

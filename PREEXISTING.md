@@ -27,6 +27,9 @@
   container.
 - 2026-12-13: checked `.github/workflows/tests.yml`; `test` and `soak`
   remain on `ubuntu-latest`. Still awaiting the owner's decision.
+- 2026-12-14: checked again; unchanged (`test` and `soak` on
+  `ubuntu-latest`, `lint` on `ubuntu-24.04`). Still awaiting the owner's
+  decision.
 
 ---
 
@@ -44,100 +47,14 @@
 - 0.145.3 ships the repair: `node-fixups-0.145.3` (task `lvm-filter`, installation guide, "Node follow-up tasks after activating 0.145.3") builds the allow-list from the devices that back the active volumes of the root's group, proves it with LVM before the file is written (the filtered scan lists exactly those devices, the root's group stays whole, no duplicate-name warning remains), refreshes every initramfs image and reads its copy back, and restores the previous file when any step fails. The task refuses while a hidden group is active on the host, and on a node where the root's disk carries a name the kernel gives in the order it finds the disks (the storage node's boot disk is named that way, so the task will refuse there if that node's LVM sees another group); it has nothing to do on a node whose root filesystem is not on a logical volume. The entry stays here until the node has been checked after the run (the reboot that proves the boot path is the operator's).
 - Acceptable to leave in place: nothing fails today, and the warnings alone are not a reason to edit a boot-critical file by hand.
 - 2026-12-13: re-verified read-only on tweety — `/etc/lvm/lvm.conf` still carries only the `zd*`/`rbd*` `global_filter` (unchanged since 2026-01-13), the host has been up since 2026-11-26, and it runs 0.145.3. Still awaiting the operator's apply and reboot.
+- 2026-12-14: re-verified read-only on tweety — `/etc/lvm/lvm.conf` is unchanged since 2026-01-13 (so it still carries only the `zd*`/`rbd*` filter), the host has been up since 2026-11-26, and it runs 0.145.3. Still awaiting the operator's apply and reboot.
 
 ---
 
-## `test_disks_dialogs_realized` fails once under full-suite xdist load (dataset-list sizing in the private Xvfb)
+## The installer flows still ship raw `ssh … bash -s` payloads
 
-- Where: `tests/python/test_disks_dialogs_realized.py` → `disks_dialogs_realized_check.py`, `_check_real_migrate_dialog`. Seen 2026-12-09 in one full-suite run: the dataset list measured 75px of rows in 35px, then a `KeyError: 'dataset_rows'` hid the cause.
-- Passes alone (both tests, 4 seconds), so it is load-sensitive (a layout measured before the window settled), not a product failure.
-- Fix direction: make the check wait for the window to settle (an idle-drain loop, as the other realized checks do) before measuring, and report the measured values instead of raising `KeyError` when the outcome is incomplete.
-
----
-
-## `runlock-lib.sh`: ShellCheck SC2012 (info) on the orphan fence's run listing
-
-- Where: `tests/integrated/lib/runlock-lib.sh`, `itf_runlock_orphan_fence`: `ls -1d "$runs_dir"/run-* | sort -r` feeding the candidate loop. ShellCheck reports SC2012 (info level, "use find instead of ls"). Seen 2026-12-09; the warning-level gate passes.
-- Not a defect today: run directory names are generated (`run-<timestamp>-<name>`) and contain no unusual characters.
-- Fix direction: replace the `ls | sort -r` with a glob-sorted loop (the glob already expands in name order; iterate it in reverse) or `find -print0 | sort -zr`, and keep the newest-first order the fence relies on.
-
----
-
-## Raw `ssh root@host bash -s` payloads outside `on_storage` / `on_compute` are not stopped by an interrupt
-
-- Where: bin/ scripts that call `ssh … bash -s` directly (for example `remove-vm`, `attach-vm-disk`, `move-vm-disk`, `sever-vm-clone`, `repair-iscsi-luns`, `clone-vm`, `zfsclone-vm`, `rename-vm-disk`, and `run_on_storage` in `ensure-restored-vm-iscsi`). Seen 2026-12-09 while fixing the archive-vm interrupt.
-- Cause: a killed local ssh client leaves the remote payload running (no terminal to hang up). `on_storage` / `on_compute` now tag each run and stop its tree on the node when the local script is interrupted (`_node_ssh_payload`); these direct sites bypass that path.
-- Fix direction: route them through `_node_ssh_payload` (or `on_storage` / `on_compute`) one script at a time, keeping each script's tests' ssh stand-ins working.
-
----
-
-## `archive-vm` line 282: ShellCheck SC2295 (info)
-
-- Where: `bin/archive-vm`, `vol_tail="${vol_base#vm-${vmid}-disk-}"`. Info level; the warning-level gate passes.
-- Fix direction: quote the inner expansion: `${vol_base#vm-"${vmid}"-disk-}`.
-
----
-
-## `test_stale_cron_line_redirect_is_silenced` fails once under full-suite load (cron log not empty)
-
-- Where: `tests/python/test_profile_runner.py`, `test_stale_cron_line_redirect_is_silenced` (line ~3686). Seen 2026-12-09 in one full-suite run: the fenced cron log held a one-line message that named a library path under another checkout's `python/` directory instead of being empty.
-- Passes alone (all 152 tests in the file), so it is load- or environment-sensitive, not caused by the archive-vm changes of the same day.
-- Fix direction: find which module prints that path at import (likely a path-resolution warning that depends on the working directory or an inherited environment variable) and either silence it under the fence or make the test hermetic.
-
----
-
-## `j22` `survey_recipe_zfssend` fails when an earlier item leaves a `nextsnap_*` file
-
-- Where: `tests/integrated/journeys/survey-lib.sh`, `survey_recipe_zfssend`. Observed 2026-12-13 in `run-20261213-154233-j22-function-survey` (`items/cli-zfssend.log`): `cli-zfssendoffsite` ran three seconds earlier and left `/run/zfsutilities/nextsnap_zfssnapbuild_`; `zfssnapbuild` then prompted to reuse that prior snapshot name, consuming `survey_recipe_zfssend`'s single newline feed so `zfssend` hit EOF before copying.
-- Fix direction: clear `/run/zfsutilities/nextsnap_*` before invoking `./bin/zfssend` (matching `survey_recipe_zfsdailybackup`), and wire `_survey_busy_lock_refusal` into `survey_recipe_zfssend` for busy worlds where `zfssend` contends with the background backup on `$SURVEY_DS`.
-
----
-
-## `j22` CLI item loop drops the archived response profile (`IFS=$'\t'` collapses adjacent tabs)
-
-- Where: `tests/integrated/journeys/j22-function-survey.journey`, Stage I `while IFS=$'\t' read -r id kind _name _page profile`. Observed 2026-12-13 in `run-20261213-154233-j22-function-survey`: CLI rows in `survey-items.tsv` carry an empty `page` column (`id\tcli\tname\t\tprofile`), and bash treats tab as IFS whitespace and collapses consecutive tabs, shifting `profile` into `_page` and leaving `profile` empty for every CLI item.
-- Fix direction: parse `survey-items.tsv` lines without IFS whitespace collapsing (for example, `awk` or a non-whitespace delimiter / sentinel `-` for empty `page` in `sample.py`) and add a regression test in `tests/test-itf-survey-journey` proving CLI items receive their archived profile.
-
----
-
-## bin/zfs-migrate-dataset: the file-copy path releases its temporary source mounts silently
-
-- Where: `bin/zfs-migrate-dataset` — `migrate_dataset_release_source_mount` and the EXIT-trap it arms (`zfs unmount ... 2>/dev/null || true`), plus the same silent form at the other file-copy release sites in the script.
-- Cause: the Migrate file-copy path mounts an unmounted source dataset to read its snapshot through `.zfs/snapshot/<snap>`, then unmounts it afterwards — but a refused unmount (for example a busy mountpoint) is swallowed with no message, so the source stays mounted with nothing telling the operator why. Discovered 2026-12-13 while tracing reported leftover temporary mounts after backups (that report turned out to be stale node state, not this code).
-- Why it matters: the same cleanup-contract violation fixed for the property-manifest stores in `lib/property-manifest-lib.sh` (`propmanifest_finish` now WARNs with the error text and names the lock holder). A silent leak here would present exactly the same way — a mount left behind with no log line.
-- Fix direction: mirror the manifest store's close — capture the unmount error, treat `not currently mounted` as success, WARN `Left ... mounted — unmount failed (...)` otherwise (the wording family of `lib/iscsi-lib.sh` `_state_ds_unmount`). Not fixed with the manifest change: this is the Migrate flow, outside that task's change set.
-
----
-
-## checkagainst print-once markers: a recycled PPID can silence a later run's INFO line
-
-- Where: `bin/zfscheckagainst` — the `_ca_marker` print-once family (`/tmp/caabsentprinted.$PPID`, `/tmp/caallabsentprinted.$PPID`, `/tmp/canoentryprinted.$PPID`), swept by the `zfsdelsnap`/`zfsretain` exit traps. Discovered 2026-12-13 while investigating the absent-counterpart INFO lines.
-- Cause: the markers are keyed on the caller's `$PPID` and swept when the caller exits, but a sweep can miss (interrupted run, a path that does not fire the trap). When the kernel later recycles that PID as another run's parent, the new run inherits the stale marker keys, and a message that should print at INFO prints at VERB instead. Observed on stewie: the 2026-12-13 06:00 profile run logged the absent-counterpart pair for `fivebays/NVME1/zfsutilities-manifests` but not for `fivebays/threeamigos/zfsutilities-manifests` in the same run, with both counterparts equally absent.
-- Impact: cosmetic. Verdicts and deletions are unaffected; only a log line's level is demoted. (With `expect_absent` shipped, the store rows log at VERB by design, which shrinks the surface further.)
-- Fix direction: make the marker key unique per run (for example `$PPID` plus the runner's start time or a run-id file descriptor) instead of the bare PID, so a recycled PID cannot inherit another run's keys.
-
----
-
-## test_proxmox_enroll: five offer-dialog tests fail when invoked outside the harness as non-root (real lock write refused)
-
-- Where: `tests/python/test_proxmox_enroll.py` — the five `TestOfferDialog` tests that drive `offer_proxmox_enrollment` through to the runner step (`test_yes_enrolls_with_entry_storage_id`, `test_yes_uses_derived_storage_id_by_default`, `test_two_node_uses_iscsi_prefixed_id`, `test_invalid_entry_falls_back_to_derived_id`, `test_enrollment_failure_logs_warn_and_calls_on_done`). Discovered 2026-12-13 during the Disks-page button-gating work; the failures are untouched by that change.
-- Cause: the tests reach `zlm.acquire("newpool", "w", …)`, which writes a real lock file under `/run/lock/zfsutilities/.locks/`. That directory is root-owned, so a non-root run makes the acquire raise `RuntimeError: … Permission denied`, the offer returns False, and `assertTrue(result)` fails. Verified on the dev host with the HEAD versions of `python/proxmox_enroll.py` and `python/disks_page.py`: the same five tests fail identically, so the issue predates the button-gating change and is environmental, not a code regression.
-- Scope (corrected after the 2026-12-13 full run): the project's own runner is GREEN — the pytest conftest (`tests/python/conftest.py`, lock-dir isolation) redirects `ZFSLOCK_DIR`/`ZFSUTILITIES_LOCK_DIR` to a per-process temporary directory before these tests run. The failures appear only when the suite is invoked directly (`python3 -m unittest test_proxmox_enroll`), which bypasses conftest. The full-suite gate of 2026-12-13 passed with 0 failures including these five.
-- Impact: narrow — a developer or agent running the suite outside the harness sees five failures unrelated to any code change. Noise that can invite a false bug hunt.
-- Fix direction: make the suite safe without conftest — patch `zlm` in these tests the way other suites stub their dependencies, or skip when the real lock root is not writable.
-
----
-
-## pyright: four `reportOptionalMemberAccess` errors in GTK page modules
-
-- Where: `python/offsite_page.py:142` (`viewport.set_vscroll_policy`), `python/retention_page.py:214` (`viewport.set_vscroll_policy`), and `python/retention_actions.py:92,101` (`entry.set_activates_default` / `entry.get_text` after `combo.get_child()`). Discovered 2026-12-13 while running `pyright -p python/pyrightconfig.json` on modified Python files.
-- Cause: `Gtk.ScrolledWindow.get_child()` and `Gtk.ComboBoxText.get_child()` are typed as returning `Widget | None`, and the existing call sites check `hasattr(viewport, ...)` or use `entry` directly without a `is not None` narrowing check.
-- Fix direction: guard `viewport is not None` before calling `viewport.set_vscroll_policy(...)` and assert/narrow `entry is not None` in `on_retention_add_policy`.
-
----
-
-## Seven code lines from the 0.146.0 pub2 lane exceed the 100-character limit
-
-- Where: `bin/clone-vm:589` (104 chars), `lib/node-lib.sh:585` (105 chars), `python/profile_runner.py:1212` (101 chars), `tests/integrated/lib/runlock-lib.sh:430` (105 chars), `tests/test-archive-engine:517` (104 chars), and `tests/test-node-lib:1109,1121` (104 and 108 chars). Found 2026-12-13 during the 0.146.0 post-merge line-length scan.
-- Cause: Ruff's enabled rule set omits `E501` and ShellCheck does not check line length, so these seven lines in `pub2`'s committed work passed the lint gates.
-- Fix direction: wrap each line byte-identically under 100 characters (`coding-policies.md`).
+- Where: `bin/uninstall-zfsutilities`, the fallback that runs the local copy of the uninstaller on a peer that has no deployed copy (`ssh -o ConnectTimeout=5 "root@$peer" "bash -s$remote_flags" < "$0"`); and the three pre-deployment legs `bin/upgrade-zfsutilities` runs on a remote host over its own connection master (`remote_ssh "$host" bash -s -- __scan`, `__baseline` and `__salvage`).
+- Seen 2026-12-14, while routing the worker payloads of the VM-disk and iSCSI scripts through `node_ssh_bash_s` (`lib/node-lib.sh`). That closed the rest of the class the earlier entry described: those payloads now carry a run tag, and an interrupt of the script stops them on the node.
+- Why these were left as they are: none of them is a worker. The uninstaller is a sequence of its own stages, and each upgrade leg is bookkeeping that runs right before a deployment is allowed to start (a scan manifest, a baseline manifest, a copy of locally modified files); a leg that fails aborts the upgrade. Each is short, and each is better finished than stopped half-written.
+- Decision for the owner: leave them as they are (then remove this entry), or have an interrupt stop them too. Stopping them means an interrupted upgrade can also lose the half-written manifest or salvage it stopped.
+- 2026-12-14: awaiting the owner's decision.

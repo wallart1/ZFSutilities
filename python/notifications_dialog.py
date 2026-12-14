@@ -66,8 +66,8 @@ class NotificationsDialog:
 
     def _build_dialog(self, parent):
         dialog = Gtk.Dialog(title="Notifications", transient_for=parent, flags=0)
-        dialog.add_button(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL)
-        dialog.add_button(Gtk.STOCK_OK, Gtk.ResponseType.OK)
+        dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        dialog.add_button("OK", Gtk.ResponseType.OK)
         dialog.set_default_size(560, -1)
 
         box = dialog.get_content_area()

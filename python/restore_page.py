@@ -79,7 +79,7 @@ def create_restore_page(app, ctx):
     # height, matching the other tabs' page-level scrollbar (MINIMUM would
     # clamp the page to the window height).
     viewport = scrolled.get_child()
-    if hasattr(viewport, "set_vscroll_policy"):
+    if viewport is not None and hasattr(viewport, "set_vscroll_policy"):
         viewport.set_vscroll_policy(Gtk.ScrollablePolicy.NATURAL)
 
     # Title

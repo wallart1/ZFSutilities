@@ -607,7 +607,7 @@ def create_disks_page(app):
     # tiny minimums, and the default MINIMUM policy would crush them at
     # short window heights (the dashboard page's pattern).
     viewport = scrolled.get_child()
-    if hasattr(viewport, "set_vscroll_policy"):
+    if viewport is not None and hasattr(viewport, "set_vscroll_policy"):
         viewport.set_vscroll_policy(Gtk.ScrollablePolicy.NATURAL)
     return scrolled
 

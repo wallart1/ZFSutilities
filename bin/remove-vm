@@ -132,7 +132,7 @@ collect_candidate_zvols() {
             done | sort \
             || true
     else
-        ssh root@"$storage_host" bash -s "$vmid" << 'SSHEOF'
+        node_ssh_bash_s root@"$storage_host" bash -s "$vmid" << 'SSHEOF'
 mydir=$(realpath /usr/local/lib/zfsutilities/current/bin)
 source "$mydir/bashinit"
 bashinit
@@ -234,7 +234,7 @@ resolve_two_node_refs() {
     done <<< "$refs"
     [[ ${#args[@]} -gt 0 ]] || return 0
 
-    ssh root@"$storage_host" bash -s "${args[@]}" << 'SSHEOF'
+    node_ssh_bash_s root@"$storage_host" bash -s "${args[@]}" << 'SSHEOF'
 mydir=$(realpath /usr/local/lib/zfsutilities/current/bin)
 source "$mydir/bashinit"
 bashinit
@@ -332,7 +332,7 @@ lookup_storage_info_for_zvols() {
     done <<< "$zvol_list"
     [[ ${#args[@]} -gt 0 ]] || return 0
 
-    ssh root@"$storage_host" bash -s "${args[@]}" << 'SSHEOF'
+    node_ssh_bash_s root@"$storage_host" bash -s "${args[@]}" << 'SSHEOF'
 mydir=$(realpath /usr/local/lib/zfsutilities/current/bin)
 source "$mydir/bashinit"
 bashinit

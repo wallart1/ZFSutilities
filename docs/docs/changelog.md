@@ -124,6 +124,13 @@
   all-expected-absent rc-4 verdicts at `VERB` instead of `INFO`, keeping
   `INFO` for genuine counterpart disappearances. Config migration 35→36
   refreshes stored derived rows automatically on load.
+- **Dialog buttons carry plain labels.** The deprecated GTK stock button
+  constants (`Gtk.STOCK_CANCEL`, `Gtk.STOCK_CLOSE`, `Gtk.STOCK_OK` and
+  the rest) are gone from the GUI. Every dialog button sets its own
+  label, as the newer dialogs already did, so those buttons show no
+  stock icon and no mnemonic underline. The GUI survey probe reads
+  Cancel and Close buttons correctly as a result: a stock id never
+  matched its negative-label pattern.
 
 ### Fixed
 
@@ -199,12 +206,115 @@
   unmount`'s error text (`not currently mounted` stays quiet; clean unmounts
   log `VERB`), and a refused store write lock logs a `WARN` naming the lock
   holder.
+- **A volume snapshot's row tells the truth, and a failed mount leaves
+  nothing behind.** A volume snapshot row is drawn mounted by its own
+  loop device from the first load of the tree; the mount listing used to
+  decide, and it knows nothing of loop devices. Mount and Unmount on a
+  volume row or a volume-snapshot row ask the loop-device listing
+  themselves, so a row that is out of date after a detach outside the
+  page never makes the action do nothing. A mount that fails after the
+  snapshot devices were exposed restores the volume's `snapdev` setting
+  at once. The wait for the snapshot's device is bounded at ten seconds,
+  because the action runs on the GUI's main thread. The reconcile at a
+  GUI start runs under each volume's dataset lock; a volume whose lock
+  is held stays recorded.
+- **Interrupting a VM-disk or iSCSI script stops its storage-side run.**
+  The worker payloads of `attach-vm-disk`, `clone-vm`, `zfsclone-vm`,
+  `sever-vm-clone`, `move-vm-disk`, `rename-vm-disk`, `remove-vm`,
+  `repair-iscsi-luns` and `ensure-restored-vm-iscsi` ship through
+  `node_ssh_bash_s` (`lib/node-lib.sh`), the shape of a raw
+  `ssh … bash -s` here-document with a run tag. An interrupt of the
+  script stops the payload on the node. A run shipped from a subshell (a
+  command substitution, a background subshell) has a detached watcher:
+  on a hangup, bash now and then kills the subshell and the script's
+  shell both without running either exit trap. `uninstall-zfsutilities`
+  and the three bookkeeping legs of `upgrade-zfsutilities` still send
+  plain `ssh … bash -s`; none is a worker, and each is better finished
+  than stopped half-written.
+- **`zfs-migrate-dataset` keeps its copy and reports a refused unmount.**
+  A source, or a copy, that was mounted only for the file copy and will
+  not unmount is left mounted with a `WARN` carrying the unmount's own
+  error. The copy's temporary directory goes with `rmdir` after the
+  unmount, never while the copy is mounted there: `rm -rf` would have
+  deleted the copy's files through the mount.
+- **A recycled PID cannot inherit `zfscheckagainst`'s print-once
+  markers.** The markers are keyed on the caller's PID and its process
+  start time (`checkagainst_run_key`, `bin/bashinit`), so a new sweep
+  is not silenced by the markers of an earlier process that had the
+  same PID.
+- **A failed hold, release, or loop remedy names the tool's error.**
+  `zfsauditholds` reports a failed `zfs hold` or `zfs release` with the
+  command's own error, in the deletion preflight and under `--fix`.
+  `zfs-diagnose-busy` reports a refused unmount or a failed detach of a
+  loop device the same way. These steps, the leftover removal of
+  `archive-vm` and `unarchive-vm`, the manifest store close, and the
+  release step of `zfs-migrate-dataset` still run and still report when
+  no temporary file for the error text can be had.
 
 ### Removed
 
 - **Retired `spikes/` charting proof scripts.** Removed the three
   throwaway charting spike scripts now that `docs/docs/developer-guide/charting.md`
   and the realized GUI suites cover those findings.
+
+### Tests
+
+- **The function survey runs every CLI item with its drawn profile.**
+  The j22 selection list keeps an empty column's place when it is read,
+  so an item never inherits the previous item's response profile. The
+  `zfssend` recipe clears an earlier item's `nextsnap_*` file first and
+  passes a busy world's holder-named lock refusal only.
+- **`test-zfs-migrate-dataset` puts the engine's exit-trap list back at
+  every test reset.** One test's cleanup stayed armed for the rest of
+  the suite and fired at suite exit, after the mock world was gone, so
+  every run left a retained log full of false "Left … mounted" warnings.
+- **`test-deploy-version` reads the critical-script list from the
+  script.** A hand copy in the suite had drifted from `deploy-version`
+  and asserted a `WARNING:` line the script never prints. The suite runs
+  the real `validate_critical_scripts` over the list read from the
+  script.
+- **Event-driven waits and error-text checks.** The headless-wait test
+  of `test-zfshold` and the waiter-list test of `test-itf-driver` no
+  longer sleep; `test-itf-driver` also checks that waiting runs are
+  listed by arrival. `test-zfsauditholds` and `test-zfs-diagnose-busy`
+  assert that a failed command's own error reaches its warning.
+  `test-archive-engine`, `test-property-manifest-lib` and
+  `test-zfs-migrate-dataset` cover the step that finds no temporary file
+  for the error text, and `test_dataset_actions` the dialog that is
+  destroyed when showing it fails.
+- **Smaller repairs.** The realized Migrate-dialog check waits for a
+  laid-out frame before it measures, and reports its own assertion when
+  a measurement fails. The enroll suite's dialog tests stand in for the
+  lock manager, so they also pass outside the pytest harness. The
+  cron-log test pins the migration switch instead of inheriting it. The
+  page viewports and the Retention pool box are checked for a missing
+  child.
+
+### Documentation
+
+- **Exit and return, by context.** The "Exit and Return Handling"
+  section of the developer conventions agrees with the coding policies
+  again: `return` inside a function, `exit` at the top level of an
+  executed script, `bashreturn` at the top level of a dual-mode script,
+  and `bashfatal` or `die` from a sourced helper where a code is
+  impractical.
+- **Messages and modules of this release.** The message index carries
+  the rows of the run-tag messages, the audit repair failures and the
+  refused unmounts of the migrate engine, and its rows say when a
+  message carries a command's own error. The module pages describe
+  `node_ssh_bash_s`, `node_reap_remote_run`, `reconcile_volume_snapshots`
+  and `loop_mounted_key`, and the two-node guide lists the critical
+  scripts `deploy-version` validates.
+- **Mounting a volume snapshot.** The GUI guide describes the read-only
+  mount, the failed mount that restores the volume at once, the bounded
+  device wait, and rows that ask the loop-device listing. The
+  integrated-testing guide and the journeys README record how the survey
+  keeps a CLI item's drawn profile.
+- **Coverage table and glossary.** The per-suite coverage rows follow
+  the suites this release changed, and the Bash tips explain why a suite
+  that sources an engine with exit traps restores the handler list. The
+  glossary gained `critical script`, `exit trap` and `run tag`, and the
+  `print-once marker` entry describes the new key.
 
 ## 0.145.3
 

@@ -195,7 +195,7 @@ def create_backup_page(app, ctx):
     # idiom). With NATURAL the page keeps its natural height and this
     # scroller carries the overflow.
     viewport = scrolled.get_child()
-    if hasattr(viewport, "set_vscroll_policy"):
+    if viewport is not None and hasattr(viewport, "set_vscroll_policy"):
         viewport.set_vscroll_policy(Gtk.ScrollablePolicy.NATURAL)
 
     title = Gtk.Label()

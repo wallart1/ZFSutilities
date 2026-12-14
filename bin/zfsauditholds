@@ -443,19 +443,27 @@ offsite_hold_preflight() {
 # Release every queued reciprocal counterpart hold after local snapshot
 # destruction succeeds, then release all counterpart locks.
 offsite_hold_release_counterparts() {
-    local _idx _csnap _ctag _failures=0
+    local _idx _csnap _ctag _failures=0 _err_file _err
+    # zfs must run in this shell (a stand-in keeps its state there), so a
+    # refusal's text goes to a file; /dev/null stands in when none could be
+    # made.
+    _err_file=$(mktemp "${TMPDIR:-/tmp}/zfsauditholds-err.XXXXXX") || _err_file=/dev/null
     for (( _idx = 0; _idx < ${#_offsite_hold_pending_snaps[@]}; _idx++ )); do
         _csnap="${_offsite_hold_pending_snaps[$_idx]}"
         _ctag="${_offsite_hold_pending_tags[$_idx]}"
-        if zfs release "$_ctag" "$_csnap" 2>/dev/null; then
+        if zfs release "$_ctag" "$_csnap" 2>"$_err_file"; then
             log_msg "INFO: Released counterpart hold '$_ctag' on $_csnap."
         else
-            log_msg "WARN: Failed to release counterpart hold '$_ctag' on $_csnap;" \
+            _err=$(<"$_err_file")
+            _err="${_err%%$'\n'*}"
+            [[ -n "$_err" ]] && _err=" (${_err})"
+            log_msg "WARN: Failed to release counterpart hold '$_ctag' on $_csnap${_err};" \
                 "run zfsauditholds to reconcile."
             ((++_failures))
         fi
     done
     offsite_hold_cleanup_locks
+    [[ "$_err_file" == /dev/null ]] || rm -f -- "$_err_file"
     (( _failures == 0 ))
 }
 
@@ -914,7 +922,11 @@ audit_offsite_holds() {
     source_helper zfslockmanager
     zfslock_init
 
-    local _added=0 _released=0 _failed=0 _ds_to_lock _repair_lock
+    local _added=0 _released=0 _failed=0 _ds_to_lock _repair_lock _err_file _err
+    # zfs must run in this shell (a stand-in keeps its state there), so a
+    # refusal's text goes to a file; /dev/null stands in when none could be
+    # made.
+    _err_file=$(mktemp "${TMPDIR:-/tmp}/zfsauditholds-err.XXXXXX") || _err_file=/dev/null
 
     for (( _idx = 0; _idx < _n_missing; _idx++ )); do
         _sname="${_missing_snaps[$_idx]}"
@@ -927,7 +939,7 @@ audit_offsite_holds() {
             continue
         fi
         _repair_lock="${zfslock_id:-}"
-        if zfs hold "$_htag" "$_sname" 2>/dev/null; then
+        if zfs hold "$_htag" "$_sname" 2>"$_err_file"; then
             log_msg "INFO: Applied missing hold '${_htag}' on ${_sname}."
             ((++_added))
         elif zfs holds -H "$_sname" 2>/dev/null \
@@ -935,7 +947,10 @@ audit_offsite_holds() {
             log_verb "Hold '${_htag}' already present on ${_sname}."
             ((++_added))
         else
-            log_msg "WARN: Failed to apply hold '${_htag}' on ${_sname}."
+            _err=$(<"$_err_file")
+            _err="${_err%%$'\n'*}"
+            [[ -n "$_err" ]] && _err=": ${_err}"
+            log_msg "WARN: Failed to apply hold '${_htag}' on ${_sname}${_err}."
             ((++_failed))
         fi
         [[ -n "$_repair_lock" ]] && zfslock_release "$_repair_lock" 2>/dev/null || true
@@ -952,15 +967,19 @@ audit_offsite_holds() {
             continue
         fi
         _repair_lock="${zfslock_id:-}"
-        if zfs release "$_htag" "$_sname" 2>/dev/null; then
+        if zfs release "$_htag" "$_sname" 2>"$_err_file"; then
             log_msg "INFO: Released stale hold '${_htag}' on ${_sname}."
             ((++_released))
         else
-            log_msg "WARN: Failed to release stale hold '${_htag}' on ${_sname}."
+            _err=$(<"$_err_file")
+            _err="${_err%%$'\n'*}"
+            [[ -n "$_err" ]] && _err=" (${_err})"
+            log_msg "WARN: Failed to release stale hold '${_htag}' on ${_sname}${_err}."
             ((++_failed))
         fi
         [[ -n "$_repair_lock" ]] && zfslock_release "$_repair_lock" 2>/dev/null || true
     done
+    [[ "$_err_file" == /dev/null ]] || rm -f -- "$_err_file"
 
     log_msg "INFO: Offsite hold repair finished: ${_added} applied," \
         "${_released} released, ${_failed} failed."

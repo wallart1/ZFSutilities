@@ -23,7 +23,7 @@ NOT_SURVEYED = "(not surveyed)"
 
 
 def _info_dialog(app, message):
-    dialog = create_dialog("Workload Survey", app, [(Gtk.STOCK_OK, Gtk.ResponseType.OK)])
+    dialog = create_dialog("Workload Survey", app, [("OK", Gtk.ResponseType.OK)])
     label = Gtk.Label(label=message)
     label.set_line_wrap(True)
     dialog.get_content_area().pack_start(label, False, False, 0)
@@ -86,8 +86,8 @@ def open_alignment_survey(app):
         "Workload Survey",
         app,
         [
-            (Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL),
-            (Gtk.STOCK_OK, Gtk.ResponseType.OK),
+            ("Cancel", Gtk.ResponseType.CANCEL),
+            ("OK", Gtk.ResponseType.OK),
         ],
         default_response=Gtk.ResponseType.OK,
         size=(560, 220),

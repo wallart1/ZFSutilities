@@ -279,7 +279,7 @@ collect_referenced_zvols() {
             vol_parent="${vol%/*}"
             vol_base="${vol##*/}"
             [[ "$vol_parent" == */proxmox && "$vol_parent" != */*/* ]] || continue
-            vol_tail="${vol_base#vm-${vmid}-disk-}"
+            vol_tail="${vol_base#vm-"${vmid}"-disk-}"
             [[ "$vol_base" == "vm-${vmid}-disk-${vol_tail}" \
                 && "$vol_tail" =~ ^[0-9]+$ ]] || continue
             if [[ -z "${referenced_zvols[$vol]:-}" ]]; then
@@ -845,7 +845,7 @@ for zvol in $zvols; do
             log_msg "FATAL: MISSING dataset: ${archive_dataset}"
             ((++errors))
         else
-            verify_out=$(ssh root@"$storage_host" bash -s \
+            verify_out=$(node_ssh_bash_s root@"$storage_host" bash -s \
                     "$archive_dataset" "$archive_mount" "$zvol" << 'SSHEOF'
 archive_dataset="$1"
 archive_mount="$2"

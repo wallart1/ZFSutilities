@@ -351,7 +351,7 @@ and tests easy to mock.
 | `ZfsRepository.dataset_block_properties(pool)` | `recordsize`/`volblocksize` rows for every filesystem/volume under a pool (Alignment view)                                                        |
 | `get_all_properties(dataset)`            | All ZFS properties for *dataset*                                                                                                                       |
 | `set_property(dataset, prop, value)`     | Set a ZFS property; returns success/failure                                                                                                            |
-| `get_property_source(dataset, prop)`       | Return `(value, source)` of a ZFS property                                                                                                               |
+| `get_property_source(dataset, prop)`       | Return `(value, source)` of a ZFS property; an empty value stays empty (only the line end is cut)                                                    |
 | `inherit_property(dataset, prop)`          | Clear a local ZFS property so it follows its parent again; returns success/failure                                                                       |
 | `export_pool_detailed(pool)`             | Export a pool, returning `(success, stderr)` so callers can diagnose failures                                                                          |
 | `unmount_filesystem(dataset)`            | Unmount one filesystem, returning `(success, stderr)`                                                                                                  |
@@ -1985,6 +1985,7 @@ Rewrite Data, and the workload profile manager — plus Sever Clone, which runs
 | `on_datasets_rewrite_data()`     | Rewrite the selected filesystem datasets in place (`zfs rewrite -P`)                                                     |
 | `on_datasets_sever_clone()`      | Sever the selected clone dataset(s) from their origin snapshots: typed confirmation, then one `sever-vm-clone` runner step |
 | `on_datasets_manage_profiles()`  | Open the workload profile manager                                                                                        |
+| `loop_mounted_key(item)`         | Return the key a volume or volume-snapshot row has in the loop-attached map (the volume's name, or `<volume>@<snapshot>`), or `None` for any other row; the one test for a row that mounts through a loop device, used by Mount and Unmount |
 
 **Called modules / imported helpers:**
 
@@ -2884,10 +2885,10 @@ read-only snapshot device.
 | `on_datasets_rollback()`                                     | Rollback a dataset to a selected snapshot; a volume snapshot attached to a loop device is refused until it is unmounted |
 | `on_datasets_browse()`                                       | Open the selected filesystem or snapshot in the default file manager; refuses with a warning when the target is not mounted (or the snapshot's parent is not) or the mountpoint path is unreachable despite `mounted=yes` (orphaned/shadowed mount — the warning points at the Dashboard's Repair Mount Order) |
 | `on_datasets_show_big_stuff()`                               | Run `zfsshowbigstuff` on the selected pool and log the output |
-| `on_datasets_mount()`                                        | Mount selected filesystems/snapshots/volume loop devices (and volume partitions); unmounted ancestors are mounted first (root-first), skipping `canmount=off` ancestors; directly selected `canmount=off` filesystems are skipped the same way; for snapshots whose parent is unmounted, a dialog offers to mount the parent datasets root-first before the snapshots. A target, or an ancestor it would mount, that has reachable mounted children beneath it is refused — the reason names them and points at the Dashboard repair; the check runs before any lock or mount and again once the locks are held, so a child mounted while the locks were waited for is still caught. A selected volume snapshot attaches a read-only snapshot device; the live disk of a running VM is refused with an offer to mount a snapshot instead |
-| `on_datasets_unmount()`                                      | Unmount selected filesystems/snapshots/volume loop devices (and volume partitions); mounted children are unmounted first (deepest-first), with automatic recovery of unreachable mounts (remount unmounted parents for orphaned mounts; lift covering ancestors and remount them afterwards for shadowed mounts) |
+| `on_datasets_mount()`                                        | Mount selected filesystems/snapshots/volume loop devices (and volume partitions); unmounted ancestors are mounted first (root-first), skipping `canmount=off` ancestors; directly selected `canmount=off` filesystems are skipped the same way; for snapshots whose parent is unmounted, a dialog offers to mount the parent datasets root-first before the snapshots. A target, or an ancestor it would mount, that has reachable mounted children beneath it is refused — the reason names them and points at the Dashboard repair; the check runs before any lock or mount and again once the locks are held, so a child mounted while the locks were waited for is still caught. A selected volume snapshot attaches a read-only snapshot device; the live disk of a running VM is refused with an offer to mount a snapshot instead; on a volume or a volume-snapshot row the action asks the loop-device listing itself and ignores a stale mounted flag |
+| `on_datasets_unmount()`                                      | Unmount selected filesystems/snapshots/volume loop devices (and volume partitions); mounted children are unmounted first (deepest-first), with automatic recovery of unreachable mounts (remount unmounted parents for orphaned mounts; lift covering ancestors and remount them afterwards for shadowed mounts); on a volume or a volume-snapshot row the action asks the loop-device listing itself and ignores a stale mounted flag |
 | `run_mount_repair(app, scope=None)`                          | Plan a mount-order repair, confirm it with the operator, and execute it with verification; tri-state return (`None` clean, `False` cancelled/failed, `True` success). Called by the Dashboard's **Repair Mount Order** action (whole-system scope) |
-| `_mount_one_volume_snapshot(item, repo, app)`                  | Expose a volume's snapshot devices, then attach one of its snapshots to a read-only loop device |
+| `_mount_one_volume_snapshot(item, repo, app)`                  | Expose a volume's snapshot devices, then attach one of its snapshots to a read-only loop device; a mount that fails after the exposure restores the volume's own `snapdev` setting at once, and the wait for the snapshot's device is bounded at ten seconds |
 | `_refuse_live_disk(app, dataset, vmid)`                        | Refuse the live disk of a running VM and offer its newest snapshot instead |
 | `_detach_loop_device(name, device, repo, app)`                 | Unmount every mounted partition of a loop device, then detach it (volume or volume snapshot) |
 
@@ -2896,7 +2897,7 @@ read-only snapshot device.
 | Module             | Purpose in this module                  |
 | ------------------ | --------------------------------------- |
 | `gui_helpers`      | Dialogs, busy-process diagnosis         |
-| `datasets_page`    | Refresh tree and button sensitivity     |
+| `datasets_page`    | Refresh tree and button sensitivity; `loop_mounted_key` decides whether a row is mounted through a loop device |
 | `command_builders` | `BashStep` for destructive operations   |
 | `zfs_lock_manager` | Pre-flight lock checks and direct locks |
 | `mount_diagnostics` | Read-only mount options, kernel-message explanations |
@@ -2956,7 +2957,7 @@ function returns a one-line reason instead of raising.
 | `snapshot_devices_attached(repo, volume)`   | Return `True` while a loop device is attached to a snapshot of the volume — matched by device id — or when that cannot be read (`None` or error); returns `False` if the volume no longer exists |
 | `expose_volume_snapshots(repo, volume, state_path=None)` | Record the volume's `snapdev` setting, then set it to `visible`; a volume that is already visible is left alone and not recorded |
 | `release_volume_snapshots(repo, volume, state_path=None)` | Restore the recorded setting when no snapshot of the volume is attached; drops stale records for destroyed or already-hidden volumes; a failed restore keeps the record |
-| `reconcile_volume_snapshots(repo, state_path=None)` | Release every recorded volume with no snapshot attached — the GUI-crash path, run once per GUI start |
+| `reconcile_volume_snapshots(repo, state_path=None, lock=None)` | Release every recorded volume that has no snapshot attached — the GUI-crash path, run once per GUI start; `lock(volume)` is entered around each release, and a volume whose lock cannot be had stays recorded; returns `(volume, reason)` pairs |
 
 **Called modules / imported helpers:**
 

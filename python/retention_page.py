@@ -210,7 +210,7 @@ def create_retention_page(app, ctx):
     # tiny minimums, and the default MINIMUM policy would crush them at
     # short window heights (dashboard-page idiom).
     viewport = scrolled.get_child()
-    if hasattr(viewport, "set_vscroll_policy"):
+    if viewport is not None and hasattr(viewport, "set_vscroll_policy"):
         viewport.set_vscroll_policy(Gtk.ScrollablePolicy.NATURAL)
 
     # ── Header ──────────────────────────

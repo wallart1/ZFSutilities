@@ -3368,7 +3368,13 @@ directory. When the last attached snapshot of the volume detaches, **Unmount**
 restores the recorded setting and the snapshot devices disappear. A GUI that
 closes with a snapshot attached leaves the property set. The first tree
 refresh of the next GUI start restores every recorded volume that has no
-snapshot attached.
+snapshot attached, each under its dataset lock. A volume whose lock is held
+by a running operation stays recorded for the next start.
+
+A mount that fails after the property was set restores the recorded setting
+at once: the snapshot's device did not appear within ten seconds, or the
+attach was refused. A failed mount therefore leaves nothing for the next GUI
+start to clean up.
 
 A live disk changes while it is read, so its filesystems may refuse to mount
 or read inconsistently. **Mount** therefore never attaches the live disk of a
@@ -3386,7 +3392,11 @@ no ZFS `mounted` property of their own), and attaching via **Mount** clears
 the tint — detaching via **Unmount** restores it. A volume snapshot row
 follows its own loop device the same way. The row's state and the
 Mount/Unmount buttons always agree, since both ask the same loop-device
-listing.
+listing. That holds from the first draw of the page: a snapshot that is
+already attached when the GUI starts is drawn mounted. **Mount** and
+**Unmount** ask that listing again before they act, so a row that has gone
+out of date — a loop device detached outside the page — never makes the
+action do nothing.
 
 Once attached, the volume's entry in the Datasets tree lists what the loop
 device contains. A mounted volume snapshot lists its partitions under its own

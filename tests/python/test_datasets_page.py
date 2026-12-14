@@ -1,7 +1,9 @@
 """Tests for datasets_page.py — Datasets tab UI."""
 
 import os
+import shutil
 import sys
+import tempfile
 import unittest
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -13,6 +15,7 @@ PYTHON_SRC = os.path.join(REPO_ROOT, "python")
 if PYTHON_SRC not in sys.path:
     sys.path.insert(0, PYTHON_SRC)
 
+import zvol_snapshot_devices as zsd
 from test_support import import_gui_fresh, mock_gtk
 
 # gui_helpers may already be bound to the real gi by an earlier suite in
@@ -24,6 +27,8 @@ for _module in ("gui_helpers", "datasets_page"):
     sys.modules.pop(_module, None)
 with mock_gtk():
     dp = import_gui_fresh("datasets_page")
+
+_DEFAULT_RECORD = {"value": "hidden", "source": "default"}
 
 
 class _FakePoolRow:
@@ -1677,63 +1682,113 @@ class TestReleaseStaleSnapshotDevices(unittest.TestCase):
         self.addCleanup(setattr, dp, "_snapshot_devices_released", self._original)
         dp._snapshot_devices_released = False
 
-    def _release(self, exposures, hide=None, lock_error=None):
-        """Release twice; *hide* maps a volume to the reason its release returns."""
+    def _release(self, volumes=(), reasons=None):
+        """Release twice; the module's reconcile stands in for the record.
+
+        It walks *volumes* through the lock the page hands over and reports
+        *reasons* (volume to reason).
+        """
         app = MagicMock()
+        reasons = reasons or {}
+
+        def _reconcile(repo, lock=None):
+            for volume in volumes:
+                try:
+                    with lock(volume):
+                        pass
+                except RuntimeError:
+                    pass
+            return list(reasons.items())
+
         with (
-            patch.object(dp, "load_exposures", return_value=exposures) as mock_load,
-            patch.object(dp, "release_volume_snapshots") as mock_hide,
+            patch.object(dp, "reconcile_volume_snapshots", side_effect=_reconcile) as mock_run,
             patch.object(dp, "zlm") as mock_zlm,
             patch.object(dp, "log_msg") as mock_log,
         ):
-            mock_hide.side_effect = lambda _repo, volume: (hide or {}).get(volume)
-            if lock_error is not None:
-                mock_zlm.lock.side_effect = lock_error
             dp._release_stale_snapshot_devices(app)
             dp._release_stale_snapshot_devices(app)
-        return SimpleNamespace(
-            app=app,
-            load=mock_load,
-            hide=mock_hide,
-            lock=mock_zlm.lock,
-            log=mock_log,
-        )
+        return SimpleNamespace(app=app, run=mock_run, lock=mock_zlm.lock, log=mock_log)
 
-    def test_no_record_reads_no_locks_and_logs_nothing(self):
-        run = self._release({})
-        run.load.assert_called_once_with()
+    def test_runs_once_per_gui_start_with_the_page_repository(self):
+        run = self._release()
+
+        run.run.assert_called_once()
+        self.assertIs(run.run.call_args.args[0], run.app.ctx.zfs_repository)
+        self.assertEqual(list(run.run.call_args.kwargs), ["lock"])
         run.lock.assert_not_called()
         run.log.assert_not_called()
 
-    def test_releases_each_recorded_volume_once_under_its_lock(self):
-        run = self._release({"tank/vm-100-disk-0": {"value": "hidden", "source": "default"}})
+    def test_hands_over_the_lock_managers_lock_for_each_volume(self):
+        run = self._release(volumes=["tank/vm-100-disk-0"])
+
         run.lock.assert_called_once_with(
             "tank/vm-100-disk-0", "w", "hide snapshot devices tank/vm-100-disk-0"
         )
-        run.hide.assert_called_once_with(run.app.ctx.zfs_repository, "tank/vm-100-disk-0")
         run.log.assert_not_called()
 
-    def test_a_failed_release_is_logged_and_the_rest_still_release(self):
+    def test_each_reason_is_logged_for_its_volume(self):
         run = self._release(
-            {"tank/a": {"value": "hidden", "source": "default"}, "tank/b": {}},
-            hide={"tank/a": "could not restore snapdev on tank/a"},
+            volumes=["tank/a", "tank/b"],
+            reasons={"tank/a": "could not restore snapdev on tank/a"},
         )
+
+        run.lock.assert_any_call("tank/b", "w", "hide snapshot devices tank/b")
         run.log.assert_called_once_with(
             "WARN: Could not hide the snapshot devices of tank/a: "
             "could not restore snapdev on tank/a"
         )
-        run.hide.assert_any_call(run.app.ctx.zfs_repository, "tank/b")
 
-    def test_a_lock_conflict_is_logged_by_holder_reason(self):
-        run = self._release(
+    def _release_for_real(self, exposures, lock_error=None):
+        """Run the page function over the module's real reconcile."""
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        state_path = os.path.join(tmp, "snapshot-devices.json")
+        zsd.save_exposures(exposures, state_path)
+        app = MagicMock()
+        repo = app.ctx.zfs_repository
+        repo.get_property_source.return_value = ("visible", "local")
+        repo.loop_attached_backing_ids.return_value = set()
+        with (
+            patch.object(zsd, "get_snapshot_device_exposure_path", return_value=state_path),
+            patch.object(dp, "zlm") as mock_zlm,
+            patch.object(dp, "log_msg") as mock_log,
+        ):
+            if lock_error is not None:
+                mock_zlm.lock.side_effect = lock_error
+            dp._release_stale_snapshot_devices(app)
+        return SimpleNamespace(repo=repo, lock=mock_zlm.lock, log=mock_log, state_path=state_path)
+
+    def test_releases_every_recorded_volume_through_the_release_path(self):
+        # Each recorded volume goes through the module's own release, which
+        # puts the volume's recorded setting back — inherited for one, local
+        # for the other — and drops both records.
+        run = self._release_for_real(
+            {
+                "tank/a": {"value": "hidden", "source": "default"},
+                "tank/b": {"value": "hidden", "source": "local"},
+            }
+        )
+
+        run.repo.inherit_property.assert_called_once_with("tank/a", "snapdev")
+        run.repo.set_property.assert_called_once_with("tank/b", "snapdev", "hidden")
+        run.lock.assert_any_call("tank/a", "w", "hide snapshot devices tank/a")
+        run.lock.assert_any_call("tank/b", "w", "hide snapshot devices tank/b")
+        run.log.assert_not_called()
+        self.assertEqual(zsd.load_exposures(run.state_path), {})
+
+    def test_a_lock_conflict_is_logged_by_holder_reason_and_keeps_the_record(self):
+        run = self._release_for_real(
             {"tank/a": {"value": "hidden", "source": "default"}},
             lock_error=RuntimeError("held by a backup"),
         )
-        run.hide.assert_not_called()
+
+        run.repo.set_property.assert_not_called()
+        run.repo.inherit_property.assert_not_called()
         run.log.assert_called_once_with(
             "WARN: Could not hide the snapshot devices of tank/a: "
             "could not lock tank/a (held by a backup)"
         )
+        self.assertEqual(zsd.load_exposures(run.state_path), {"tank/a": _DEFAULT_RECORD})
 
 
 class TestProfileActions(unittest.TestCase):

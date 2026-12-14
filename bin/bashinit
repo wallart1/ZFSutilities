@@ -434,7 +434,7 @@ function _run_exit_traps {
 
 # --- checkagainst print-once markers --------------------------------------
 # bin/zfscheckagainst logs some notes once per run and remembers that in a
-# marker file keyed on the caller's $PPID, under
+# marker file keyed on the caller's process (PID and start time), under
 # ZFSUTILITIES_CHECKAGAINST_MARKER_DIR (lib/paths.sh). Every script that runs
 # checkagainst registers the sweeper as its exit cleanup:
 #     append_exit_trap 'checkagainst_sweep_print_once_markers'
@@ -446,16 +446,48 @@ CHECKAGAINST_PRINT_ONCE_MARKERS=(
     caallabsentprinted
 )
 
+# Print the start time of process $1: field 22 of its stat line, in clock
+# ticks since boot.  Nothing is printed (rc 1) when the process is gone or
+# its stat line cannot be read.  Field 2 (comm) may hold spaces and
+# parentheses, so the fields are counted from the end of that field: what
+# follows the last ")" is the state, then 19 plain fields, and the start
+# time is the 20th of them (index 19).
+function proc_start_ticks {
+    local _stat="" _rest="" _start
+    local -a _fields=()
+    # stderr is redirected first: a missing stat line then fails in silence.
+    IFS= read -r _stat 2>/dev/null < "/proc/$1/stat" || return 1
+    _rest="${_stat##*) }"
+    read -r -a _fields <<< "$_rest"
+    _start="${_fields[19]:-}"
+    [[ "$_start" =~ ^[0-9]+$ ]] || return 1
+    printf '%s\n' "$_start"
+}
+
+# Print the key of the print-once markers of the run that process $1 is:
+# "<pid>.<start time>" (proc_start_ticks).  The start time is what a
+# recycled PID cannot carry over: a marker a missed sweep left behind
+# belonged to an earlier process with the same number, and on the PID alone
+# a later run that inherits that number would find it and report its first
+# pass as a repeat.  Prints nothing (rc 1) when the start time cannot be
+# read: the caller then keeps no marker and reports every pass.
+function checkagainst_run_key {
+    local _ticks
+    _ticks=$(proc_start_ticks "$1") || return 1
+    printf '%s.%s\n' "$1" "$_ticks"
+}
+
 # Remove every print-once marker of this run. checkagainst keys a marker on
 # its own $PPID — the parent of this process when it runs in this shell or in
 # a subshell of it ($$ and $PPID do not change in a subshell), or this process
 # itself when it runs in a child process. Remove both keys.
 function checkagainst_sweep_print_once_markers {
-    local _name _pid
+    local _name _pid _key
     [[ -n "${ZFSUTILITIES_CHECKAGAINST_MARKER_DIR:-}" ]] || return 0
-    for _name in "${CHECKAGAINST_PRINT_ONCE_MARKERS[@]}"; do
-        for _pid in "$PPID" "$$"; do
-            rm -f "${ZFSUTILITIES_CHECKAGAINST_MARKER_DIR}/${_name}.${_pid}"
+    for _pid in "$PPID" "$$"; do
+        _key=$(checkagainst_run_key "$_pid") || continue
+        for _name in "${CHECKAGAINST_PRINT_ONCE_MARKERS[@]}"; do
+            rm -f "${ZFSUTILITIES_CHECKAGAINST_MARKER_DIR}/${_name}.${_key}"
         done
     done
 }

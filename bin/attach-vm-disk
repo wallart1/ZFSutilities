@@ -175,7 +175,7 @@ if is_two_node; then
     log_msg "INFO: Ensuring iSCSI infrastructure on $storage_host..."
 
     # Check/create backstore and LUN on storage host
-    lun_result=$(ssh -o ConnectTimeout=10 root@"$storage_host" bash -s \
+    lun_result=$(node_ssh_bash_s -o ConnectTimeout=10 root@"$storage_host" bash -s \
         "$zvol" "$zvol_dev" "$backstore_name" "$target" 2>&1 << 'SSHEOF'
 mydir=$(realpath /usr/local/lib/zfsutilities/current/bin)
 source "$mydir/bashinit"

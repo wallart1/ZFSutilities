@@ -566,6 +566,10 @@ node_reap_remote_run() {
     timeout $((grace + 30)) ssh -o BatchMode=yes -o ConnectTimeout=10 \
         root@"$host" bash -s -- "$run_id" "$grace" << 'REAP'
 id="$1"; grace="$2"; pids=""; alive=""
+# Grep pattern (a whole line, with grep -x): ZFSU_RUN_ID=<run id>
+# Purpose: Find every process of the run by its tag alone. `tr` splits the
+#          process's environment on NULs, so the tag is one line of it.
+# Example: "ZFSU_RUN_ID=3f2a9c1e-7b4d-4e8a-9c21-5d6f7a8b9c0d"
 for d in /proc/[0-9]*; do
     p="${d#/proc/}"
     [[ "$p" == "$$" ]] && continue
@@ -582,53 +586,222 @@ kill -TERM $pids 2>/dev/null
 for ((n = 0; n < grace * 10; n++)); do
     alive=""
     for p in $pids; do
-        if [[ -d "/proc/$p" ]] && ! grep -q '^State:[[:space:]]*[ZX]' "/proc/$p/status" 2>/dev/null; then
+        # Regex: ^State:[[:space:]]*[ZX]
+        # Purpose: Recognize a process that is already dead: Z is a zombie
+        #          (dead, waiting to be reaped) and X is dead.
+        # Example: "State:  Z (zombie)" in /proc/<pid>/status
+        if [[ -d "/proc/$p" ]] \
+            && ! grep -q '^State:[[:space:]]*[ZX]' "/proc/$p/status" 2>/dev/null; then
             alive="$alive $p"
         fi
     done
     [[ -z "$alive" ]] && break
     sleep 0.1
 done
-# shellcheck disable=SC2086
+# shellcheck disable=SC2086  # word splitting of the pid list is intended
 [[ -n "$alive" ]] && kill -KILL $alive 2>/dev/null
 set -- $pids
 echo "$#"
 REAP
 }
 
-# EXIT-trap handler for a shipped run: when this shell dies (Ctrl-C, TERM,
-# HUP) while run <run_id> is still marked active, stop the run on <host>.
-# A normally finished run clears the mark, which makes this a no-op.
+# Exit cleanup of a run this shell shipped (see _node_ssh_payload): when
+# this shell dies while run <run_id> is still marked active, stop the run
+# on <host>. A run seen back clears the mark, which makes this a no-op.
 _node_reap_if_active() {
-    local host="$1" run_id="$2" stopped
+    local host="$1" run_id="$2"
     [[ "${_node_remote_run_active:-}" == "$run_id" ]] || return 0
     _node_remote_run_active=""
-    if stopped=$(node_reap_remote_run "$host" "$run_id" 2>/dev/null); then
-        log_msg "WARN: Interrupted: stopped ${stopped} leftover process(es) on ${host}"
-    else
+    _node_reap_run "$host" "$run_id"
+}
+
+# Stop run <run_id> on <host> and say what became of it.
+_node_reap_run() {
+    local host="$1" run_id="$2" stopped
+    if ! stopped=$(node_reap_remote_run "$host" "$run_id" 2>/dev/null); then
         log_msg "WARN: Could not stop the interrupted run on ${host}"
         log_msg "WARN:   Check ${host} for leftover dd and zfs processes"
+    elif [[ "$stopped" -gt 0 ]]; then
+        log_msg "WARN: Interrupted: stopped ${stopped} leftover process(es) on ${host}"
+    else
+        log_verb "Nothing of the interrupted run was left running on ${host}."
     fi
 }
 
+# Detached watcher of a run shipped from a subshell — a command
+# substitution's, or a background subshell's. That subshell's exit cleanup
+# is not to be relied on: on a hangup, bash now and then kills the subshell
+# and the script's shell both without running either exit trap (measured
+# 2026-12-14 on bash 5.2.21: five of twenty plain-bash runs, no project code
+# involved), and then nothing is left that knows the run is out. The watcher
+# stands outside the script for that: in a session of its own, so no signal
+# to the script's group reaches it, waiting on a pipe whose write end the
+# shipping subshell holds. It wakes when that subshell is gone — however it
+# went — and stops the run, unless the subshell had seen the run back and
+# removed its record first. Its output is not the command's: stdout is
+# dropped, and what it has to say goes to the script's stderr and the
+# session log. Returns 1, and starts nothing, where ssh is a shell function
+# of this shell (a test's stand-in, which a separate process could not
+# reach) or where the library's own directory cannot be found.
+# Usage: _node_watch_run <record file> <host> <run_id>
+#   (leaves the pipe's write end open on _node_watch_fd for the caller)
+_node_watch_run() {
+    local record="$1" host="$2" run_id="$3" lib="${BASH_SOURCE[0]}"
+    [[ "$lib" == */* && "$(type -t ssh)" != "function" ]] || return 1
+    exec {_node_watch_fd}> >(
+        setsid bash -c '
+            record="$1"; host="$2"; run_id="$3"
+            # Thirty days at the most: a payload may legitimately run for
+            # days, but no wait is open-ended.
+            timeout 2592000 cat > /dev/null
+            [[ -f "$record" ]] || exit 0
+            rm -f -- "$record"
+            source "$4/../bin/bashinit"
+            source "$4/node-lib.sh"
+            _node_reap_run "$host" "$run_id"
+        ' _ "$record" "$host" "$run_id" "${lib%/*}" > /dev/null
+    )
+}
+
+# True when $1 is a NAME=value word: an environment assignment for the
+# remote command, not a host or a payload argument.
+# Regex: ^[A-Za-z_][A-Za-z0-9_]*$
+# Purpose: Accept only a shell variable name in front of the `=`, so a word
+#          that merely carries one (`vm-disk-1=x`, `=x`) is not taken for
+#          an assignment.
+# Example: "ZFSUTILITIES_LOG_INHERIT=" and "FOO=bar baz" match (the value may
+#          be empty and may hold spaces); "two", "vm-100-disk-1" and "1a=x"
+#          do not.
+_node_is_assignment() {
+    local name="${1%%=*}"
+    [[ "$1" == *=* && "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]
+}
+
 # Ship the payload file over `ssh bash -s` to <host>, tagged so an
-# interrupt can stop it there (see node_reap_remote_run). Positional
-# arguments after the file become the payload's "$@"; transfer_rate_limit
-# is forwarded. Returns the payload's exit status.
-# Usage: _node_ssh_payload <host> <payload_file> <args...>
+# interrupt can stop it there (see node_reap_remote_run). Leading -o words
+# are passed to ssh as its options, and NAME=value words after them become
+# environment assignments in front of the remote command (each value
+# quoted for the remote shell). Positional arguments after the file
+# become the payload's "$@"; transfer_rate_limit is forwarded. Returns the
+# payload's exit status.
+#
+# What stops the run when its ssh does not come back depends on who ships
+# it. From the script's own shell, the mark and the exit cleanup above: bash
+# runs that shell's exit trap for every interrupt of the script. From a
+# subshell, the detached watcher: that subshell's exit trap is not run on
+# every interrupt, so the run is recorded in a file and the watcher, not
+# the subshell, is what acts. Where no watcher can stand, the subshell is
+# treated like the script's shell. A run is seen back when its ssh returns
+# with the payload's own status, or 255 for a failure of the transport; a
+# client killed here (128 + the signal) leaves its payload running on the
+# node, and the run is stopped at once.
+# Usage: _node_ssh_payload [-o option]... [NAME=value]... <host> <payload_file> <args...>
 _node_ssh_payload() {
-    local host="$1" _nsp_file="$2" run_id rc=0
+    local host _nsp_file run_id rc=0 record="" candidate=""
+    local -a ssh_opts=() remote_env=()
+    while [[ "${1:-}" == "-o" ]]; do
+        ssh_opts+=(-o "$2")
+        shift 2
+    done
+    while _node_is_assignment "${1:-}"; do
+        remote_env+=("${1%%=*}=$(printf '%q' "${1#*=}")")
+        shift
+    done
+    host="$1"
+    _nsp_file="$2"
     shift 2
     run_id=$(cat /proc/sys/kernel/random/uuid 2>/dev/null) \
         || run_id="$$-${RANDOM}-${SECONDS}"
-    _node_remote_run_active="$run_id"
-    if declare -f append_exit_trap >/dev/null 2>&1; then
-        append_exit_trap "_node_reap_if_active '$host' '$run_id'"
+    if [[ "$BASHPID" != "$$" ]]; then
+        # Where no watcher can stand, no record stays behind either: the
+        # mark below serves alone.
+        candidate=$(mktemp "${TMPDIR:-/tmp}/zfsu-run.XXXXXX") \
+            && printf '%s\n' "$host" > "$candidate" \
+            && _node_watch_run "$candidate" "$host" "$run_id" && record="$candidate" \
+            || { [[ -n "$candidate" ]] && rm -f -- "$candidate"; candidate=""; }
     fi
-    ssh root@"$host" \
-        "ZFSU_RUN_ID='${run_id}' transfer_rate_limit='${transfer_rate_limit:-}' bash -s" "$@" \
-        < "$_nsp_file" || rc=$?
+    if [[ -z "$record" ]]; then
+        if declare -f append_exit_trap >/dev/null 2>&1; then
+            append_exit_trap "_node_reap_if_active '$host' '$run_id'"
+            _node_remote_run_active="$run_id"
+        fi
+    fi
+    # ssh runs with the watcher's pipe closed: whatever ssh starts (a
+    # connection that outlives it, a stand-in's payload) must not hold the
+    # write end open and keep the watcher waiting.
+    # The remote command is one word: ssh joins its arguments with spaces
+    # for the remote shell, and a stand-in reads them as they arrive here.
+    local -a remote_words=("ZFSU_RUN_ID='${run_id}'"
+        "transfer_rate_limit='${transfer_rate_limit:-}'" "bash" "-s")
+    if (( ${#remote_env[@]} > 0 )); then
+        remote_words=("${remote_env[@]}" "${remote_words[@]}")
+    fi
+    local remote_cmd="${remote_words[*]}"
+    local -a ssh_cmd=()
+    if (( ${#ssh_opts[@]} > 0 )); then
+        ssh_cmd=("${ssh_opts[@]}")
+    fi
+    ssh_cmd+=(root@"$host" "$remote_cmd")
+    ssh_cmd+=("$@")
+    if [[ -n "$record" ]]; then
+        ( exec {_node_watch_fd}>&-; exec ssh "${ssh_cmd[@]}" ) < "$_nsp_file" || rc=$?
+        rm -f -- "$record"
+        exec {_node_watch_fd}>&-
+    else
+        ssh "${ssh_cmd[@]}" < "$_nsp_file" || rc=$?
+    fi
+    if (( rc > 128 && rc != 255 )); then
+        # The client was killed here, and a killed client leaves its payload
+        # running on the node: stop the run now. The exit cleanup and the
+        # watcher remain the backstop for a shipping shell that dies before
+        # it gets this far.
+        _node_reap_run "$host" "$run_id"
+    fi
     _node_remote_run_active=""
+    return "$rc"
+}
+
+# `ssh root@<host> bash -s` with the payload on standard input — the shape
+# of a raw ssh here-document — shipped so an interrupt stops it on <host>
+# (see _node_ssh_payload): the payload is spooled to a file first. A raw
+# ssh here-document carries no run tag, and a killed local ssh client
+# leaves its remote payload running. Leading -o words go to ssh. An `env`
+# word and the NAME=value words after it become environment assignments in
+# front of the remote command, as `ssh host env NAME=value bash -s` would
+# have made them. What follows `bash -s` is the payload's "$@" (a leading
+# `--` is passed on). Returns the payload's exit status, or 8 for a command
+# line that is not this shape.
+# Usage: node_ssh_bash_s [-o option]... root@<host> [env NAME=value...] bash -s [--] [args...]
+#        << 'EOF'
+node_ssh_bash_s() {
+    local dest payload rc=0
+    local -a ssh_opts=() remote_env=()
+    while [[ "${1:-}" == "-o" ]]; do
+        ssh_opts+=(-o "$2")
+        shift 2
+    done
+    dest="${1:-}"
+    shift ${1:+1}
+    [[ "${1:-}" == "env" ]] && shift
+    while _node_is_assignment "${1:-}"; do
+        remote_env+=("$1")
+        shift
+    done
+    if [[ "$dest" != root@* || "${1:-}" != "bash" || "${2:-}" != "-s" ]]; then
+        log_msg "FATAL: node_ssh_bash_s expects 'root@<host> [env NAME=value...] bash -s'" \
+            "and then the payload's arguments (got: $dest $*)."
+        return 8
+    fi
+    shift 2
+    payload=$(mktemp "${TMPDIR:-/tmp}/zfsu-payload.XXXXXX")
+    if declare -f append_exit_trap >/dev/null 2>&1; then
+        append_exit_trap "rm -f '$payload'"
+    fi
+    cat > "$payload"
+    # shellcheck disable=SC2086  # the options and assignments are separate words
+    _node_ssh_payload ${ssh_opts[@]+"${ssh_opts[@]}"} ${remote_env[@]+"${remote_env[@]}"} \
+        "${dest#root@}" "$payload" "$@" || rc=$?
+    rm -f -- "$payload"
     return "$rc"
 }
 

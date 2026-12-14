@@ -541,28 +541,39 @@ _busy_detach_all() {
 # them. The volume's snapshot devices stay exposed until the Datasets page
 # releases them at its next start.
 _busy_detach_loops() {
-    local entry loop_dev part ok=true loop_ok
+    local entry loop_dev part ok=true loop_ok err_file err
+    # A refusal's text goes to a file, not a command substitution: umount and
+    # losetup must run in this shell (the suites stand in for them as
+    # functions). Without a file (/dev/null stands in) they run all the same.
+    err_file=$(mktemp "${TMPDIR:-/tmp}/zfs-diagnose-busy-err.XXXXXX") || err_file=/dev/null
     for entry in "${busy_loop_devs[@]}"; do
         loop_dev="${entry%%|*}"
         loop_ok=true
         while IFS= read -r part; do
             [[ -n "$part" ]] || continue
-            if umount "$part" 2>/dev/null; then
+            if umount "$part" 2>"$err_file"; then
                 log_msg "INFO: ✓ Unmounted ${part}"
             else
-                log_msg "WARN: Could not unmount ${part}"
+                err=$(<"$err_file")
+                err="${err%%$'\n'*}"
+                [[ -n "$err" ]] && err=": ${err}"
+                log_msg "WARN: Could not unmount ${part}${err}"
                 loop_ok=false
                 ok=false
             fi
         done < <(busy_loop_mounts "$loop_dev")
         [[ "$loop_ok" == true ]] || continue
-        if losetup -d "$loop_dev" 2>/dev/null; then
+        if losetup -d "$loop_dev" 2>"$err_file"; then
             log_msg "INFO: ✓ Detached ${loop_dev}"
         else
-            log_msg "WARN: Could not detach ${loop_dev}"
+            err=$(<"$err_file")
+            err="${err%%$'\n'*}"
+            [[ -n "$err" ]] && err=": ${err}"
+            log_msg "WARN: Could not detach ${loop_dev}${err}"
             ok=false
         fi
     done
+    [[ "$err_file" == /dev/null ]] || rm -f -- "$err_file"
     [[ "$ok" == true ]]
 }
 

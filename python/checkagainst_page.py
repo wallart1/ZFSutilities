@@ -114,7 +114,7 @@ def create_checkagainst_page(app):
     # tiny minimums, and the default MINIMUM policy would crush them at
     # short window heights (dashboard-page idiom).
     viewport = scrolled.get_child()
-    if hasattr(viewport, "set_vscroll_policy"):
+    if viewport is not None and hasattr(viewport, "set_vscroll_policy"):
         viewport.set_vscroll_policy(Gtk.ScrollablePolicy.NATURAL)
 
     # Header
@@ -622,8 +622,8 @@ def _show_add_pair_assistant(app):
         modal=True,
         destroy_with_parent=True,
     )
-    dlg.add_button(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL)
-    dlg.add_button(Gtk.STOCK_OK, Gtk.ResponseType.OK)
+    dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+    dlg.add_button("OK", Gtk.ResponseType.OK)
     dlg.set_default_response(Gtk.ResponseType.OK)
 
     content = dlg.get_content_area()

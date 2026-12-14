@@ -211,7 +211,7 @@ def show_manage_pool_profiles_dialog(app):
         "Manage Pool Profiles",
         app,
         [
-            (Gtk.STOCK_CLOSE, Gtk.ResponseType.CLOSE),
+            ("Close", Gtk.ResponseType.CLOSE),
         ],
         default_response=Gtk.ResponseType.CLOSE,
         size=(700, 500),
@@ -421,8 +421,8 @@ def show_pool_profile_editor_dialog(app, name=None):
         "Edit Pool Profile" if is_edit else "Add Pool Profile",
         app,
         [
-            (Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL),
-            (Gtk.STOCK_OK, Gtk.ResponseType.OK),
+            ("Cancel", Gtk.ResponseType.CANCEL),
+            ("OK", Gtk.ResponseType.OK),
         ],
         default_response=Gtk.ResponseType.OK,
         size=(520, 640),

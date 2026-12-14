@@ -196,20 +196,22 @@ EOF
                 return 0
             fi
 
+            # A payload shipped through node_ssh_bash_s arrives with the run
+            # tag and `bash -s` as one word, after the ssh options.
             local has_bash=0 has_s=0 arg
             for arg in "$@"; do
-                [[ "$arg" == "bash" ]] && has_bash=1
-                [[ "$arg" == "-s" ]] && has_s=1
+                [[ "$arg" == "bash" || "$arg" == *" bash -s" ]] && has_bash=1
+                [[ "$arg" == "-s" || "$arg" == *" bash -s" ]] && has_s=1
             done
 
             if [[ $has_bash -eq 1 && $has_s -eq 1 ]]; then
-                # Collect the arguments that follow "-s".
+                # Collect the arguments that follow the `bash -s` word.
                 local -a sargs=()
                 local seen_s=0
                 for arg in "$@"; do
                     if [[ $seen_s -eq 1 ]]; then
                         sargs+=("$arg")
-                    elif [[ "$arg" == "-s" ]]; then
+                    elif [[ "$arg" == "-s" || "$arg" == *" bash -s" ]]; then
                         seen_s=1
                     fi
                 done

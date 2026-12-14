@@ -452,7 +452,7 @@ run_storage_move() {
 
     log_msg "INFO: Performing storage-node move on ${storage_host}..."
     local result
-    result=$(ssh -o ConnectTimeout=10 root@"$storage_host" bash -s \
+    result=$(node_ssh_bash_s -o ConnectTimeout=10 root@"$storage_host" bash -s \
         "$srczvol" "$dstzvol" "$srcbackstore" "$dstbackstore" "$target" "$srclun" "$encrypted" \
         <<< "$(storage_move_script)" 2>&1) || {
             log_msg "FATAL: Storage-node move failed"
@@ -529,7 +529,7 @@ rollback() {
     else
         if is_two_node; then
             # Storage rollback.
-            ssh -o ConnectTimeout=10 root@"$storage_host" bash -s \
+            node_ssh_bash_s -o ConnectTimeout=10 root@"$storage_host" bash -s \
                 "$srczvol" "$dstzvol" \
                 "$srcbackstore" "$dstbackstore" \
                 "$target" "$srclun" "$encrypted" \
@@ -893,7 +893,7 @@ if is_two_node; then
         exit 1
     }
 
-    storage_info=$(ssh -o ConnectTimeout=10 root@"$storage_host" \
+    storage_info=$(node_ssh_bash_s -o ConnectTimeout=10 root@"$storage_host" \
         bash -s "$target" "$srclun" "$pool" << 'SSHEOF'
 mydir=$(realpath /usr/local/lib/zfsutilities/current/bin)
 source "$mydir/bashinit"

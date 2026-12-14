@@ -2022,7 +2022,9 @@ class TestMount(unittest.TestCase):
             "tank/vm-100-disk-0", "w", "loop-mount tank/vm-100-disk-0@snap1"
         )
         mock_expose.assert_called_once_with(repo, "tank/vm-100-disk-0")
-        repo.wait_for_device.assert_called_once_with("/dev/zvol/tank/vm-100-disk-0@snap1")
+        repo.wait_for_device.assert_called_once_with(
+            "/dev/zvol/tank/vm-100-disk-0@snap1", 10.0, 0.1
+        )
         repo.loop_attach.assert_called_once_with("/dev/zvol/tank/vm-100-disk-0@snap1")
         mock_find.assert_called_once_with(app.datasets_store, "tank/vm-100-disk-0@snap1")
         mock_reload.assert_called_once()
@@ -2496,7 +2498,7 @@ class TestMount(unittest.TestCase):
                 "Mount Snapshot(s)",
                 app,
                 [
-                    (da.Gtk.STOCK_CANCEL, da.Gtk.ResponseType.CANCEL),
+                    ("Cancel", da.Gtk.ResponseType.CANCEL),
                     ("Mount All", da.Gtk.ResponseType.OK),
                 ],
             )
@@ -3276,11 +3278,12 @@ class TestVolumeLoopActions(unittest.TestCase):
         repo.loop_attach.assert_not_called()
         mock_reload.assert_called_once()
 
-    def test_mount_skips_volume_whose_row_reports_attached(self):
-        """A volume row flagged mounted (loop-attached) is not processed at all."""
+    def test_mount_of_an_attached_volume_row_attaches_nothing(self):
+        """A row flagged mounted is judged by the listing: an attached volume is left alone."""
         da = self._import_under_mock()
         app = self._make_app()
         repo = app.ctx.zfs_repository
+        repo.loop_find.return_value = "/dev/loop0"
 
         with (
             patch.object(
@@ -3288,7 +3291,8 @@ class TestVolumeLoopActions(unittest.TestCase):
                 "get_tree_selection_items",
                 return_value=[self._volume_item(mounted=True)],
             ),
-            patch.object(da, "find_tree_iter_by_full_name") as mock_find,
+            patch.object(da, "_running_vm", return_value=None),
+            patch.object(da, "find_tree_iter_by_full_name", return_value=MagicMock()),
             patch.object(da, "reload_row_children") as mock_reload,
             patch.object(da, "update_mounted_states") as mock_refresh,
             patch.object(da, "log_msg"),
@@ -3297,10 +3301,42 @@ class TestVolumeLoopActions(unittest.TestCase):
             da.on_datasets_mount(app)
 
         repo.loop_attach.assert_not_called()
-        mock_find.assert_not_called()
-        mock_reload.assert_not_called()
-        mock_zlm.lock.assert_not_called()
-        mock_refresh.assert_not_called()
+        mock_zlm.lock.assert_called_once_with(
+            "tank/vm-100-disk-0", "w", "loop-mount tank/vm-100-disk-0"
+        )
+        mock_reload.assert_called_once()
+        mock_refresh.assert_called_once()
+
+    def test_mount_volume_ignores_a_stale_mounted_flag(self):
+        # The row says mounted although nothing is attached to the volume (it
+        # was detached outside the page): the action is its own check, so
+        # Mount attaches instead of doing nothing.
+        da = self._import_under_mock()
+        app = self._make_app()
+        repo = app.ctx.zfs_repository
+        repo.loop_find.return_value = None
+        repo.loop_attach.return_value = "/dev/loop0"
+
+        with (
+            patch.object(
+                da,
+                "get_tree_selection_items",
+                return_value=[self._volume_item(mounted=True)],
+            ),
+            patch.object(da, "_running_vm", return_value=None),
+            patch.object(da, "find_tree_iter_by_full_name", return_value=MagicMock()),
+            patch.object(da, "reload_row_children"),
+            patch.object(da, "update_mounted_states") as mock_refresh,
+            patch.object(da, "log_msg") as mock_log,
+            patch.object(da, "zlm"),
+        ):
+            da.on_datasets_mount(app)
+
+        repo.loop_attach.assert_called_once_with("/dev/zvol/tank/vm-100-disk-0")
+        mock_log.assert_any_call(
+            "INFO: Attached tank/vm-100-disk-0 to read-only loop device /dev/loop0"
+        )
+        mock_refresh.assert_called_once()
 
     def test_mount_volume_warns_when_attach_fails(self):
         da = self._import_under_mock()
@@ -4040,14 +4076,18 @@ class TestVolumeLoopActions(unittest.TestCase):
         item.update(kw)
         return item
 
-    def _mount_snapshot(self, setup, expose=None, lock_error=None):
+    def _mount_snapshot(self, setup, expose=None, lock_error=None, mounted=False):
         """Run Mount on a volume snapshot; return the mocks the flow touched."""
         da = self._import_under_mock()
         app = self._make_app()
         repo = app.ctx.zfs_repository
         setup(repo)
         with (
-            patch.object(da, "get_tree_selection_items", return_value=[self._snapshot_item()]),
+            patch.object(
+                da,
+                "get_tree_selection_items",
+                return_value=[self._snapshot_item(mounted=mounted)],
+            ),
             # A MagicMock store walked by the real lookup never ends.
             patch.object(da, "find_tree_iter_by_full_name", return_value=MagicMock()) as mock_find,
             patch.object(da, "reload_row_children") as mock_reload,
@@ -4055,6 +4095,7 @@ class TestVolumeLoopActions(unittest.TestCase):
             patch.object(da, "log_msg") as mock_log,
             patch.object(da, "_warn_busy") as mock_warn,
             patch.object(da, "expose_volume_snapshots", return_value=expose) as mock_expose,
+            patch.object(da, "release_volume_snapshots") as mock_release,
             patch.object(da, "zlm") as mock_zlm,
         ):
             if lock_error is not None:
@@ -4068,6 +4109,7 @@ class TestVolumeLoopActions(unittest.TestCase):
             log=mock_log,
             warn=mock_warn,
             expose=mock_expose,
+            release=mock_release,
             lock=mock_zlm.lock,
         )
 
@@ -4081,8 +4123,12 @@ class TestVolumeLoopActions(unittest.TestCase):
 
         run.lock.assert_called_once_with("tank/vm-100-disk-0", "w", f"loop-mount {self._SNAP}")
         run.expose.assert_called_once_with(run.repo, "tank/vm-100-disk-0")
-        run.repo.wait_for_device.assert_called_once_with(self._SNAP_DEV)
+        # The device wait is the page's own bound (the action runs on the GUI's
+        # main thread), looked for often enough not to add to the mount.
+        run.repo.wait_for_device.assert_called_once_with(self._SNAP_DEV, 10.0, 0.1)
         run.repo.loop_attach.assert_called_once_with(self._SNAP_DEV)
+        # The snapshot stays attached, so the volume stays exposed.
+        run.release.assert_not_called()
         self.assertEqual(run.find.call_args[0][1], self._SNAP)
         run.reload.assert_called_once()
         run.refresh.assert_called_once()
@@ -4098,12 +4144,26 @@ class TestVolumeLoopActions(unittest.TestCase):
         run.reload.assert_called_once()
         run.refresh.assert_called_once()
 
+    def test_mount_volume_snapshot_ignores_a_stale_mounted_flag(self):
+        # The row says mounted although nothing is attached to the snapshot
+        # (it was detached outside the page): the action is its own check, so
+        # Mount exposes and attaches instead of doing nothing.
+        run = self._mount_snapshot(self._unexposed, mounted=True)
+
+        run.expose.assert_called_once_with(run.repo, "tank/vm-100-disk-0")
+        run.repo.loop_attach.assert_called_once_with(self._SNAP_DEV)
+        run.release.assert_not_called()
+        run.reload.assert_called_once()
+        run.refresh.assert_called_once()
+
     def test_mount_volume_snapshot_refused_when_devices_cannot_be_exposed(self):
         reason = "could not expose the snapshot devices of tank/vm-100-disk-0"
         run = self._mount_snapshot(self._unexposed, expose=reason)
 
         run.repo.wait_for_device.assert_not_called()
         run.repo.loop_attach.assert_not_called()
+        # The exposure undoes its own refusal.
+        run.release.assert_not_called()
         run.reload.assert_not_called()
         run.refresh.assert_not_called()
         run.log.assert_any_call(f"WARN: Cannot mount {self._SNAP}: {reason}")
@@ -4117,6 +4177,9 @@ class TestVolumeLoopActions(unittest.TestCase):
         run = self._mount_snapshot(_setup)
 
         run.repo.loop_attach.assert_not_called()
+        # Nothing is left exposed for a failed mount: the volume's own
+        # setting goes back at once.
+        run.release.assert_called_once_with(run.repo, "tank/vm-100-disk-0")
         run.reload.assert_not_called()
         run.log.assert_any_call(f"WARN: Cannot mount {self._SNAP}: its device did not appear")
         self.assertEqual(run.warn.call_args[0][2], f"• {self._SNAP}: its device did not appear")
@@ -4129,8 +4192,35 @@ class TestVolumeLoopActions(unittest.TestCase):
         run = self._mount_snapshot(_setup)
 
         run.log.assert_any_call(f"WARN: Error attaching {self._SNAP} to a loop device")
+        run.release.assert_called_once_with(run.repo, "tank/vm-100-disk-0")
         run.reload.assert_not_called()
         run.refresh.assert_not_called()
+
+    def test_mount_volume_snapshot_releases_the_exposure_when_the_attach_raises(self):
+        error = subprocess.CalledProcessError(1, "losetup", stderr="losetup: cannot attach")
+
+        def _setup(repo):
+            self._unexposed(repo)
+            repo.loop_attach.side_effect = error
+
+        run = self._mount_snapshot(_setup)
+
+        run.release.assert_called_once_with(run.repo, "tank/vm-100-disk-0")
+        run.reload.assert_not_called()
+        run.log.assert_any_call(f"WARN: Error attaching loop device for {self._SNAP}: {error}")
+
+    def test_an_exposure_that_cannot_be_released_is_reported(self):
+        da = self._import_under_mock()
+        reason = "could not restore snapdev on tank/vm-100-disk-0"
+        with (
+            patch.object(da, "release_volume_snapshots", return_value=reason),
+            patch.object(da, "log_msg") as mock_log,
+        ):
+            da._release_exposure(MagicMock(), "tank/vm-100-disk-0")
+
+        mock_log.assert_called_once_with(
+            f"WARN: {reason}; the snapshot devices of tank/vm-100-disk-0 stay exposed"
+        )
 
     def test_mount_volume_snapshot_returns_reason_on_lock_conflict(self):
         run = self._mount_snapshot(lambda repo: None, lock_error=RuntimeError("held by a backup"))
@@ -4141,7 +4231,7 @@ class TestVolumeLoopActions(unittest.TestCase):
         )
         self.assertEqual(run.warn.call_args[0][2], f"• {self._SNAP}: held by a backup")
 
-    def _unmount_snapshot(self, hide=None, loop_attached=True):
+    def _unmount_snapshot(self, hide=None, loop_attached=True, mounted=True):
         """Run Unmount on a volume snapshot; return the mocks the flow touched."""
         from zfs_repository import LoopPartition
 
@@ -4156,7 +4246,7 @@ class TestVolumeLoopActions(unittest.TestCase):
             patch.object(
                 da,
                 "get_tree_selection_items",
-                return_value=[self._snapshot_item(mounted=True)],
+                return_value=[self._snapshot_item(mounted=mounted)],
             ),
             patch.object(da, "get_busy_processes", return_value=[]),
             patch.object(da, "find_tree_iter_by_full_name", return_value=MagicMock()) as mock_find,
@@ -4189,6 +4279,16 @@ class TestVolumeLoopActions(unittest.TestCase):
         run.release.assert_called_once_with(run.repo, "tank/vm-100-disk-0")
         self.assertEqual(run.find.call_args[0][1], self._SNAP)
         run.reload.assert_called_once()
+        run.refresh.assert_called_once()
+
+    def test_unmount_volume_snapshot_ignores_a_stale_unmounted_flag(self):
+        # The row says unmounted although the snapshot is attached (a row
+        # loaded without seeing the loop device): the action is its own
+        # check, so Unmount still detaches instead of doing nothing.
+        run = self._unmount_snapshot(mounted=False)
+
+        run.repo.loop_detach.assert_called_once_with("/dev/loop1")
+        run.release.assert_called_once_with(run.repo, "tank/vm-100-disk-0")
         run.refresh.assert_called_once()
 
     def test_unmount_volume_snapshot_keeps_devices_exposed_when_hiding_fails(self):
@@ -4389,7 +4489,7 @@ class TestMountLiveDiskOfRunningVm(unittest.TestCase):
         self.assertEqual(
             buttons,
             [
-                (da.Gtk.STOCK_CANCEL, da.Gtk.ResponseType.CANCEL),
+                ("Cancel", da.Gtk.ResponseType.CANCEL),
                 ("Mount newest snapshot", da._RESPONSE_MOUNT_SNAPSHOT),
             ],
         )
@@ -6284,6 +6384,19 @@ class TestDeleteSnapshotsOffsiteCounterparts(unittest.TestCase):
             patch.object(da, "run_dialog", return_value=da.Gtk.ResponseType.YES),
         ):
             self.assertTrue(da._confirm_offline_counterpart_override(parent, offline))
+
+    def test_confirm_offline_counterpart_override_destroys_the_dialog_when_showing_fails(self):
+        # The dimming wrapper can raise before the dialog answers: the
+        # dialog goes away all the same, as every other dialog here does.
+        da = self._import_under_mock()
+        offline = [("hub/ds@offsite-1", "offsite-ext1", "ext1", "offsite-hub")]
+        with (
+            patch.object(da.Gtk, "MessageDialog") as mock_cls,
+            patch.object(da, "run_dialog", side_effect=RuntimeError("sheet failed")),
+            self.assertRaises(RuntimeError),
+        ):
+            da._confirm_offline_counterpart_override(MagicMock(), offline)
+        mock_cls.return_value.destroy.assert_called_once()
 
 
 if __name__ == "__main__":

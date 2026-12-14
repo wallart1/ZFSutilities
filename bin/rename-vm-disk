@@ -130,7 +130,8 @@ discover_iscsi_state() {
     iscsi_encrypted="N"
 
     local result
-    result=$(ssh -o ConnectTimeout=10 root@"$storage_host" bash -s "$old_zvol" 2>&1 <<'SSHEOF'
+    result=$(node_ssh_bash_s -o ConnectTimeout=10 root@"$storage_host" bash -s "$old_zvol" \
+        2>&1 <<'SSHEOF'
 mydir=$(realpath /usr/local/lib/zfsutilities/current/bin)
 source "$mydir/bashinit"
 bashinit
@@ -421,7 +422,7 @@ SSHEOF
 run_storage_rename() {
     log_msg "INFO: Performing storage operations on ${storage_host}..."
     local result
-    result=$(ssh -o ConnectTimeout=10 root@"$storage_host" bash -s \
+    result=$(node_ssh_bash_s -o ConnectTimeout=10 root@"$storage_host" bash -s \
         "$old_zvol" "$new_zvol" "$iscsi_target" "$iscsi_backstore" \
         "$iscsi_lun" "$iscsi_encrypted" \
         <<< "$(storage_rename_script)" 2>&1) || {

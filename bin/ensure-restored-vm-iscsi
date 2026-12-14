@@ -96,7 +96,7 @@ run_on_storage() {
     if is_local_host "$storage_host"; then
         bash -s "$@" <<< "$script"
     else
-        ssh -o ConnectTimeout=10 -o BatchMode=yes root@"$storage_host" \
+        node_ssh_bash_s -o ConnectTimeout=10 -o BatchMode=yes root@"$storage_host" \
             bash -s "$@" <<< "$script"
     fi
 }

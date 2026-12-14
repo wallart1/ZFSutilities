@@ -1260,7 +1260,10 @@ it exposed so that a snapshot could be mounted from the Datasets page.
   of the volume is attached to a loop device, and removes the entry.
 - The first tree refresh of each GUI start releases every recorded volume with
   no snapshot attached. A GUI that crashed with a snapshot mounted therefore
-  cannot leave a volume exposed.
+  cannot leave a volume exposed. Each release runs under the volume's dataset
+  write lock; a volume whose lock is held stays recorded for the next start.
+- A mount of a volume snapshot that fails after the devices were exposed
+  restores the recorded setting at once, so nothing stays exposed.
 - A missing or malformed file reads as an empty record.
 
 The file is written whole and renamed into place. Every change runs under the

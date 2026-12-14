@@ -24,7 +24,7 @@ ISCSI_ENCRYPTED_CONF="$(mktemp)"
 export ISCSI_MANIFEST ISCSI_ENCRYPTED_CONF
 
 _MOCK_DIR=$(mktemp -d)
-# shellcheck disable=SC2016
+# shellcheck disable=SC2016  # the trap reads these variables when it runs, not now
 append_exit_trap 'rm -rf "$ISCSI_MANIFEST" "$ISCSI_ENCRYPTED_CONF" "$_MOCK_DIR"'
 
 ISCSI_LIB_NO_BOOTSTRAP=1
@@ -306,11 +306,18 @@ ssh() {
 
 umount() {
     echo "$*" >> "$_MOCK_DIR/umount.log"
+    # A refused call says why, as the real one does on stderr.
+    if [[ "${_mock_umount_rc:-0}" -ne 0 ]]; then
+        echo "umount: mock refusal" >&2
+    fi
     return "${_mock_umount_rc:-0}"
 }
 
 losetup() {
     echo "$*" >> "$_MOCK_DIR/losetup.log"
+    if [[ "${_mock_losetup_rc:-0}" -ne 0 ]]; then
+        echo "losetup: mock detach failure" >&2
+    fi
     return "${_mock_losetup_rc:-0}"
 }
 
@@ -1206,6 +1213,39 @@ test_resolver_loop_detach_failure_and_unmounted_loop() {
     fi
 }
 
+test_resolver_loop_failures_name_the_tools_error() {
+    test_start "Resolver: a refused unmount and a failed detach carry the tool's own error"
+    reset_mocks
+    interactive_on
+    _busy_answers=(y)
+    _mock_umount_rc=32
+    _loop_answers=("/dev/zvol/${_VOL}@snap1=/dev/loop3: []: (/dev/zvol/${_VOL}@snap1)")
+    _loop_mounts=("/dev/loop3=/mnt/zfsutilities/loop3p1")
+    start_capture
+    busy_resolve_dataset_busy "${_VOL}@snap1" "" >/dev/null 2>&1
+    local umount_out
+    umount_out=$(stop_capture)
+    reset_mocks
+    interactive_on
+    _busy_answers=(y)
+    _mock_losetup_rc=1
+    _loop_answers=("/dev/zvol/${_VOL}@snap1=/dev/loop3: []: (/dev/zvol/${_VOL}@snap1)")
+    _loop_mounts=()
+    start_capture
+    busy_resolve_dataset_busy "${_VOL}@snap1" "" >/dev/null 2>&1
+    local detach_out
+    detach_out=$(stop_capture)
+    interactive_off
+    local refusal="WARN: Could not unmount /mnt/zfsutilities/loop3p1: umount: mock refusal"
+    local detach_failure="WARN: Could not detach /dev/loop3: losetup: mock detach failure"
+    if [[ "$umount_out" == *"$refusal"* && "$detach_out" == *"$detach_failure"* \
+        && "$detach_out" != *"Could not unmount"* ]]; then
+        test_pass
+    else
+        test_fail "umount=[$umount_out] detach=[$detach_out]"
+    fi
+}
+
 test_real_busy_loop_mounts_and_loop_of_dev() {
     test_start "Real busy_loop_mounts handles btrfs subvols, spaces, and sibling prefixes"
     local out losetup_probe existing
@@ -1281,6 +1321,7 @@ test_resolver_loop_umount_refusal_keeps_the_device
 test_resolver_loop_report_only_when_unattended
 test_resolver_multi_loop_failure_still_detaches_other_loops
 test_resolver_loop_detach_failure_and_unmounted_loop
+test_resolver_loop_failures_name_the_tools_error
 test_real_busy_loop_mounts_and_loop_of_dev
 
 test_summary

@@ -256,7 +256,7 @@ function delsnap {
         rc=$?
         exec 3>&-  # Close fd 3
         if [[ $rc -eq 0 ]]; then
-            # shellcheck disable=SC2034
+            # shellcheck disable=SC2034  # read by the sourced zfsauditholds preflight
             offsite_hold_checkagainst_verified='Y'
         else
 #            log_msg $message   # There never seems to be a message here.
@@ -307,7 +307,7 @@ function delsnap {
             [[ -n "$_htag" ]] || continue
             _hrel='N'
             for _hpat in "${releaseholds_tags[@]}"; do
-                # shellcheck disable=SC2053
+                # shellcheck disable=SC2053  # the right side is a glob to match (offsite-*)
                 if [[ "$_htag" == $_hpat ]]; then
                     _hrel='Y'
                     break

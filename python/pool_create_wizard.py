@@ -847,7 +847,7 @@ def show_create_pool_wizard(app, eligibility, profiles, existing_names):
     dialog, content = create_scrolled_dialog(
         "Create Pool",
         app,
-        [(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL)],
+        [("Cancel", Gtk.ResponseType.CANCEL)],
         size=(820, 620),
     )
     back_btn = dialog.add_button("Back", _RESPONSE_BACK)

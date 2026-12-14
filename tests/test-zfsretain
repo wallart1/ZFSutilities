@@ -753,33 +753,39 @@ EOF
     local output rc=0
     output=$(
         env mydir="$tmpdir" mydir_test="$tmpdir" old_mydir="$old_mydir" bash -c '
-            # Pretend an earlier dry run keyed on these PIDs armed every
-            # per-run marker: all of them, under both keyings, must be
-            # swept when this shell exits.
-            echo "$$"   > "$mydir_test/inner_pid"
-            echo "$PPID" > "$mydir_test/inner_ppid"
-            for _marker in fssalreadyprinted caabsentprinted canoentryprinted \
-                caallabsentprinted; do
-                touch "$ZFSUTILITIES_CHECKAGAINST_MARKER_DIR/${_marker}.$PPID" \
-                    "$ZFSUTILITIES_CHECKAGAINST_MARKER_DIR/${_marker}.$$"
-            done
             zfs() { return 0; }
             dryrun="Y"
             msg_level="FATAL"
             source "$old_mydir/bin/zfsretain"
+            # Pretend an earlier dry run armed every per-run marker: all of
+            # them, under both keyings ($PPID and $$), must be swept when
+            # this shell exits. A marker is keyed on a PID and the start
+            # time of that process. bashinit, which derives the key, is
+            # loaded here up front: retain loads it only when it runs.
+            # shellcheck disable=SC1090  # the bashinit under test is resolved at run time
+            source "$old_mydir/bin/bashinit"
+            checkagainst_run_key "$$" > "$mydir_test/inner_key_pid"
+            checkagainst_run_key "$PPID" > "$mydir_test/inner_key_ppid"
+            _ck="$ZFSUTILITIES_CHECKAGAINST_MARKER_DIR"
+            _kp="$(cat "$mydir_test/inner_key_pid")"
+            _kpp="$(cat "$mydir_test/inner_key_ppid")"
+            for _marker in fssalreadyprinted caabsentprinted canoentryprinted \
+                caallabsentprinted; do
+                touch "$_ck/${_marker}.$_kp" "$_ck/${_marker}.$_kpp"
+            done
             retain "pool/fs" "dailybackup"
         ' </dev/null 2>&1
     ) || rc=$?
 
-    local _ipid _ippid _marker _pid _left=""
+    local _key_pid _key_ppid _marker _key _left=""
     local _ca_dir="$ZFSUTILITIES_CHECKAGAINST_MARKER_DIR"
-    _ipid=$(cat "$tmpdir/inner_pid")
-    _ippid=$(cat "$tmpdir/inner_ppid")
+    _key_pid=$(cat "$tmpdir/inner_key_pid")
+    _key_ppid=$(cat "$tmpdir/inner_key_ppid")
     for _marker in fssalreadyprinted caabsentprinted canoentryprinted \
         caallabsentprinted; do
-        for _pid in "$_ipid" "$_ippid"; do
-            if [[ -f "${_ca_dir}/${_marker}.${_pid}" ]]; then
-                _left+=" ${_ca_dir}/${_marker}.${_pid}"
+        for _key in "$_key_pid" "$_key_ppid"; do
+            if [[ -f "${_ca_dir}/${_marker}.${_key}" ]]; then
+                _left+=" ${_ca_dir}/${_marker}.${_key}"
             fi
         done
     done

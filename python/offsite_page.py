@@ -146,7 +146,7 @@ def create_offsite_page(app, ctx):
     # minimum, and the default MINIMUM policy would crush it at short
     # window heights (dashboard-page idiom).
     viewport = scrolled.get_child()
-    if hasattr(viewport, "set_vscroll_policy"):
+    if viewport is not None and hasattr(viewport, "set_vscroll_policy"):
         viewport.set_vscroll_policy(Gtk.ScrollablePolicy.NATURAL)
 
     # Title

@@ -1106,7 +1106,8 @@ test_reap_if_active_reaps_and_reports() {
     _node_remote_run_active="run-2"
     _node_reap_if_active "stewie" "run-2"
     eval "$_real_reap_fn"
-    assert_contains "$(cat "$(get_test_log_file)")" "stopped 3 leftover process(es) on stewie" || return
+    assert_contains "$(cat "$(get_test_log_file)")" "stopped 3 leftover process(es) on stewie" \
+        || return
     assert_equals "" "$_node_remote_run_active"
 }
 
@@ -1118,7 +1119,8 @@ test_reap_if_active_unreachable_host_warns() {
     _node_remote_run_active="run-3"
     _node_reap_if_active "stewie" "run-3"
     eval "$_real_reap_fn"
-    assert_contains "$(cat "$(get_test_log_file)")" "Could not stop the interrupted run on stewie" || return
+    assert_contains "$(cat "$(get_test_log_file)")" "Could not stop the interrupted run on stewie" \
+        || return
     assert_contains "$(cat "$(get_test_log_file)")" "Check stewie for leftover dd and zfs processes"
 }
 
@@ -1186,6 +1188,217 @@ DRIVER
     fi
     assert_equals "ready no" "$ready $alive" || return
     assert_contains "$(cat "$work/driver.log")" "leftover process(es) on other-host-xyz"
+}
+
+# Drivers for the subshell-shipping tests: the payload ships inside a
+# command substitution, the shape most shipped payloads have. With a hangup,
+# bash now and then kills the subshell and the script's shell without
+# running either exit trap, which is what the detached watcher is for.
+_make_subshell_driver() {
+    local work="$1" bin_dir="$2" payload="$3"
+    cat > "$work/driver" << DRIVER
+#!/usr/bin/env bash
+export NODE_CONF="$node_conf" PATH="$bin_dir:\$PATH" ZFSU_REAP_GRACE=2
+source "$mydir/lib/node-lib.sh"
+source "$mydir/bin/bashinit"
+storage_host=other-host-xyz
+compute_host=\$(hostname -s)
+transfer_rate_limit=""
+out=\$(on_storage << 'PAYLOAD'
+$payload
+PAYLOAD
+)
+DRIVER
+    chmod +x "$work/driver"
+}
+
+# Wait, bounded, for process $1 to be gone: 0 once it is, 124 at the bound.
+_wait_for_pid_gone() {
+    timeout -k 5 45 tail --pid="$1" -f /dev/null >/dev/null 2>&1
+}
+
+test_hangup_stops_a_run_shipped_from_a_subshell() {
+    test_start "on_storage from a subshell: a hangup stops the payload still running on the node"
+
+    local bin_dir="$tmp_dir/sub-bin" work="$tmp_dir/sub-work"
+    make_ssh_stub_bin "$bin_dir"
+    mkdir -p "$work"
+    mkfifo "$work/ready" "$work/report"
+    _make_subshell_driver "$work" "$bin_dir" 'sleep 120 &
+echo $! > "'"$work"'/payload.pid"
+echo ready > "'"$work"'/ready"
+wait'
+    setsid "$work/driver" > "$work/driver.log" 2>&1 &
+    local driver_pid=$!
+    # What the script and its watcher report is relayed to a pipe, so the
+    # test waits for the report itself instead of reading the log at some
+    # arbitrary moment.
+    tail -n +1 -f "$work/driver.log" > "$work/report" 2>/dev/null &
+    local relay=$!
+    exec {report_fd}<"$work/report"
+    local ready=""
+    read -r -t 20 ready < "$work/ready"
+    # A terminal hangup reaches the whole local group; the payload runs in
+    # its own session on the node and survives it.
+    kill -HUP -- "-$driver_pid" 2>/dev/null
+    local line="" reported=124 deadline=$((SECONDS + 45))
+    while (( SECONDS < deadline )) && read -r -t 45 line <&"$report_fd"; do
+        if [[ "$line" == *"leftover process(es) on other-host-xyz"* ]]; then
+            reported=0
+            break
+        fi
+    done
+    exec {report_fd}>&-
+    kill "$relay" 2>/dev/null
+    wait "$relay" 2>/dev/null
+    local payload_pid gone=124
+    payload_pid=$(cat "$work/payload.pid" 2>/dev/null)
+    [[ -n "$payload_pid" ]] && _wait_for_pid_gone "$payload_pid"; gone=$?
+    kill -KILL "$payload_pid" 2>/dev/null
+    assert_equals "ready 0 0" "$ready $gone $reported" || return
+}
+
+# make_ssh_stub_bin's stand-in, logging every call to $2.
+_make_logging_ssh_stub_bin() {
+    local stub="$1/ssh"
+    mkdir -p "$1"
+    {
+        printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> %q\n' "$2"
+        cat << 'STUB'
+while [[ $# -gt 0 && "$1" != root@* ]]; do shift; done
+shift
+setsid bash -c "$*" <&0 &
+wait $!
+STUB
+    } > "$stub"
+    chmod +x "$stub"
+}
+
+test_run_seen_back_from_a_subshell_is_left_alone() {
+    test_start "on_storage from a subshell: a run seen back is not stopped"
+
+    local bin_dir="$tmp_dir/seen-bin" work="$tmp_dir/seen-work"
+    local calls="$work/ssh-calls"
+    mkdir -p "$work/tmp"
+    _make_logging_ssh_stub_bin "$bin_dir" "$calls"
+    mkfifo "$work/ready"
+    # The payload ends well after leaving a tagged process behind (a
+    # service it started, in its own session): the watcher must leave that
+    # one alone.
+    _make_subshell_driver "$work" "$bin_dir" 'setsid sleep 60 >/dev/null 2>&1 &
+echo $! > "'"$work"'/payload.pid"
+echo ready > "'"$work"'/ready"'
+    TMPDIR="$work/tmp" setsid "$work/driver" > "$work/driver.log" 2>&1 &
+    local driver_pid=$! ready=""
+    read -r -t 20 ready < "$work/ready"
+    wait "$driver_pid" 2>/dev/null
+    # The watcher wakes as the shipping subshell leaves and, the record
+    # being gone, exits without acting: wait (bounded) for any still
+    # standing before judging what it did.
+    local watcher
+    for watcher in $(pgrep -f "$work/tmp/zfsu-run[.]"); do
+        _wait_for_pid_gone "$watcher"
+    done
+    local payload_pid alive=yes
+    payload_pid=$(cat "$work/payload.pid" 2>/dev/null)
+    if [[ -z "$payload_pid" ]] || ! kill -0 "$payload_pid" 2>/dev/null \
+            || grep -q '^State:[[:space:]]*[ZX]' "/proc/$payload_pid/status" 2>/dev/null; then
+        alive=no
+    fi
+    kill -KILL "$payload_pid" 2>/dev/null
+    assert_equals "ready yes" "$ready $alive" || return
+    assert_equals "1" "$(wc -l < "$calls")"
+    assert_equals "" "$(ls "$work/tmp" | tr '\n' ' ')"
+    if grep -q "Interrupted" "$work/driver.log"; then
+        test_fail "a run seen back was stopped: $(cat "$work/driver.log")"
+    else
+        test_pass
+    fi
+}
+
+test_node_ssh_bash_s_ships_a_heredoc_tagged() {
+    test_start "node_ssh_bash_s: an ssh here-document ships tagged, with options and arguments"
+
+    storage_host="stewie-remote"
+    compute_host=$(hostname -s)
+    transfer_rate_limit=""
+    local argv_file="$tmp_dir/nsbs-argv" stdin_file="$tmp_dir/nsbs-stdin" rc=0
+    ssh() {
+        printf '%s\n' "$@" > "$argv_file"
+        cat > "$stdin_file"
+        return 7
+    }
+    node_ssh_bash_s -o ConnectTimeout=10 root@stewie-remote bash -s -- "a b" c << 'EOF' \
+        > /dev/null 2>&1 || rc=$?
+first line
+second line
+EOF
+    unset -f ssh
+    assert_equals "7" "$rc"
+    local tag
+    tag="$(sed -n 4p "$argv_file")"
+    assert_equals "-o
+ConnectTimeout=10
+root@stewie-remote
+$tag
+--
+a b
+c" "$(cat "$argv_file")"
+    if [[ "$tag" == "ZFSU_RUN_ID='"*" transfer_rate_limit='' bash -s" ]]; then
+        test_pass
+    else
+        test_fail "remote command is not the tagged form: $tag"
+    fi
+    assert_equals "first line
+second line" "$(cat "$stdin_file")"
+
+    # The env form: the assignments ride in front of the run tag, each
+    # quoted for the remote shell (the value may be empty, may hold spaces).
+    ssh() {
+        printf '%s\n' "$@" > "$argv_file"
+        cat > /dev/null
+    }
+    node_ssh_bash_s root@stewie-remote env "K=V W" LOG= bash -s < /dev/null \
+        > /dev/null 2>&1
+    unset -f ssh
+    assert_equals "root@stewie-remote" "$(sed -n 1p "$argv_file")"
+    assert_contains "$(sed -n 2p "$argv_file")" "K=V\\ W LOG='' ZFSU_RUN_ID='"
+    assert_contains "$(sed -n 2p "$argv_file")" " transfer_rate_limit='' bash -s"
+    assert_equals "2" "$(wc -l < "$argv_file")"
+}
+
+test_node_ssh_bash_s_refuses_any_other_shape() {
+    test_start "node_ssh_bash_s: anything but root@<host> bash -s is refused"
+
+    local rc=0
+    node_ssh_bash_s dan@stewie-remote bash -s < /dev/null > /dev/null 2>&1 || rc=$?
+    assert_equals "8" "$rc"
+    rc=0
+    node_ssh_bash_s root@stewie-remote bash -c true < /dev/null > /dev/null 2>&1 || rc=$?
+    assert_equals "8" "$rc"
+    test_pass
+}
+
+test_killed_client_stops_the_run_at_once() {
+    test_start "an ssh client killed here stops its run at once"
+
+    storage_host="stewie-remote"
+    compute_host=$(hostname -s)
+    # shellcheck disable=SC2034  # read by the sourced _node_ssh_payload
+    transfer_rate_limit=""
+    local reap_file="$tmp_dir/killed-reap" rc=0
+    node_reap_remote_run() { printf '%s\n' "$1" > "$reap_file"; echo 0; }
+    # 143: the client was killed by TERM.
+    ssh() { cat > /dev/null; return 143; }
+    on_storage << 'EOF' > /dev/null 2>&1 || rc=$?
+true
+EOF
+    unset -f ssh
+    eval "$_real_reap_fn"
+    assert_equals "143" "$rc"
+    assert_equals "stewie-remote" "$(cat "$reap_file" 2>/dev/null)"
+    # The run is seen back, so the exit cleanup does not stop it again.
+    assert_equals "" "${_node_remote_run_active:-}"
 }
 
 test_path_under_mount_never_doubles_slash() {
@@ -1259,6 +1472,11 @@ test_reap_if_active_reaps_and_reports
 test_reap_if_active_unreachable_host_warns
 test_reap_remote_run_stops_only_the_tagged_tree
 test_interrupt_of_shipped_run_stops_remote_payload
+test_hangup_stops_a_run_shipped_from_a_subshell
+test_run_seen_back_from_a_subshell_is_left_alone
+test_node_ssh_bash_s_ships_a_heredoc_tagged
+test_node_ssh_bash_s_refuses_any_other_shape
+test_killed_client_stops_the_run_at_once
 test_path_under_mount_never_doubles_slash
 
 test_gen_mac_format

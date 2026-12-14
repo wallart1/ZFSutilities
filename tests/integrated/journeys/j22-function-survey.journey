@@ -157,28 +157,7 @@ journey_main() {
     # ------------------------------------------------------------------
 
     local failed=0
-    local id kind _name _page profile
-    local row command depth invoke profiles rcs feeds assert node
-    while IFS=$'\t' read -r id kind _name _page profile; do
-        [[ -n "$id" ]] || continue
-        if [[ "$kind" != "cli" ]]; then
-            continue   # GUI items run as one probe pass below
-        fi
-        row="$(awk -F'\t' -v i="$id" '$1==i' "$ITF_ROOT/survey/universe.tsv")"
-        # Column order is id,command,lab,node,depth,invoke,profiles,rcs,
-        # feeds,assert,busy — the read consumes all eleven (id and lab
-        # into fillers: the selection already resolved the lab shape).
-        IFS=$'\t' read -r _ command _lab node depth invoke profiles rcs feeds assert busy_mark \
-            <<< "$row"
-        if [[ -z "$command" ]]; then
-            itf_step fail "item $id" "no universe.tsv row for selected id"
-            failed=1
-            continue
-        fi
-        itf_survey_run_cli_item "$guest_ip" "$id" "$command" "$depth" \
-            "$invoke" "$profiles" "$rcs" "$feeds" "$assert" "$profile" \
-            "$node" "$busy_mark" || failed=1
-    done < "$SURVEY_ITEMS"
+    itf_survey_run_cli_items "$guest_ip" || failed=1
 
     # ------------------------------------------------------------------
     # Stage G: the GUI probe over the GUI items (crash-resume retries)

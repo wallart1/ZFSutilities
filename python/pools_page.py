@@ -459,7 +459,7 @@ def create_pools_page(app):
     # minimums, and the default MINIMUM policy would clamp the page to the
     # window height and shrink-crush them (dashboard-page idiom).
     viewport = scrolled.get_child()
-    if hasattr(viewport, "set_vscroll_policy"):
+    if viewport is not None and hasattr(viewport, "set_vscroll_policy"):
         viewport.set_vscroll_policy(Gtk.ScrollablePolicy.NATURAL)
     return scrolled
 

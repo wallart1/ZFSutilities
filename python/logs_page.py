@@ -676,7 +676,7 @@ def create_logs_page(app):
     # page box to the window height and crush both table windows toward
     # that minimum (dashboard-page idiom).
     viewport = scrolled.get_child()
-    if hasattr(viewport, "set_vscroll_policy"):
+    if viewport is not None and hasattr(viewport, "set_vscroll_policy"):
         viewport.set_vscroll_policy(Gtk.ScrollablePolicy.NATURAL)
     return scrolled
 

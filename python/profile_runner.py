@@ -1209,7 +1209,8 @@ def run_scrub_profile(profile, config, parent_dir, session_log_file=None):
                             _scrub_log("INFO: Waiting on paused scrubs; another profile running")
                         else:
                             _scrub_log(
-                                "INFO: Waiting on user-paused scrubs; resume them from the Pools tab"
+                                "INFO: Waiting on user-paused scrubs; resume them from "
+                                "the Pools tab"
                             )
                         wait_reason = reason
                 else:

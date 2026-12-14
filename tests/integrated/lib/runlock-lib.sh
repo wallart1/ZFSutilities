@@ -279,10 +279,17 @@ itf_runlock_orphan_fence() {
         done < "$exempt_spec"
     fi
 
-    # Candidates: guest records of interrupted runs, newest run first.
+    # Candidates: guest records of interrupted runs, newest run first.  The
+    # glob lists the run directories in name order (the timestamp leads, so
+    # that is oldest first); walking it back to front gives newest first.
     local -a cands=()
     local run state caller rec base vmid rec_line
-    while IFS= read -r run; do
+    local -a run_dirs=("$runs_dir"/run-*)
+    # With no run yet the pattern stays literal: nothing to walk.
+    [[ -d "${run_dirs[0]:-}" ]] || run_dirs=()
+    local i
+    for ((i = ${#run_dirs[@]} - 1; i >= 0; i--)); do
+        run="${run_dirs[i]}"
         state="$(itf_run_state "$run")"
         [[ "$state" == "interrupted" ]] || continue
         # Strip the "caller:" prefix rather than splitting on ": *": the
@@ -302,7 +309,7 @@ itf_runlock_orphan_fence() {
             rec_line+=$'\t'"$rec_name"
             cands+=("$rec_line")
         done
-    done < <(ls -1d "$runs_dir"/run-* 2>/dev/null | sort -r)
+    done
     (( ${#cands[@]} > 0 )) || return 0
 
     # Only non-exempt candidates can block, and only they cost a base
@@ -427,7 +434,8 @@ itf_runlock_status() {
     if (( ${#waiters[@]} == 0 )); then
         echo "  waiting: none"
     else
-        echo "  waiting (${#waiters[@]}, listed by arrival; the lock goes to whichever starter wins it):"
+        echo "  waiting (${#waiters[@]}, listed by arrival; the lock goes to \
+whichever starter wins it):"
         local w
         for w in "${waiters[@]}"; do
             echo "    $w"

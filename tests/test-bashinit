@@ -687,9 +687,10 @@ test_log_maintenance_missing_helper_leaves_no_stamp() {
 test_exit_trap_never_fires_in_terminated_subshell() {
     # Regression (Bash 5.2): SIGTERM delivered to a freshly forked background
     # subshell can fire the parent's inherited EXIT trap before bash clears
-    # traps in the child (the real root cause of zfshold's detached timer
-    # wiping its parent suite's mock state dir mid-run). _run_exit_traps must
-    # run handlers only when $BASHPID matches the arming shell's PID.
+    # traps in the child — one way for zfshold's detached timer to wipe its
+    # parent suite's mock state dir mid-run (whether this caused the
+    # 2026-12-09 incident was never established). _run_exit_traps must run
+    # handlers only when $BASHPID matches the arming shell's PID.
     local tmpdir marker fired
     tmpdir=$(mktemp -d)
     marker="$tmpdir/fired"

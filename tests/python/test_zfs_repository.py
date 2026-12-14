@@ -474,6 +474,20 @@ class TestZfsRepositoryWrites(unittest.TestCase):
             ["zfs", "get", "-H", "-o", "value,source", "snapdev", "tank/vm-100-disk-0"],
         )
 
+    def test_get_property_source_keeps_an_empty_value_empty(self):
+        repo = ZfsRepository(sudo=False)
+
+        def _run(cmd, check=True, timeout=None):
+            return subprocess.CompletedProcess(
+                args=cmd, returncode=0, stdout="\tlocal\n", stderr=""
+            )
+
+        repo._run = _run
+
+        # zfs prints an empty value as nothing before the tab: the value is
+        # empty and the source follows, never the other way round.
+        self.assertEqual(repo.get_property_source("tank/data", "origin"), ("", "local"))
+
     def test_inherit_property_returns_true_on_success(self):
         captured = []
         repo = ZfsRepository(sudo=True)

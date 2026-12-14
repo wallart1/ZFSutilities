@@ -411,12 +411,22 @@ test_run_on_storage_remote_forwards_heredoc() {
     storage_host="stewie"
     _ssh_calls=()
 
+    # The script ships through node_ssh_bash_s (lib/node-lib.sh): stand in
+    # for it and record what run_on_storage hands over.
+    node_ssh_bash_s() {
+        local script
+        script=$(cat)
+        _ssh_calls+=("args=$*|script=${script}")
+        return 0
+    }
     run_on_storage "alpha" "beta gamma" <<'EOF'
 printf '%s\n' "$1" "$2"
 EOF
+    unset -f node_ssh_bash_s
 
     assert_equals "1" "${#_ssh_calls[@]}" || return
-    assert_contains "${_ssh_calls[0]}" "root@stewie bash -s alpha beta gamma" || return
+    assert_contains "${_ssh_calls[0]}" \
+        "-o ConnectTimeout=10 -o BatchMode=yes root@stewie bash -s alpha beta gamma" || return
     assert_contains "${_ssh_calls[0]}" "printf '%s\\n' \"\$1\" \"\$2\""
 }
 

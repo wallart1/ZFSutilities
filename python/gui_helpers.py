@@ -1007,6 +1007,19 @@ def load_dataset_children(store, ds_iter, ds_name, repo=None):
     # show its own mount state independent of the parent dataset.
     mounted_snaps = get_mounted_snapshots()
 
+    # A snapshot of a volume is mounted through a loop device on the
+    # snapshot's own device, exactly as a volume is on its own
+    # (update_mounted_states judges both that way); the mount listing knows
+    # nothing of those. The loop listing is matched by device id: it names
+    # the resolved /dev/zd device, not the /dev/zvol path.
+    parent_is_volume = store.get_value(ds_iter, 2) == "volume"
+    loop_attached = set()
+    if parent_is_volume:
+        try:
+            loop_attached = repo.loop_attached_backing_ids() or set()
+        except (subprocess.CalledProcessError, FileNotFoundError) as e:
+            log_msg(f"WARN: Could not read the attached loop devices of {ds_name}: {e}")
+
     # Load snapshots of this exact dataset (not descendants).
     # depth=1 is required because ZFS does not list a dataset's own snapshots
     # at depth=0; depth=1 returns the target's snapshots and direct children's.
@@ -1020,7 +1033,10 @@ def load_dataset_children(store, ds_iter, ds_name, repo=None):
             snap_part = "@" + row.name.split("@")[1]
             row_data = [row.creation, row.ds_type, row.used, row.avail, row.refer]
             clones_val = row.clones if row.clones != "-" else ""
-            mounted = row.name in mounted_snaps
+            if parent_is_volume:
+                mounted = block_device_id(zvol_device_path(row.name)) in loop_attached
+            else:
+                mounted = row.name in mounted_snaps
             fg_color = _row_fg_color(mounted, "snapshot")
             child_iter = store.append(
                 ds_iter,
@@ -1566,7 +1582,7 @@ def create_scrolled_dialog(title, parent, buttons, default_response=None, size=N
     # idiom) — with NATURAL the content keeps its natural height and the
     # dialog window carries the overflow.
     viewport = scrolled.get_child()
-    if hasattr(viewport, "set_vscroll_policy"):
+    if viewport is not None and hasattr(viewport, "set_vscroll_policy"):
         viewport.set_vscroll_policy(Gtk.ScrollablePolicy.NATURAL)
 
     return dialog, inner

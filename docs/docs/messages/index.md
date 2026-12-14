@@ -122,7 +122,7 @@ DEBUG:  VERB:  INFO:  WARN:  FATAL:  [none]
 | `WARN: Property-manifest dataset ... has no usable mountpoint ('...') — skipping property manifests for this run.` | The manifest dataset's mountpoint is `legacy`/`none`, so files cannot be written through it | Give the manifest dataset a real mountpoint, or accept backups without property manifests |
 | `WARN: Could not snapshot property-manifest dataset ... — retention lockstep may lag this generation.` | The lockstep snapshot of the manifest store failed; files were written but the store keeps only its previous snapshots | Informational; the next successful generation snapshot restores lockstep |
 | `VERB: Unmounted ... (temporary mount from this run).` | The manifest store this run mounted for its writes was put away again at the end | Informational |
-| `WARN: Left ... mounted — unmount failed (...)` | The manifest store this run mounted could not be returned to unmounted; the message carries `zfs unmount`'s own error (for example a busy mountpoint) | Unmount it yourself once the named cause is gone |
+| `WARN: Left ... mounted — unmount failed (...)` | The manifest store this run mounted could not be returned to unmounted; the message carries `zfs unmount`'s own error in parentheses (for example a busy mountpoint), which are left out when the text could not be kept | Unmount it yourself once the named cause is gone |
 | `WARN: Left ... mounted — could not lock it to unmount (locked by ...)` | Another operation holds the manifest store's write lock, so the unmount waits; the process-end backstop asks once more | The mount goes away on its own when the holder finishes, or unmount it yourself once free |
 | `INFO: Dry-run: Would replay property manifest for ... from ...` | Dry-run replacement for the post-restore property replay (`replay_properties='Y'`); nothing is looked up, mounted, or set | Informational; set `replay_properties='N'` to skip the line |
 | `INFO: Dry-run: Would replay property manifest ... onto ...` | Dry-run replacement for the `.props` sibling replay in `zfsrestoresendstream` | Informational |
@@ -308,6 +308,9 @@ Executed by the Migrate dialog's Datasets scope, not for direct CLI use. Each ac
 | `FATAL: ... is gone or incomplete and no migration state exists — nothing was touched.` | The original is gone or an interrupted receive, and no state file names the way on | Nothing ran; inspect the dataset on the Datasets tab |
 | `FATAL: The copy of ... is not verified (phase: ...)` / `FATAL: The staging copy of ... is not verified (phase: ...) — discard it and build again.` | Finish was asked for before the copy was verified | Discard the copy and build again |
 | `FATAL: Could not unmount ... — processes are using it; unmount it on the Datasets page and re-run.` | A mounted filesystem in use cannot be swapped; the LUN is put back | Unmount it on the Datasets page and re-run |
+| `WARN: Left ... mounted — unmount failed (...)` followed by `WARN:   Mounted only to copy ...; unmount it on the Datasets page.` or `WARN:   Nothing was removed under ...; unmount ... on the Datasets page.` | A source dataset mounted only to read its snapshot, or the copy at its temporary mountpoint, could not be unmounted; the message carries `zfs unmount`'s own error | The dataset stays mounted; the second line names what to unmount on the Datasets page. A copy that stays mounted keeps its temporary directory and files |
+| `VERB: Unmounted ... (temporary mount from this run).` | A dataset this run mounted only to read or deliver files was put away again | Informational |
+| `WARN: The failed copy ... is still there — remove it on the Datasets page once nothing uses it.` | The copy of a failed build survived its own cleanup | Remove it on the Datasets page |
 | `FATAL: Could not load the key for ... from ...` | The copy-back's key did not load from the recorded location | Fix the key location, then re-run |
 | `FATAL: lib/paths.sh did not load; the state directory is unknown.` | The engine's bootstrap found no path layout | The install is incomplete; reinstall |
 | `FATAL: Could not rename ... to ... — re-run to finish.` | The swap stopped between two renames | Re-run the dialog's Migrate action to finish |
@@ -447,11 +450,13 @@ Audits and repairs `offsite-*` snapshot holds across online pools, and runs the 
 | `WARN: Override active (allow_offline_counterpart=Y): deleting ... while counterpart pool(s) ... are offline. ...` | Operator overrode the offline-counterpart refusal | Deletion proceeds; run `zfsauditholds` once the offline pool returns online |
 | `WARN: Cannot update counterpart hold on ... — locked by ....` / `WARN: Deletion of ... blocked — counterpart dataset ... is locked.` | Non-blocking write lock on an online counterpart dataset was refused; the holder is named | Deletion refused (`rc=6`); rerun once the locking operation finishes |
 | `INFO: Released counterpart hold '...' on ....` | The reciprocal `offsite-<local_pool>` hold on an online counterpart was released after local destruction succeeded | Informational |
-| `WARN: Failed to release counterpart hold '...' on ...; run zfsauditholds to reconcile.` | Releasing an online counterpart's reciprocal hold failed after local destruction | Run `zfsauditholds --fix` to reconcile |
+| `WARN: Failed to release counterpart hold '...' on ... (...); run zfsauditholds to reconcile.` | Releasing an online counterpart's reciprocal hold failed after local destruction. `zfs release`'s own error sits in the parentheses, which are left out when the command gave none | Run `zfsauditholds --fix` to reconcile |
 | `WARN: MISSING hold '...' on ... (...).` | Both pools in an `offsite` checkagainst row are online and carry the same `@offsite-*` snapshot, but the hold is missing | Run `zfsauditholds --fix` to apply missing holds |
 | `WARN: STALE hold '...' on ... (...).` | The named peer pool is online and has no matching counterpart snapshot (absent, GUID mismatch, or self-hold) | Run `zfsauditholds --fix` to release stale holds |
 | `WARN: Hold '...' on ... has matching snapshot ... on ..., but no Checkagainst entry links them; keeping hold.` | An online unconfigured peer carries a matching-GUID snapshot; kept for safety | Add a Checkagainst entry if the relationship is active |
 | `INFO: Offsite hold audit complete across pool(s) ...: N missing, M stale...` | Audit summary (lists skipped offline pools and unconfigured-pair warnings when present) | Informational; exit 0 when clean, 1 when findings exist |
+| `WARN: Failed to apply hold '...' on ...: ...` | `--fix` could not apply a missing hold. `zfs hold`'s own error follows the colon, which is left out when the command gave none | Counted as failed in the repair summary; resolve the error and rerun `zfsauditholds --fix` |
+| `WARN: Failed to release stale hold '...' on ... (...)` | `--fix` could not release a stale hold. `zfs release`'s own error sits in the parentheses, which are left out when the command gave none | Counted as failed in the repair summary; resolve the error and rerun `zfsauditholds --fix` |
 | `INFO: Offsite hold repair finished: N applied, M released, K failed.` | `--fix` summary after applying missing holds and releasing stale holds under dataset write locks | Informational; inspect any `WARN` lines if `failed > 0` |
 
 ### [offsite_page](../commands-and-modules/python-modules.md#offsite_pagepy)
@@ -707,7 +712,7 @@ VM configs' target+LUN references, never from dataset names.
 | `INFO: ✓ Marked for deferred destruction — the snapshot disappears when its holds are released.` | Guided remedy: `zfs destroy -d`; no hold was released | Informational |
 | `INFO: ✓ Unmounted ...` | Guided remedy: a snapshot automount was lazily unmounted, or a loop device partition was unmounted | Informational |
 | `INFO: ✓ Detached ...` | Guided remedy: a loop device was detached after its partitions were unmounted | Informational |
-| `WARN: Could not unmount ...` / `WARN: Could not detach ...` | Guided remedy: a partition of the loop device stayed mounted, or the detach was refused | The loop device stays attached; close what uses it and retry |
+| `WARN: Could not unmount ...` / `WARN: Could not detach ...` | Guided remedy: a partition of the loop device stayed mounted, or the detach was refused. The tool's own error follows after a colon, which is left out when the tool gave none | The loop device stays attached; close what uses it and retry |
 | `INFO: ✓ Interrupted receive discarded` | Guided remedy: `zfs receive -A` on explicit confirmation | Informational |
 | `WARN: iSCSI unplug helper unavailable — ...` | The sourcing context has no iSCSI library (snapshot-only callers) | Remove the LUN/backstore with targetcli, then retry |
 | `WARN: Could not detach ... / Could not release ... / Could not unmount ...` | A guided step failed; nothing else is attempted | Address the named step and retry |
@@ -847,6 +852,7 @@ GUI Retention tab actions: policy add/remove and the prune run (launched through
 | Message prefix | Meaning | Response |
 | -------------- | ------- | -------- |
 | `WARN: Retention policy for '...' already exists` | Add-policy duplicate gate | Add aborted |
+| `WARN: Add Retention Policy: the pool-name entry is missing` | The Add Policy dialog's pool box carries no text entry, so the pool name cannot be read | The dialog closes without running; nothing is saved |
 | `VERB: Created retention policy for pool: ...` | Policy seeded from `default` and saved | Prune list refreshed |
 | `INFO: Removed retention policy for pool: ...` | Policy deleted after Yes/No confirm (the pool falls back to `default`) | Prune list refreshed |
 | `WARN: Retention page not initialized` | Prune view widget missing | Prune aborted |
@@ -874,7 +880,18 @@ GUI Checkagainst tab (the table editor for [zfscheckagainst](#zfscheckagainst)).
 
 ## VM Archive and Lifecycle
 
-Scripts in this group share several templates: `FATAL: This script requires Proxmox VE (qm command not found).` (the `qm` tool is missing), `FATAL: Must run as root (use sudo)`, and `FATAL: vmid must be a number, got: ...` — all abort the script. `INFO: Aborted.` always means the operator answered no at a confirmation prompt and the script exits 0 without changes.
+Scripts in this group share several templates: `FATAL: This script requires Proxmox VE (qm command not found).` (the `qm` tool is missing), `FATAL: Must run as root (use sudo)`, and `FATAL: vmid must be a number, got: ...` — all abort the script. `INFO: Aborted.` always means the operator answered no at a confirmation prompt and the script exits 0 without changes. The interrupt messages of the payloads these scripts send to the storage node are listed under [node-lib.sh](#node-libsh).
+
+### [node-lib.sh](../commands-and-modules/modules.md#node-libsh)
+
+The node library ships each payload a script sends to the other node with a run tag, so an interrupt of the script stops that payload there. Every script that ships through `on_storage`, `on_compute` or `node_ssh_bash_s` logs these lines.
+
+| Message prefix | Meaning | Response |
+| -------------- | ------- | -------- |
+| `WARN: Interrupted: stopped N leftover process(es) on <host>` | A payload was still running on the other node when its sender stopped — the script was interrupted (Ctrl-C, TERM or HUP), or its ssh client was killed; the payload's processes were stopped | Informational; re-run when ready |
+| `VERB: Nothing of the interrupted run was left running on <host>` | A payload was still marked active when its sender stopped; nothing of that payload was found on the node | Informational |
+| `WARN: Could not stop the interrupted run on <host>` / `WARN:   Check <host> for leftover dd and zfs processes` | After an interrupt or a killed ssh client, the other node could not be reached or the stop failed; the payload may still be running | Check that host for `dd` and `zfs` processes and stop them before re-running |
+| `FATAL: node_ssh_bash_s expects 'root@<host> [env NAME=value...] bash -s' and then the payload's arguments (got: ...).` | A script called the transport with another command line | The call returns 8; the script's own handling of a failed payload applies |
 
 ### [archive-vm](../commands-and-modules/commands.md#archive-vm)
 
@@ -935,10 +952,8 @@ Never stops a running VM itself; the stopped-VM gate aborts instead.
 | `FATAL: Invalid rate limit '...' — use a rate value ...` | The entered rate limit is not a digits-plus-suffix rate value, the keyword `none`/`unlimited`, or an empty answer | Script aborts; re-run with e.g. 100M or `none` |
 | `FATAL: Could not read the saved archive rate limit` / `FATAL: Could not read the transfer rate limit answer` / `FATAL: Could not save the transfer rate limit to JSON config` | The rate prompt could not do its job: the saved default did not read, the answer did not read (no input to read), or the new default did not save; the config reader's or saver's own error line precedes | Script aborts; fix the config file or run from a terminal |
 | `WARN: Incomplete archive dataset from an interrupted run:` / `WARN: ... removing and re-archiving ...` | The dataset exists without its post-verification @archive snapshot — unverified leftover | Informational; it is destroyed and re-made automatically |
-| `FATAL: Cannot remove ... on <host>: ...` | Removing the unverified leftover was refused for a reason other than busy; the ZFS text follows | Script aborts; fix the cause named in the ZFS text and re-run |
+| `FATAL: Cannot remove ... on <host>: ...` | Removing the unverified leftover was refused for a reason other than busy; the ZFS text follows after the colon, which is left out when none could be kept | Script aborts; fix the cause named in the ZFS text and re-run |
 | `FATAL: ... on <host> is still in use` / `FATAL:   An interrupted copy may still run: zfs-diagnose-busy` | The leftover stayed busy for the whole 30-second retry; a copy from an interrupted run may still hold it open | Script aborts; run `zfs-diagnose-busy` on the named host, stop the holder, then re-run |
-| `WARN: Interrupted: stopped N leftover process(es) on <host>` | Ctrl-C (or TERM/HUP) during a two-node run; the run's processes on the other node were stopped | Informational; re-run when ready |
-| `WARN: Could not stop the interrupted run on <host>` / `WARN:   Check <host> for leftover dd and zfs processes` | After an interrupt, the other node could not be reached or the stop failed; its copy may still be running | Check that host for `dd` and `zfs` processes and stop them before re-running |
 | `INFO: ✓ Already archived (verified) — skipping: ...` | Re-run skip: the dataset carries @archive, a METHOD= sidecar, and the volblocksize its method implies | Informational |
 | `INFO: --- Step 3: Verifying archive ---` | Phase milestone; the verification gate begins | Informational |
 | `FATAL: MISSING dataset: ...` | Verification found an archive dataset absent (counted; the run aborts at the end of verification) | Check the transfer messages above |
@@ -1652,7 +1667,7 @@ online pool (two-node only; silently no-ops in single-node mode).
 | `WARN: ... does not lead to dataset ... (findmnt: ...) — leftover directory or shadowed mount; pool ... skipped` | ZFS reports the dataset mounted, but the mountpoint path leads to another filesystem: a directory left behind by an unmounted dataset, or a later mount over an ancestor. A write would land in the wrong filesystem | Run **Repair Mount Order** on the Dashboard for a shadowed mount, or remove the leftover directory; then rerun |
 | `WARN: Could not verify the mountpoint of ... (findmnt gave no answer) — pool ... skipped` | The mount table gave no answer for the dataset's path | Check that `findmnt` (util-linux) is installed, then rerun |
 | `WARN: Left ... mounted — other mount(s) sit beneath ...; unmount it yourself once they are gone` | A dataset mounted for this run has mounts beneath its path, and `zfs unmount` would take them down too | Unmount what sits beneath, then `zfs unmount` the dataset yourself |
-| `WARN: Left ... mounted — unmount failed (...)` | The run mounted the dataset, but `zfs unmount` refused (the message carries its error text) | Unmount it yourself once whatever holds it is gone |
+| `WARN: Left ... mounted — unmount failed (...)` | The run mounted the dataset, but `zfs unmount` refused (the message carries its error text, which is left out when it could not be kept) | Unmount it yourself once whatever holds it is gone |
 | `WARN: Could not create a temp file next to ...` / `WARN: Could not stage ... (...)` / `WARN: Could not install ... (...)` | An atomic install step failed for one pool's map (the message carries the tool's error text) | That pool keeps its previous map; check free space/permissions and rerun |
 | `INFO: ✓ State map written to .../zfsutilities` / `INFO: ✓ State map written to ... pool(s)` | Per-pool and final write confirmations | Informational |
 | `LOSS: target ... LUN ... -> ... would be lost while still expected` (stdout lines) | Map-loss fence, per-loss detail lines: a `(iqn, lun) → backstore` mapping the newest pool map records would disappear from the new state while its backstore is still in the manifest (or the manifest is absent/empty with backstores live) — the count floor passes this shape when every backstore is loaded but few are mapped | The pool map was NOT overwritten; restore the missing mappings (load keys/import pools, or run `sudo reconcile-iscsi-state`), or rerun with `--force` to record it deliberately |
@@ -2380,7 +2395,7 @@ GUI Datasets tab tree and the gated details/send-to-log actions.
 | `INFO: Details for hold '...' on ...@... (hold) ...` | Gated details dump for a hold row (tag, snapshot, dataset) | Informational |
 | `WARN: Error reading details for ...: ...` | The property query failed for the item | Details dump aborted |
 | `INFO: Details for ... (...)   ...: ...` | Gated details dump for a pool/dataset/snapshot: header plus sorted property lines | Informational |
-| `WARN: Could not hide the snapshot devices of ...: ...` | At the first tree refresh of a GUI start, a volume left with exposed snapshot devices could not be released; the reason follows | Informational; the volume stays recorded for the next GUI start |
+| `WARN: Could not hide the snapshot devices of ...: ...` | At the first tree refresh of a GUI start, a volume left with exposed snapshot devices could not be released — its release failed, or its dataset lock was held; the reason follows | Informational; the volume stays recorded for the next GUI start |
 
 ### [dataset_actions](../commands-and-modules/python-modules.md#dataset_actionspy)
 
@@ -2426,7 +2441,7 @@ GUI Datasets tab actions: snapshot, delete (with hold gate), holds, rollback, br
 | `VERB: Mounted ...` | Dataset mounted via `zfs mount` under a dataset lock | Continue |
 | `WARN: Error checking mount state for ...: ...` | The mounted/canmount property lookup raised while planning mounts | That snapshot's parent-mount offer/recovery skipped |
 | `WARN: Cannot mount ...: could not expose the snapshot devices of ...` / `WARN: Cannot mount ...: could not record the snapdev setting of ...` / `WARN: Cannot mount ...: could not read snapdev on ... (...)` | Mounting a volume snapshot needs the volume's snapshot devices, and the volume's `snapdev` could not be read, recorded, or set to `visible` | That snapshot's mount aborted; the volume is unchanged |
-| `WARN: Cannot mount ...: its device did not appear` | The volume's `snapdev` was set to `visible`, but the snapshot's device did not appear within the wait | That snapshot's mount aborted |
+| `WARN: Cannot mount ...: its device did not appear` | The volume's `snapdev` was set to `visible`, but the snapshot's device did not appear within the ten-second wait | That snapshot's mount aborted; the volume's own `snapdev` setting is restored |
 | `WARN: ... is the live disk of running VM ...` | Mount was asked for the live device of a volume whose VM is running; a dialog offers the volume's newest snapshot instead, or to take one | The live disk is never attached; the chosen snapshot is mounted, or the refusal is shown in the dialog |
 | `WARN: Could not list the snapshots of ...: ...` | The newest snapshot of a running VM's volume could not be read; the dialog offers to take a snapshot | Continue with the offer |
 | `WARN: Could not check whether a VM runs on ...: ...` | The running-VM check itself failed, so the volume is attached as a live device | Informational; the attach proceeds |
@@ -2438,7 +2453,7 @@ GUI Datasets tab actions: snapshot, delete (with hold gate), holds, rollback, br
 | `VERB: Mounted snapshot ...` | Snapshot automount verified | Continue |
 | `WARN: Error mounting snapshot ...: ...` | Unexpected exception resolving/mounting the snapshot | Aborted |
 | `WARN: Not all parent datasets mounted; selected snapshots that remain blocked will report warnings below.` | After the Mount All dialog, some parent mounts failed | A warning dialog names the refused parent mounts; blocked snapshots warn individually |
-| `WARN: Error attaching ... to a loop device` / `Error attaching loop device for ...: ...` / `cannot attach loop device for ...: ...` | Loop attach failed (no device, subprocess error, or lock conflict), for a volume or one of its snapshots | Loop-mount aborted |
+| `WARN: Error attaching ... to a loop device` / `Error attaching loop device for ...: ...` / `cannot attach loop device for ...: ...` | Loop attach failed (no device, subprocess error, or lock conflict), for a volume or one of its snapshots | Loop-mount aborted; for a volume snapshot the volume's own `snapdev` setting is restored |
 | `INFO: Attached ... to read-only loop device ...` | The volume — or one of its snapshots — was attached to a loop device | Row children reloaded |
 | `WARN: Cannot mount ...: no filesystem detected` / `WARN: Cannot mount ...: holds ..., not a filesystem` | The loop partition has no detectable filesystem, or holds a signature that is not one (a swap area, an LVM physical volume, an encrypted container) | Partition mount aborted |
 | `WARN: Error creating mountpoint ...: ...` | Creating the partition mountpoint directory failed | Partition mount aborted |
@@ -2483,7 +2498,7 @@ GUI Datasets tab actions: snapshot, delete (with hold gate), holds, rollback, br
 | `INFO: Detached ... from loop device ...` | Volume or volume snapshot detach completed | Row children reloaded |
 | `WARN: kernel logged N errors while attached. <next step>` / `WARN: kernel: ...` | A detach reviewed the kernel messages logged since the loop device was attached and found errors; up to three are quoted | Informational; the next step names a snapshot of the volume, or the pool health check |
 | `INFO: N 'unable to release extent buffer' lines: the kernel freed memory those errors left behind; nothing was written.` | Bookkeeping lines followed the errors above at unmount | Informational |
-| `WARN: could not restore snapdev on ...; the snapshot devices of ... stay exposed` | The snapshot detached, but the volume's own `snapdev` setting could not be restored | The volume stays recorded; the next GUI start retries |
+| `WARN: could not restore snapdev on ...; the snapshot devices of ... stay exposed` | A volume snapshot detached — or its mount failed after the devices were exposed — and the volume's own `snapdev` setting could not be restored | The volume stays recorded; the next GUI start retries |
 
 ### [zvol_snapshot_devices](../commands-and-modules/python-modules.md#zvol_snapshot_devicespy)
 
@@ -2960,6 +2975,7 @@ Shared GUI widgets and helpers: tree-row loading, destroy-busy diagnosis, width 
 | -------------- | ------- | -------- |
 | `WARN: Could not load loop partitions for ...: ...` | Zvol loop-device partition listing failed | The zvol shows without partitions |
 | `WARN: Could not load snapshots for ...: ...` / `Could not load children for ...: ...` | Snapshot/child listing failed for the row | Those children stay unloaded |
+| `WARN: Could not read the attached loop devices of ...` | The loop-device listing failed while a volume's snapshot rows were loaded | Those snapshot rows are drawn unmounted; Mount and Unmount ask the listing again when clicked |
 | `WARN: ZFS reported: ...` | Raw ZFS stderr from a failed destroy, replayed for diagnosis | Diagnosis output follows |
 | `WARN: Diagnosing why ... cannot be destroyed...` | Header of the busy-dataset diagnosis after a destroy failure | Diagnostic output follows |
 | `WARN:   → ...` | One detected specific cause why the target is busy | Resolve per the paired action line |

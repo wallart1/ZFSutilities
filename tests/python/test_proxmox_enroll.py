@@ -73,6 +73,20 @@ def _make_app(runner=None):
     return app
 
 
+def _lock_stand_in():
+    """A lock manager that grants every lock and records what was released.
+
+    The offer's dialog tests drive the dialog's answer, not the lock manager.
+    The real one writes under the root-owned lock root, which the test
+    harness redirects and a direct ``python3 -m unittest`` run does not: the
+    write is then refused, the offer declines, and five tests fail for a
+    reason that is neither the code nor the test.
+    """
+    zlm = MagicMock()
+    zlm.acquire.return_value = "/locks/newpool.lock"
+    return zlm
+
+
 class TestPureHelpers(unittest.TestCase):
     def test_derive_storage_id_single_node_uses_pool_name(self):
         pe = _import_enroll()
@@ -348,6 +362,7 @@ class TestOfferDialog(unittest.TestCase):
         stack.enter_context(patch.object(ie, "update_disks_button_sensitivity"))
         stack.enter_context(patch.object(ie, "refresh_disks_page"))
         stack.enter_context(patch.object(ie, "on_pools_refresh"))
+        stack.enter_context(patch.object(ie, "zlm", _lock_stand_in()))
         return stack
 
     def test_offer_dialog_entry_carries_tooltip(self):

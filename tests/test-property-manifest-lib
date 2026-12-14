@@ -1017,6 +1017,37 @@ test_finish_warns_when_the_unmount_fails() {
 (cannot unmount '$store': pool or dataset is busy)"
 }
 
+test_finish_unmounts_without_an_error_file() {
+    test_start "with nowhere to keep a refusal's text, the unmount still runs and WARNs"
+
+    reset_state
+    _lock_mocks_record
+    propmanifest_capture tank/src/data backup '@daily-20261102T0500Z-d' || true
+    local store="backup/tank/zfsutilities-manifests"
+    _pmock_unmount_rc=1
+    : > "$_zfs_capture_file"
+    TMPDIR="$_zfs_capture_file.no-dir" propmanifest_finish
+    _lock_mocks_default
+    if [[ "$(grep -c -F -- "zfs unmount $store" "$_zfs_capture_file")" != "1" ]]; then
+        test_fail "the unmount did not run without an error file"
+        return
+    fi
+    if [[ -n "$_propmanifest_mounted" ]]; then
+        test_fail "the record must clear"
+        return
+    fi
+    # No text in parentheses after "unmount failed": there was nowhere to
+    # keep it.
+    local warned
+    warned=$(get_log)
+    if [[ "$warned" != *"WARN: Left $store mounted — unmount failed"* \
+        || "$warned" == *"unmount failed ("* ]]; then
+        test_fail "the WARN lacks its text or carries a detail it cannot have; log: $warned"
+        return
+    fi
+    test_pass
+}
+
 test_finish_quiet_when_already_unmounted() {
     test_start "'not currently mounted' is the goal state reached, not a failure"
 
@@ -1129,6 +1160,7 @@ test_finish_unmounts_what_we_mounted
 test_finish_unmounts_directly_without_a_lock_manager
 test_finish_skips_preexisting_mount
 test_finish_warns_when_the_unmount_fails
+test_finish_unmounts_without_an_error_file
 test_finish_quiet_when_already_unmounted
 test_finish_warns_naming_the_holder_when_the_lock_is_refused
 test_mount_arms_exit_trap

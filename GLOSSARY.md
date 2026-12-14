@@ -261,6 +261,14 @@ store exists only on the destination, and an archived VM's live datasets
 are gone while their backups remain. An absent counterpart protects
 nothing, so it never blocks deletion on its own.
 
+## critical script
+
+One of a short list of commands that `deploy-version` looks for in a
+freshly deployed version — `zfs-send-receive`, `zfsdelsnap`,
+`zfsauditholds` and a few others. Scheduled runs and other scripts
+depend on them, so a version without one is incomplete: `deploy-version`
+warns and names each script it misses.
+
 ## D-state
 
 A process sleeping so deeply that nothing can interrupt it — the state
@@ -396,6 +404,16 @@ controls; pages whose rows come from config or system state keep their
 blocked verdict when empty, because cold-start emptiness is coverage,
 not starvation. A failed ensure keeps the blocked verdict too — it
 never fails an item. Related: response profile, world variant.
+
+## exit trap
+
+A command bash runs when a script ends, whether it finishes or calls
+`exit`. A signal that kills the script outright skips the trap. The
+scripts in this repository never assign `trap … EXIT` themselves: each
+adds its cleanup to one list with `append_exit_trap` (from `bashinit`),
+so every part's cleanup keeps its place beside the others. A cleanup
+armed inside a subshell runs only in that subshell, and a test suite
+that sources such a script puts the list back at each test reset.
 
 ## exit-status bits (smartctl)
 
@@ -1081,13 +1099,15 @@ history.
 ## print-once marker
 
 A tiny file that lets a script log a message only once per run. The
-retention safety check (`zfscheckagainst`) writes one under `/tmp` for
-each message it would otherwise repeat for every snapshot. The file is
-keyed by the calling process's PID, and the callers remove it when they
+retention safety check (`zfscheckagainst`) writes one in the
+[run dir](#run-dir)'s `checkagainst` folder for each message it would
+otherwise repeat for every snapshot. The file is keyed by the calling
+process's PID and start time, and the callers remove it when they
 exit. The keyed message then appears once at its normal level and again
 only when verbose logging is on. A marker that survives its run — after
-a crash, or when a caller forgets the cleanup — silences that message
-for the next process that happens to reuse the PID.
+a crash, or when a caller forgets the cleanup — cannot silence that
+message for a later process: a reused PID never carries the earlier
+process's start time.
 
 ## probe
 
@@ -1365,6 +1385,15 @@ serializes journeys and template builds, which share the lab's ports,
 guests and RAM. The full-suite run lock serializes full
 `tests/run-tests` runs, which take the whole dev host's cores and
 memory; a run that names suites takes no lock.
+
+## run tag
+
+A marker that `lib/node-lib.sh` puts in the environment of each payload
+a script ships to the other node (`ZFSU_RUN_ID=<random id>`). When the
+sending script is interrupted, or its ssh client is killed, a second
+connection stops every process on the node that carries the tag. A raw
+`ssh … bash -s` here-document carries no tag, so nothing stops its
+payload; `node_ssh_bash_s` ships the same here-document with one.
 
 ## salvage
 

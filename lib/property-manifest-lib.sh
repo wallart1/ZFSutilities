@@ -428,16 +428,18 @@ function propmanifest_finish {
     # stderr goes to a file, not a command substitution: the unmount must
     # run in this shell — a stateful test double of zfs could not record
     # its effects from inside one — and the error text is still captured.
-    uerr_file=$(mktemp "${TMPDIR:-/tmp}/propmanifest_unmount_err.XXXXXX")
+    # Without a file (/dev/null stands in) the unmount runs all the same.
+    uerr_file=$(mktemp "${TMPDIR:-/tmp}/propmanifest_unmount_err.XXXXXX") || uerr_file=/dev/null
     if ! zfs unmount "$mds" 2>"$uerr_file"; then
         uerr=$(<"$uerr_file")
+        uerr="${uerr%%$'\n'*}"
         if [[ "$uerr" != *"not currently mounted"* ]]; then
-            log_msg "WARN: Left ${mds} mounted — unmount failed (${uerr%%$'\n'*})"
+            log_msg "WARN: Left ${mds} mounted — unmount failed${uerr:+ ($uerr)}"
         fi
     else
         log_verb "Unmounted ${mds} (temporary mount from this run)"
     fi
-    rm -f -- "$uerr_file"
+    [[ "$uerr_file" == /dev/null ]] || rm -f -- "$uerr_file"
     _propmanifest_mounted=""
     [[ -n "$lock_id" ]] && zfslock_release "$lock_id"
     return 0

@@ -1519,7 +1519,7 @@ def create_dashboard_page(app):
     # clamp the page box to the window height and crush every table
     # window toward that minimum (memory-page idiom).
     viewport = scrolled.get_child()
-    if hasattr(viewport, "set_vscroll_policy"):
+    if viewport is not None and hasattr(viewport, "set_vscroll_policy"):
         viewport.set_vscroll_policy(Gtk.ScrollablePolicy.NATURAL)
 
     # Title

@@ -790,11 +790,58 @@ migrate_dataset_rsync_rate() {
     return 0
 }
 
-# Unmount a source filesystem this run mounted only to read its snapshot.
+# Unmount dataset $1 and WARN when it stays mounted; "not currently
+# mounted" is the goal state already reached. The error text is captured
+# through a file, not a command substitution: the unmount must run in this
+# shell (a stateful test double of zfs could not record its effects from
+# inside one). Returns 1 when the dataset is left mounted.
+migrate_dataset_unmount_warned() {
+    local err="" err_file rc=0
+    # Without a file (/dev/null stands in) the unmount runs all the same.
+    err_file=$(mktemp "${TMPDIR:-/tmp}/migrate_dataset_unmount_err.XXXXXX") || err_file=/dev/null
+    if ! zfs unmount "$1" 2>"$err_file"; then
+        err=$(<"$err_file")
+        err="${err%%$'\n'*}"
+        if [[ "$err" != *"not currently mounted"* ]]; then
+            log_msg "WARN: Left $1 mounted — unmount failed${err:+ (${err})}."
+            rc=1
+        fi
+    else
+        log_verb "Unmounted $1 (temporary mount from this run)."
+    fi
+    [[ "$err_file" == /dev/null ]] || rm -f -- "$err_file"
+    return "$rc"
+}
+
+# Unmount a source filesystem this run mounted only to read its snapshot
+# ($2 yes when this run did the mounting). A refused unmount leaves it
+# mounted and says so — the property-manifest store's close contract
+# (propmanifest_finish): a mount left behind is a WARN, never a failure.
 migrate_dataset_release_source_mount() {
     if [[ "$2" == "yes" ]]; then
-        zfs unmount "$1" 2>/dev/null || true
+        migrate_dataset_unmount_warned "$1" \
+            || log_msg "WARN:   Mounted only to copy $1; unmount it on the Datasets page."
     fi
+    return 0
+}
+
+# Put away the staging copy's temporary mountpoint: unmount the copy $1,
+# then remove the directory $2. The unmount runs first and a refusal stops
+# the removal: while the copy is mounted there, removing the directory
+# would delete its files through the mount — the verified copy, or after
+# the swap the original's replacement. The directory goes with rmdir,
+# which cannot cross a mount either way. A copy that no longer exists
+# under $1 (swapped in, or destroyed) has nothing to unmount.
+migrate_dataset_release_copy_mount() {
+    local mnt="${2:-}" released=yes
+    [[ -n "$mnt" && -d "$mnt" ]] || return 0
+    if migrate_dataset_exists "$1"; then
+        if ! migrate_dataset_unmount_warned "$1"; then
+            log_msg "WARN:   Nothing was removed under $mnt; unmount $1 on the Datasets page."
+            released=no
+        fi
+    fi
+    [[ "$released" == "yes" ]] && rmdir -- "$mnt" 2>/dev/null || true
     return 0
 }
 
@@ -823,7 +870,9 @@ zfs_migrate_dataset_copy_filesystem() {
             return 1
         fi
         we_mounted="yes"
-        append_exit_trap "zfs unmount '$src' 2>/dev/null || true"
+        # A run interrupted before the release above still puts the mount
+        # away on exit; one WARN line if it is refused there too.
+        append_exit_trap "migrate_dataset_unmount_warned '$src' || true"
     fi
     snap_dir="$mountpoint/.zfs/snapshot/$snap"
     if [[ ! -d "$snap_dir" ]]; then
@@ -922,18 +971,21 @@ zfs_migrate_dataset_build_failed() {
     local copy_mount
     local snapdev_prev
     log_msg "WARN: Removing the failed copy and the migration snapshot."
-    zfs unmount "$destfs" 2>/dev/null || true
+    copy_mount=$(migrate_dataset_state_get copy_mount)
+    migrate_dataset_release_copy_mount "$destfs" "$copy_mount"
     zfs destroy -r "$destfs" 2>/dev/null || true
+    if migrate_dataset_exists "$destfs"; then
+        log_msg "WARN: The failed copy $destfs is still there — remove it on the" \
+            "Datasets page once nothing uses it."
+    fi
     migrate_dataset_cleanup_parents
     snapdev_prev=$(migrate_dataset_state_get snapdev_prev)
     if [[ -n "$snapdev_prev" ]] && migrate_dataset_exists "$sourcefs" \
             && [[ "$(migrate_dataset_prop "$sourcefs" snapdev)" == "visible" ]]; then
         zfs set "snapdev=$snapdev_prev" "$sourcefs" 2>/dev/null || true
     fi
-    copy_mount=$(migrate_dataset_state_get copy_mount)
     migrate_dataset_remove_holds_files
     migrate_dataset_state_remove
-    rm -rf "${copy_mount:-}" 2>/dev/null || true
     zfs destroy "$sourcefs@$snapname" 2>/dev/null || true
 }
 
@@ -1061,7 +1113,7 @@ zfs_migrate_dataset_build() {
     else
         copy_mount=$(mktemp -d "${TMPDIR:-/tmp}/zfsutilities-migrate-copy.XXXXXX")
         migrate_dataset_state_set copy_mount "$copy_mount"
-        append_exit_trap "rm -rf '$copy_mount'"
+        append_exit_trap "migrate_dataset_release_copy_mount '$destfs' '$copy_mount'"
         zfs_migrate_dataset_create filesystem "$destfs" "" "$copy_mount" || {
             zfs_migrate_dataset_build_failed
             return 1
@@ -1085,8 +1137,9 @@ zfs_migrate_dataset_build() {
         fi
     fi
     if [[ "$kind" == "filesystem" ]]; then
-        zfs unmount "$destfs" 2>/dev/null || true
-        rm -rf "${copy_mount:-}" 2>/dev/null || true
+        # A copy left mounted (WARN above) still swaps in: restoring the
+        # original's mountpoint moves the mount off the temporary directory.
+        migrate_dataset_release_copy_mount "$destfs" "$copy_mount"
     fi
     migrate_dataset_state_set phase staged
     migrate_dataset_state_set staged_used "$(migrate_dataset_bytes "$destfs" used)"
@@ -1155,7 +1208,9 @@ zfs_migrate_dataset_conclude() {
     target=$(migrate_dataset_state_get blocksize)
     copy_mount=$(migrate_dataset_state_get copy_mount)
     migrate_dataset_state_remove
-    rm -rf "${copy_mount:-}" 2>/dev/null || true
+    # The copy answers to the original's name now; the release only removes
+    # the empty directory, never a mount.
+    migrate_dataset_release_copy_mount "$destfs" "$copy_mount"
     log_msg "INFO: ✓ $sourcefs rewritten ($1; block size $before → $target)."
     if [[ "$policy" == "keep" ]]; then
         log_msg "INFO: The pre-migrate copy is kept as $keptfs — delete it on the" \
@@ -1508,7 +1563,8 @@ zfs_migrate_dataset_discard() {
     migrate_dataset_lock w "$sourcefs" || return 1
     migrate_dataset_lock x "$destfs" "$keptfs" || return 1
     log_msg "INFO: Discarding the copy $destfs and $sourcefs@$snapname."
-    zfs unmount "$destfs" 2>/dev/null || true
+    copy_mount=$(migrate_dataset_state_get copy_mount)
+    migrate_dataset_release_copy_mount "$destfs" "$copy_mount"
     if migrate_dataset_exists "$destfs"; then
         zfs destroy -r "$destfs" || { log_msg "FATAL: Could not remove $destfs."; return 1; }
     fi
@@ -1523,7 +1579,6 @@ zfs_migrate_dataset_discard() {
             || log_msg "WARN: Could not remove $sourcefs@$snapname (held?)."
     fi
     snapdev_prev=$(migrate_dataset_state_get snapdev_prev)
-    copy_mount=$(migrate_dataset_state_get copy_mount)
     if [[ -n "$snapdev_prev" ]] && migrate_dataset_exists "$sourcefs" \
             && [[ "$(migrate_dataset_prop "$sourcefs" snapdev)" == "visible" ]]; then
         zfs set "snapdev=$snapdev_prev" "$sourcefs" 2>/dev/null || true
@@ -1536,7 +1591,8 @@ zfs_migrate_dataset_discard() {
         migrate_dataset_iscsi_reattach "$sourcefs"
     fi
     migrate_dataset_remove_holds_files
-    rm -rf "${copy_mount:-}" 2>/dev/null || true
+    # The copy is gone; this removes the directory a refused unmount kept.
+    migrate_dataset_release_copy_mount "$destfs" "$copy_mount"
     migrate_dataset_state_remove
     log_msg "INFO: ✓ Discarded; $sourcefs is unchanged."
     return 0

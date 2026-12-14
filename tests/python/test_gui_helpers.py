@@ -2,6 +2,8 @@
 
 import re
 import unittest
+from types import SimpleNamespace
+from typing import ClassVar
 from unittest.mock import MagicMock, patch
 from unittest.mock import call as mock_call
 
@@ -56,6 +58,95 @@ class TestGetMountedSnapshots(unittest.TestCase):
 
         with patch.object(gui_helpers.subprocess, "run", side_effect=FileNotFoundError):
             self.assertEqual(gui_helpers.get_mounted_snapshots(), set())
+
+
+class TestLoadDatasetChildren(unittest.TestCase):
+    """load_dataset_children derives each row's mounted flag the way the page does."""
+
+    _VOLUME = "tank/vm-100-disk-0"
+    _SNAP = f"{_VOLUME}@snap1"
+    # Device id of each device the loop listing can name (the ids a block
+    # device carries on a real host, where the listing names /dev/zdN).
+    _DEVICES: ClassVar[dict[str, int]] = {
+        f"/dev/zvol/{_SNAP}": 230 * 256 + 16,
+        f"/dev/zvol/{_VOLUME}/child": 230 * 256 + 31,
+    }
+
+    class _Store:
+        """A tree store that keeps every appended row by its name."""
+
+        def __init__(self, parent_type):
+            self.parent_type = parent_type
+            self.rows = {}
+
+        def get_value(self, _iter, column):
+            assert column == 2
+            return self.parent_type
+
+        def append(self, _parent, row):
+            self.rows[row[0]] = row
+            return MagicMock()
+
+    def _run(self, parent_type, attached_ids, mounted_snaps=frozenset()):
+        gui_helpers = _import_gui_helpers()
+        repo = MagicMock()
+        repo.list_snapshots.return_value = [
+            SimpleNamespace(
+                name=self._SNAP,
+                creation="-",
+                ds_type="snapshot",
+                used="-",
+                avail="-",
+                refer="-",
+                clones="-",
+            )
+        ]
+        repo.list_datasets.return_value = [
+            SimpleNamespace(
+                name=f"{self._VOLUME}/child",
+                creation="-",
+                ds_type="volume",
+                used="-",
+                avail="-",
+                refer="-",
+                origin="-",
+                mounted="-",
+            )
+        ]
+        repo.loop_attached_backing_ids.return_value = attached_ids
+        store = self._Store(parent_type)
+        with (
+            patch.object(gui_helpers, "get_mounted_snapshots", return_value=set(mounted_snaps)),
+            patch.object(gui_helpers, "block_device_id", side_effect=self._DEVICES.get),
+        ):
+            gui_helpers.load_dataset_children(store, MagicMock(), self._VOLUME, repo=repo)
+        return store.rows
+
+    def test_volume_snapshot_row_is_mounted_while_its_loop_is_attached(self):
+        rows = self._run("volume", {self._DEVICES[f"/dev/zvol/{self._SNAP}"]})
+
+        self.assertTrue(rows["@snap1"][8])
+        # Another volume under the same parent is judged by its own device.
+        self.assertFalse(rows["child"][8])
+
+    def test_volume_snapshot_row_is_unmounted_with_nothing_attached(self):
+        rows = self._run("volume", set())
+
+        self.assertFalse(rows["@snap1"][8])
+
+    def test_unreadable_loop_listing_leaves_a_volume_snapshot_unmounted(self):
+        rows = self._run("volume", None)
+
+        self.assertFalse(rows["@snap1"][8])
+
+    def test_filesystem_snapshot_row_follows_the_mount_listing(self):
+        mounted = self._run("filesystem", set(), mounted_snaps={self._SNAP})
+        self.assertTrue(mounted["@snap1"][8])
+
+        # A loop attached to that device is not what mounts a filesystem's
+        # snapshot: the mount listing alone decides.
+        not_mounted = self._run("filesystem", {self._DEVICES[f"/dev/zvol/{self._SNAP}"]})
+        self.assertFalse(not_mounted["@snap1"][8])
 
 
 class TestAddVarRow(unittest.TestCase):

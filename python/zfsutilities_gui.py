@@ -1178,8 +1178,8 @@ class ZFSUtilitiesWindow(Gtk.ApplicationWindow):
             transient_for=self,
             flags=0,
         )
-        dialog.add_button(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL)
-        dialog.add_button(Gtk.STOCK_OK, Gtk.ResponseType.OK)
+        dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        dialog.add_button("OK", Gtk.ResponseType.OK)
         dialog.set_default_size(400, -1)
 
         box = dialog.get_content_area()
@@ -1297,8 +1297,8 @@ class ZFSUtilitiesWindow(Gtk.ApplicationWindow):
             transient_for=self,
             flags=0,
         )
-        dialog.add_button(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL)
-        dialog.add_button(Gtk.STOCK_OK, Gtk.ResponseType.OK)
+        dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        dialog.add_button("OK", Gtk.ResponseType.OK)
         dialog.set_default_size(460, -1)
 
         box = dialog.get_content_area()

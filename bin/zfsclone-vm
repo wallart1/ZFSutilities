@@ -372,7 +372,7 @@ for key in "${disk_keys[@]}"; do
 
     log_msg "INFO: Cloning ${key} (target=${target}, LUN ${old_lun})..."
 
-    new_lun=$(ssh root@"$storage_host" bash -s "$target" "$srcvmid" "$dstvmid" \
+    new_lun=$(node_ssh_bash_s root@"$storage_host" bash -s "$target" "$srcvmid" "$dstvmid" \
         "$old_lun" "$snap_suffix" \
     << 'SSHEOF'
 mydir=$(realpath /usr/local/lib/zfsutilities/current/bin)

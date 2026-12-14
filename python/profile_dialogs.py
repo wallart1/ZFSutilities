@@ -595,7 +595,7 @@ def show_manage_profiles_dialog(app):
         "Manage Workload Profiles",
         app,
         [
-            (Gtk.STOCK_CLOSE, Gtk.ResponseType.CLOSE),
+            ("Close", Gtk.ResponseType.CLOSE),
         ],
         default_response=Gtk.ResponseType.CLOSE,
         size=(700, 500),
@@ -818,8 +818,8 @@ def show_profile_editor_dialog(app, name=None):
         "Edit Profile" if is_edit else "Add Profile",
         app,
         [
-            (Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL),
-            (Gtk.STOCK_OK, Gtk.ResponseType.OK),
+            ("Cancel", Gtk.ResponseType.CANCEL),
+            ("OK", Gtk.ResponseType.OK),
         ],
         default_response=Gtk.ResponseType.OK,
         size=(500, 600),
@@ -1073,8 +1073,8 @@ def show_apply_profile_dialog(app, datasets, pool_has_special=False):
         "Apply Profile",
         app,
         [
-            (Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL),
-            (Gtk.STOCK_OK, Gtk.ResponseType.OK),
+            ("Cancel", Gtk.ResponseType.CANCEL),
+            ("OK", Gtk.ResponseType.OK),
         ],
         default_response=Gtk.ResponseType.OK,
         size=(700, 500),
@@ -1379,7 +1379,7 @@ def show_add_profile_dialog(app, tab_type, config_dict, on_success=None, dry_run
     dlg = create_dialog(
         "Add Profile to Schedule",
         app,
-        [(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL), (Gtk.STOCK_OK, Gtk.ResponseType.OK)],
+        [("Cancel", Gtk.ResponseType.CANCEL), ("OK", Gtk.ResponseType.OK)],
         default_response=Gtk.ResponseType.OK,
     )
     content = dlg.get_content_area()
@@ -1556,7 +1556,7 @@ def show_recall_profile_dialog(app, tab_type, on_select):
     dlg = create_dialog(
         "Recall Profile",
         app,
-        [(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL), ("Recall", Gtk.ResponseType.OK)],
+        [("Cancel", Gtk.ResponseType.CANCEL), ("Recall", Gtk.ResponseType.OK)],
         default_response=Gtk.ResponseType.OK,
     )
     recall_btn = dlg.get_widget_for_response(Gtk.ResponseType.OK)

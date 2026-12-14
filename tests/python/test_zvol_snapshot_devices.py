@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -353,7 +354,7 @@ class TestReconcile(_StateFileCase):
 
         reasons = zsd.reconcile_volume_snapshots(repo, self.state_path)
 
-        self.assertEqual(reasons, ["could not restore snapdev on tank/b"])
+        self.assertEqual(reasons, [("tank/b", "could not restore snapdev on tank/b")])
         self.assertEqual(
             zsd.load_exposures(self.state_path), {"tank/a": _DEFAULT, "tank/b": _DEFAULT}
         )
@@ -364,6 +365,62 @@ class TestReconcile(_StateFileCase):
         self.assertEqual(zsd.reconcile_volume_snapshots(repo, self.state_path), [])
 
         repo.get_property_source.assert_not_called()
+
+    def test_holds_the_given_lock_around_each_release(self):
+        repo = _repo(value="visible", source="local")
+        zsd.save_exposures({"tank/a": _DEFAULT, "tank/b": _DEFAULT}, self.state_path)
+        events = []
+
+        @contextmanager
+        def _lock(volume):
+            events.append(f"lock {volume}")
+            try:
+                yield
+            finally:
+                events.append(f"unlock {volume}")
+
+        real_release = zsd.release_volume_snapshots
+
+        def _release(_repo, volume, state_path=None):
+            events.append(f"release {volume}")
+            return real_release(_repo, volume, state_path)
+
+        with patch.object(zsd, "release_volume_snapshots", side_effect=_release):
+            reasons = zsd.reconcile_volume_snapshots(repo, self.state_path, lock=_lock)
+
+        self.assertEqual(reasons, [])
+        self.assertEqual(
+            events,
+            [
+                "lock tank/a",
+                "release tank/a",
+                "unlock tank/a",
+                "lock tank/b",
+                "release tank/b",
+                "unlock tank/b",
+            ],
+        )
+
+    def test_a_volume_whose_lock_cannot_be_had_stays_recorded(self):
+        repo = _repo(value="visible", source="local")
+        zsd.save_exposures({"tank/a": _DEFAULT, "tank/b": _DEFAULT}, self.state_path)
+
+        @contextmanager
+        def _lock(volume):
+            # The lock manager's own shape: the refusal comes when the lock
+            # is entered, not when it is asked for.
+            if volume == "tank/a":
+                raise RuntimeError("held by a backup")
+            yield
+
+        reasons = zsd.reconcile_volume_snapshots(repo, self.state_path, lock=_lock)
+
+        self.assertEqual(reasons, [("tank/a", "could not lock tank/a (held by a backup)")])
+        # The other volume's recorded setting is the default one, so its
+        # local override is removed; the locked volume is not touched.
+        repo.inherit_property.assert_called_once_with("tank/b", "snapdev")
+        repo.set_property.assert_not_called()
+        self.assertEqual(zsd.load_exposures(self.state_path), {"tank/a": _DEFAULT})
 
 
 if __name__ == "__main__":

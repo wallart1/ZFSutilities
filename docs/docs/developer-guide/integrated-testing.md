@@ -489,6 +489,10 @@ under a pinned `ZFSCONFIG_PATH` against survey-owned state,
 with per-command recipes whose depth (full flow vs
 argument-validation surface) is disclosed per item.
 
+A CLI row of the selection list carries an empty `page` column. The
+stage that runs the CLI items keeps that column's place, so each item
+runs with the response profile its archive drew.
+
 `backup-settings` is one of the bespoke recipes, and the only item that
 writes the product's own pool-resident files. Its recipe runs a real
 settings backup onto the `zfsutilities` datasets this node writes to,

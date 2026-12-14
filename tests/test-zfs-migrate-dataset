@@ -115,7 +115,9 @@ cat > "$MD_MOCKBIN/zfs" << 'EOF'
 #   I  <name>           <property>   <value>   <parent>  inherited value
 #   H  <dataset@snap>   <tag>
 # A file named <command> (or set:<property>) under $MOCK_ZFS_FAIL_DIR makes
-# that call fail. Every call is appended to $MOCK_ZFS_LOG.
+# that call fail; unmount:<dataset, its slashes as %2F> fails the unmount of
+# that one dataset (md_refuse_unmount). Every call is appended to
+# $MOCK_ZFS_LOG.
 set -u
 state="${MOCK_ZFS_STATE:?}"
 fail_dir="${MOCK_ZFS_FAIL_DIR:-}"
@@ -499,7 +501,16 @@ case "$cmd" in
         exit $?
         ;;
     unmount)
-        "$0" set "mounted=no" "${@: -1}"
+        t="${@: -1}"
+        inject unmount && die "cannot unmount '$t': injected failure"
+        inject "unmount:${t//\//%2F}" && die "cannot unmount '$t': dataset is busy"
+        # Measured on real zfs: an unmounted dataset is refused with this
+        # text and status 1 — callers treat it as the goal state.
+        [[ "$(prop_of "$t" mounted)" == "yes" ]] || {
+            printf "cannot unmount '%s': not currently mounted\n" "$t" >&2
+            exit 1
+        }
+        "$0" set "mounted=no" "$t"
         exit $?
         ;;
     holds)
@@ -694,18 +705,10 @@ rsync() {
     command rsync "$@"
 }
 
-# The engine removes the copy's temporary mountpoint after a filesystem
-# build; the suite keeps it so a test can inspect what rsync delivered (the
-# per-test reset removes the whole tree).
-rm() {
-    local a
-    for a in "$@"; do
-        case "$a" in
-            zfsutilities-migrate-copy.*|*/zfsutilities-migrate-copy.*) return 0 ;;
-        esac
-    done
-    command rm "$@"
-}
+# The mock does not mount: rsync delivers the copy's files straight into
+# the temporary mountpoint directory. The engine removes that directory
+# with rmdir, and only after an unmount, so the files stay there for a test
+# to inspect (the per-test reset removes the whole tree).
 
 # targetcli model: backstore name -> device; backstore name -> LUN index.
 declare -gA _mock_bs_dev=() _mock_bs_lun=()
@@ -774,7 +777,14 @@ _mock_rsync_diff=0
 MOCK_SEND_FAIL=""
 _md_lock_holder=""
 
+# Exit-trap handlers armed before any test ran: the harness's own. A test's
+# engine run arms more (the source's unmount backstop, the copy mount's
+# release, the lock manager's release); md_reset puts the list back, so
+# none of them fires at the suite's exit, after the mock world is gone.
+_md_exit_traps=("${_EXIT_TRAP_HANDLERS[@]}")
+
 md_reset() {
+    _EXIT_TRAP_HANDLERS=("${_md_exit_traps[@]}")
     clear_test_log_file
     rm -rf "$ZFSUTILITIES_MIGRATE_STATE_DIR" "$ZFSUTILITIES_ZVOL_DEV_PREFIX" \
         "$MOCK_ZFS_FAIL_DIR" "$MD_TMP" "$ZFSLOCK_DIR/.locks" "$ZFSLOCK_DIR/.pids"
@@ -2293,6 +2303,14 @@ md_use_fs() {
     zfs set mountpoint="$FS_MNT" "$SRC_FS"
 }
 
+md_refuse_unmount() {   # dataset: its unmounts fail with "dataset is busy"
+    touch "$MOCK_ZFS_FAIL_DIR/unmount:${1//\//%2F}"
+}
+
+md_allow_unmount() {    # dataset
+    rm -f "$MOCK_ZFS_FAIL_DIR/unmount:${1//\//%2F}"
+}
+
 test_build_filesystem_in_place() {
     test_start "a filesystem is copied file by file from its read-only snapshot and verified"
     md_reset
@@ -2388,6 +2406,69 @@ test_build_filesystem_leaves_a_mounted_source_mounted() {
     else
         test_pass
     fi
+}
+
+test_build_filesystem_source_left_mounted_warns() {
+    test_start "a source mounted only for the copy that will not unmount is left mounted, \
+with a WARN"
+    md_reset
+    md_use_fs
+    # The source starts unmounted: the engine mounts it to read the
+    # snapshot, and putting that mount away afterwards is refused.
+    md_refuse_unmount "$SRC_FS"
+    zfs_migrate_dataset >/dev/null 2>&1
+    md_allow_unmount "$SRC_FS"
+    assert_contains "$(md_log)" \
+        "WARN: Left $SRC_FS mounted — unmount failed (mock zfs: cannot unmount '$SRC_FS'"
+    assert_contains "$(md_log)" \
+        "WARN:   Mounted only to copy $SRC_FS; unmount it on the Datasets page."
+    assert_equals "yes" "$(zfs get -H -o value mounted "$SRC_FS")"
+}
+
+test_release_of_an_unmounted_source_is_silent() {
+    test_start "putting away a source that is not mounted logs no WARN"
+    md_reset
+    md_use_fs
+    migrate_dataset_release_source_mount "$SRC_FS" yes
+    if grep -q "WARN: Left" "$(md_log)"; then
+        test_fail "an unmounted source was reported as left mounted: $(md_log)"
+    else
+        test_pass
+    fi
+}
+
+test_release_without_an_error_file_still_unmounts_and_warns() {
+    test_start "with nowhere to keep the refusal text, a source's release still \
+unmounts and WARNs"
+    md_reset
+    md_use_fs
+    md_refuse_unmount "$SRC_FS"
+    TMPDIR="$MD_TMP/no-dir" migrate_dataset_release_source_mount "$SRC_FS" yes
+    md_allow_unmount "$SRC_FS"
+    # No text between the parentheses: there was nowhere to keep it.
+    assert_contains "$(md_log)" "WARN: Left $SRC_FS mounted — unmount failed."
+    assert_contains "$(md_log)" \
+        "WARN:   Mounted only to copy $SRC_FS; unmount it on the Datasets page."
+}
+
+test_copy_left_mounted_keeps_its_files() {
+    test_start "a copy that will not unmount keeps its directory and files, with a WARN"
+    md_reset
+    md_use_fs
+    # The copy is complete and verified, but nothing can unmount it at the
+    # temporary mountpoint. Removing the directory there would delete the
+    # copy's files through the mount.
+    md_refuse_unmount "$destfs"
+    zfs_migrate_dataset >/dev/null 2>&1
+    local rc=$?
+    md_allow_unmount "$destfs"
+    assert_rc 0 "$rc"
+    assert_contains "$(md_log)" "WARN: Left $destfs mounted — unmount failed ("
+    assert_contains "$(md_log)" "WARN:   Nothing was removed under "
+    assert_contains "$(md_log)" "unmount $destfs on the Datasets page."
+    assert_equals "staged" "$(md_state phase)"
+    assert_equals "alpha" "$(cat "$MD_TMP"/zfsutilities-migrate-copy.*/alpha 2>/dev/null)"
+    assert_equals "beta" "$(cat "$MD_TMP"/zfsutilities-migrate-copy.*/sub/beta 2>/dev/null)"
 }
 
 test_build_filesystem_refuses_without_mountpoint() {
@@ -2511,6 +2592,10 @@ test_build_filesystem_rsync_failure
 test_swap_filesystem_restores_mount_settings
 test_swap_filesystem_applies_deferred_canmount
 test_build_filesystem_leaves_a_mounted_source_mounted
+test_build_filesystem_source_left_mounted_warns
+test_release_of_an_unmounted_source_is_silent
+test_release_without_an_error_file_still_unmounts_and_warns
+test_copy_left_mounted_keeps_its_files
 test_build_filesystem_refuses_without_mountpoint
 test_build_filesystem_rate_limit
 test_holding_rebuild_filesystem

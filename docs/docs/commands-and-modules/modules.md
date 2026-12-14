@@ -562,11 +562,30 @@ source "$NODE_LIB"
 | `remote_zfsutility_script(<host>, <name>)` | Combine the above with `find_zfsutility_script` semantics. |
 | `on_storage(<args...>)`           | Run a stdin payload on the storage host — locally in a subshell when invoked there, else over `ssh bash -s` (forwards `transfer_rate_limit`). |
 | `on_compute(<args...>)`           | Mirror of `on_storage` for the compute host.                         |
+| `node_ssh_bash_s([-o option]..., root@<host>, [env NAME=value...], bash, -s, [<args>...])` | Run a stdin payload on a host in the shape of a raw `ssh … bash -s` here-document, shipped with a run tag. Returns the payload's exit status, or `8` for any other command line. |
+| `node_reap_remote_run(<host>, <run_id>)` | Stop every process of run `<run_id>` on `<host>`: TERM, then KILL after `ZFSU_REAP_GRACE` seconds (default 10). Prints how many processes it stopped. |
 | `path_under_mount(<mount>,<path>)` | Join a path under a mountpoint without doubling the slash (absolute suffix, trailing-slash mount). |
 | `gen_mac()`                       | Generate a Proxmox-compatible MAC address.                           |
 | `get_json_archive_path()`         | Read `archive_path` from the JSON config file.                       |
 | `get_json_archive_rate_limit()`   | Read `archive_rate_limit` (a rate value, empty = unlimited).      |
 | `save_json_config_key(<key>,<val>)` | Write one JSON-config key (empty value removes it).                |
+
+**Interrupts of shipped payloads.** `on_storage`, `on_compute` and
+`node_ssh_bash_s` give each payload they ship a run tag (`ZFSU_RUN_ID`), so
+an interrupt of the sending script stops the payload on the node:
+
+- The script's exit cleanup stops the run when the script dies while the run
+  is still marked active. A run whose ssh came back clears the mark.
+- A payload shipped from a subshell (a command substitution or a background
+  subshell) is watched by a detached process. Bash does not run a subshell's
+  exit trap on every hangup, so the subshell cannot be the one to act.
+- A local ssh client that was killed stops the run at once: a killed client
+  leaves its payload running on the node.
+
+`node_ssh_bash_s` spools the here-document to a file first and sends it
+through the same path. Leading `-o` words go to ssh, and `NAME=value` words
+(including an `env` word before them) become environment assignments in
+front of the remote command.
 
 See [Two-Node Configuration](../developer-guide/two-node-config.md#helper-library-node-libsh)
 for the full configuration reference.

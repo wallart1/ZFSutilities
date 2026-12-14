@@ -123,7 +123,13 @@ is_known_pool()         # returns 0 if pool is in pool_target (two-node only)
 find_zfsutility_script()# locates a sibling script across repo/deployed layouts
 remote_zfsutilities_bin()   # resolves active bin/ directory on a remote host
 remote_zfsutility_script()  # full path to a script on a remote host
+node_ssh_bash_s()       # a payload on stdin, run on a host like `ssh … bash -s`
 ```
+
+`node_ssh_bash_s` gives each payload a run tag. An interrupt of the sending
+script, or a local ssh client that was killed, stops the payload on the node.
+The library's [module reference](../commands-and-modules/modules.md#node-libsh)
+describes the mechanism under "Interrupts of shipped payloads".
 
 In single-node mode, `pool_to_target`, `pool_list`, and `is_known_pool`
 return errors — scripts use `zpool list -H -o name` for pool validation

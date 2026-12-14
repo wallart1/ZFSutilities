@@ -2201,6 +2201,15 @@ a holding pool the original is first replicated to
 `<holding>/migrate_<pool>_datasets/<dataset path>-replaced`, snapshots
 included.
 
+**Temporary mounts of the file copy.** A filesystem is copied from its
+snapshot through the source's `.zfs/snapshot` directory. The engine mounts
+the source for the copy when it was not mounted, and it mounts the copy at
+a temporary directory while `rsync` delivers into it. Each mount goes away
+when its step ends. A refused unmount leaves the dataset mounted and logs a
+WARN that carries `zfs unmount`'s own error and names the Datasets page.
+The copy's temporary directory is removed with `rmdir` after the unmount,
+never while the copy is still mounted there.
+
 Before any teardown the engine writes a state file for the dataset under
 `ZFSUTILITIES_STATE_DIR/migrate-dataset/`. It records the phase — `building`,
 `staged`, `tearing_down`, `source_removed`, `swapped` — and a migration that

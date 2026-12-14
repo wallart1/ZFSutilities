@@ -1273,6 +1273,7 @@ test_recipe_sendcopy() {
         SURVEY_RID=fc1 SURVEY_DS=zfstest1/survey-fc1 SURVEY_DS2=zfstest2/survey-fc1
         RUNS=""
         itf_guest_exec() {
+            printf "exec:%s\\n" "$2" >> "'"$run"'/order.txt"
             case "$2" in
                 *"SNAP "*)
                     printf "Warning: Permanently added\\n"
@@ -1285,6 +1286,7 @@ test_recipe_sendcopy() {
             return 0
         }
         itf_guest_exec_feed() {
+            printf "feed:%s\\n" "$3" >> "'"$run"'/order.txt"
             printf "%s\\n" "$3" >> "'"$run"'/cmds.txt"
             printf "INFO: ***  Copy completed.  ***\\n"
         }
@@ -1309,6 +1311,19 @@ test_recipe_sendcopy() {
         "zfssend sourcefs=zfstest1/survey-fc1 destfs=zfstest2/survey-fc1 autoproceed=Y"
     assert_contains "$cmds" "restoresourcefs=zfstest1/survey-fc1 sourcefsremovequalifiers=0"
     assert_contains "$cmds" "destfs=zfstest2/survey-fc1 autoproceed=Y"
+    # Snapfile hygiene: a command that builds its snapshot name through
+    # zfssnapbuild runs only after an earlier item's nextsnap file is
+    # cleared — its reuse prompt would eat the feed's first line.
+    local order
+    order="$(awk '
+        /nextsnap_/ { cleared++ }
+        /feed:.*(zfssend|zfsrestore)/ {
+            if (cleared == seen) bad++
+            seen = cleared
+        }
+        END { print (bad ? "uncleared=" bad : "ordered") }
+    ' "$run/order.txt")"
+    assert_equals "ordered" "$order" "nextsnap hygiene before each snap-building command"
 
     # Red, zfssend: an intermediate snapshot on the destination.
     : > "$run/fs.log"; : > "$run/rs.log"
@@ -2150,6 +2165,82 @@ test_restart_iscsi_waits_for_compute_ssh() {
     test_pass
 }
 
+test_recipe_zfssend_busy_refusal() {
+    test_start "zfssend recipe: only the busy world's holder-named lock refusal passes"
+    local root run out
+    root="$(make_itf_root "$tmp_root/root30")"
+    run="$tmp_root/run30"; mkdir -p "$run"
+    # The background zfsdailybackup refuses the copy the way the lock
+    # manager does: a WARN naming the holder, then the non-interactive
+    # abort. Nothing was copied.
+    out="$(_source_survey "$root" "$run" '
+        SURVEY_WORLD=busy SURVEY_RID=fc1
+        SURVEY_DS=zfstest1/survey-fc1 SURVEY_DS2=zfstest2/survey-fc1
+        LOG="'"$run"'/fs.log"
+        itf_guest_exec() { return 0; }
+        itf_guest_exec_feed() {
+            printf "WARN: Lock conflict on \x27zfstest1/survey-fc1\x27: held by "
+            printf "dataset=\x27y\x27 type=Write pid=1 script=\x27%s\x27\n" "$HOLDER"
+            echo "FATAL: Lock conflict on zfstest1/survey-fc1 in non-interactive mode."
+            return 1
+        }
+        HOLDER=zfsdailybackup
+        survey_recipe_zfssend 10.0.0.1 cli-zfssend accept "$LOG" > /dev/null 2>&1
+        echo "s1=$_steps"
+        _steps=""
+        # Another holder is a real failure: the strict verdict applies.
+        HOLDER=someone-else
+        survey_recipe_zfssend 10.0.0.1 cli-zfssend accept "$LOG" > /dev/null 2>&1
+        echo "s2=$_steps"
+        _steps=""
+        # Outside a busy world the same log is a plain failure.
+        SURVEY_WORLD=thin
+        HOLDER=zfsdailybackup
+        survey_recipe_zfssend 10.0.0.1 cli-zfssend accept "$LOG" > /dev/null 2>&1
+        echo "s3=$_steps"
+    ')"
+    local s1 s2 s3
+    s1="$(command grep '^s1=' <<< "$out")"
+    s2="$(command grep '^s2=' <<< "$out")"
+    s3="$(command grep '^s3=' <<< "$out")"
+    assert_contains "$s1" "pass:item cli-zfssend"
+    assert_contains "$s1" "[busy-refused]"
+    assert_contains "$s2" "fail:item cli-zfssend"
+    assert_contains "$s3" "fail:item cli-zfssend"
+    assert_equals "" "$(sed -n '/^s[23]=/p' <<< "$out" | command grep 'busy-refused')" \
+        "another holder, or a quiet world, fails without the widened verdict"
+    test_pass
+}
+
+test_cli_items_receive_archived_profile() {
+    test_start "stage I: every CLI item runs with the profile its archive drew"
+    local root run out
+    root="$(make_itf_root "$tmp_root/root31")"
+    run="$tmp_root/run31"; mkdir -p "$run"
+    # The real sampler draws the list. A CLI row carries an empty page
+    # column — two adjacent tabs — and a tab-fed read handed every CLI
+    # item an empty profile (run-20261213-154233).
+    out="$(_source_survey "$root" "$run" '
+        ITF_SURVEY_SEED=unitseed ITF_SURVEY_FRACTION=0.5 \
+            itf_survey_select > /dev/null 2>&1 || { echo "select-failed"; exit 0; }
+        SEEN=""
+        itf_survey_run_cli_item() { SEEN+="$2=${10};"; return 0; }
+        itf_survey_run_cli_items 10.0.0.1 > /dev/null 2>&1
+        echo "rc=$?"
+        echo "seen=$SEEN"
+    ')"
+    if command grep -q 'select-failed' <<< "$out"; then
+        test_fail "the sampler produced no selection"
+        return
+    fi
+    assert_contains "$out" "rc=0"
+    local want seen
+    want="$(awk -F'\t' '$2 == "cli" { printf "%s=%s;", $1, $5 }' "$run/survey-items.tsv")"
+    seen="$(sed -n 's/^seen=//p' <<< "$out")"
+    assert_equals "$want" "$seen" "profile handed to each CLI item"
+    test_pass
+}
+
 test_select_new_creates_archive_and_half_sample
 test_select_new_deterministic
 test_select_replay_reproduces_the_list
@@ -2194,6 +2285,8 @@ test_full_function_zfscleanup_verdict
 test_full_function_zfsdailybackup_verdict
 test_survey_rc_wildcard_profile
 test_restart_iscsi_waits_for_compute_ssh
+test_recipe_zfssend_busy_refusal
+test_cli_items_receive_archived_profile
 
 rm -rf "$tmp_root"
 teardown_test_env

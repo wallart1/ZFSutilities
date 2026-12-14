@@ -141,7 +141,7 @@ def show_wipe_dialog(app, disk: DiskInfo, warnings: list[str]) -> bool:
     dialog, content = create_scrolled_dialog(
         "Wipe Disk Labels",
         app,
-        [(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL)],
+        [("Cancel", Gtk.ResponseType.CANCEL)],
         size=(640, 520),
     )
     wipe_btn = dialog.add_button("Wipe", _RESPONSE_WIPE)

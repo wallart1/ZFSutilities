@@ -78,23 +78,23 @@
 set -euo pipefail
 
 ITF_BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck disable=SC1091
+# shellcheck disable=SC1091  # sourced from a directory resolved at run time
 source "$ITF_BIN_DIR/lib/config-lib.sh"
-# shellcheck disable=SC1091
+# shellcheck disable=SC1091  # sourced from a directory resolved at run time
 source "$ITF_BIN_DIR/lib/ssh-lib.sh"
-# shellcheck disable=SC1091
+# shellcheck disable=SC1091  # sourced from a directory resolved at run time
 source "$ITF_BIN_DIR/lib/base-lib.sh"
-# shellcheck disable=SC1091
+# shellcheck disable=SC1091  # sourced from a directory resolved at run time
 source "$ITF_BIN_DIR/lib/guest-lib.sh"
-# shellcheck disable=SC1091
+# shellcheck disable=SC1091  # sourced from a directory resolved at run time
 source "$ITF_BIN_DIR/lib/template-lib.sh"
-# shellcheck disable=SC1091
+# shellcheck disable=SC1091  # sourced from a directory resolved at run time
 source "$ITF_BIN_DIR/lib/vmos-lib.sh"
-# shellcheck disable=SC1091
+# shellcheck disable=SC1091  # sourced from a directory resolved at run time
 source "$ITF_BIN_DIR/lib/report-lib.sh"
-# shellcheck disable=SC1091
+# shellcheck disable=SC1091  # sourced from a directory resolved at run time
 source "$ITF_BIN_DIR/lib/runlock-lib.sh"
-# shellcheck disable=SC1091
+# shellcheck disable=SC1091  # sourced from a directory resolved at run time
 source "$ITF_BIN_DIR/lib/lockprobe-lib.sh"
 
 itf_usage() {

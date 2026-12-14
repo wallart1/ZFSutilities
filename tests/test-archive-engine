@@ -514,7 +514,8 @@ test_leftover_busy_clears_within_wait() {
 }
 
 test_leftover_busy_forever_fails_with_action() {
-    test_start "archive_destroy_leftover: persistent busy fails after the wait, naming dataset and tool"
+    test_start "archive_destroy_leftover: persistent busy fails after the wait, \
+naming dataset and tool"
     reset_leftover
     _zd_busy_count=99
     if archive_destroy_leftover "tank/a/vm-1-disk-0"; then
@@ -523,8 +524,22 @@ test_leftover_busy_forever_fails_with_action() {
     fi
     ask_log_has "FATAL: tank/a/vm-1-disk-0 on $(hostname -s) is still in use" || return
     ask_log_has "zfs-diagnose-busy" || return
-    # One try, then one retry per second of the wait.
+    # One try, then one retry per try of the wait budget (three here).
     assert_equals "4" "$(_zd_calls)"
+}
+
+test_leftover_without_an_error_file_fails_at_once() {
+    test_start "archive_destroy_leftover: with nowhere to keep a refusal's text, \
+a busy leftover fails at once and is still named"
+    reset_leftover
+    _zd_busy_count=99
+    if TMPDIR="${_zd_count_file}.no-dir" archive_destroy_leftover "tank/a/vm-1-disk-0"; then
+        test_fail "returned 0 on a refusal"
+        return
+    fi
+    ask_log_has "FATAL: Cannot remove tank/a/vm-1-disk-0 on $(hostname -s)" || return
+    # The busy text could not be read, so the refusal is not retried.
+    assert_equals "1" "$(_zd_calls)"
 }
 
 test_leftover_other_error_fails_at_once() {
@@ -568,6 +583,7 @@ test_leftover_destroyed_first_try
 test_leftover_busy_clears_within_wait
 test_leftover_busy_forever_fails_with_action
 test_leftover_other_error_fails_at_once
+test_leftover_without_an_error_file_fails_at_once
 
 test_summary
 teardown_test_env

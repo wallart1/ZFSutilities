@@ -174,6 +174,33 @@ class TestOnRetentionAddPolicy(unittest.TestCase):
         mock_save.assert_called_once()
         mock_refresh.assert_called_once_with(app)
 
+    def test_missing_combo_entry_closes_the_dialog_without_running_it(self):
+        # A combo box built with new_with_entry() always carries its entry,
+        # but the binding types its child as optional.  Without one there is
+        # nothing to read the pool name from: the dialog closes, is never
+        # run, and nothing is saved.
+        ra = _import_retention_actions()
+        app = self._make_app([{"name": "tank", "offsite_candidate": False}])
+        combo_mock = MagicMock()
+        combo_mock.new_with_entry.return_value.get_child.return_value = None
+
+        with (
+            patch.object(ra, "get_all_retention", return_value={"default": []}),
+            patch.object(ra, "_imported_pool_rows", return_value=_pool_rows("tank")),
+            patch.object(ra, "save_retention") as mock_save,
+            patch.object(ra, "log_msg") as mock_log,
+        ):
+            ra.Gtk.ComboBoxText = combo_mock
+            ra.on_retention_add_policy(app, MagicMock())
+
+        dialog = ra.Gtk.Dialog.return_value
+        dialog.run.assert_not_called()
+        dialog.destroy.assert_called_once_with()
+        mock_save.assert_not_called()
+        mock_log.assert_called_once_with(
+            "WARN: Add Retention Policy: the pool-name entry is missing"
+        )
+
     def test_excludes_pools_already_with_policy(self):
         ra = _import_retention_actions()
         app = self._make_app(

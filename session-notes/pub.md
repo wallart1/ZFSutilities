@@ -135,3 +135,87 @@ PREEXISTING.md, not here.
   - Follow-up: `~/bashinit` on the dev host still points at `pub2`; the five
     pool-free `test_backup_payload_e2e` scenarios skipped for that reason while
     the rest of the full suite ran green.
+- 2026-12-13/14: the tracked issues of the merged tree were worked down to
+  three. Two wait on the owner or the operator (the CI runner image, the
+  tweety LVM filter). One was filed for the owner's decision.
+  - Every worker payload of the VM-disk and iSCSI scripts ships through the
+    new `node_ssh_bash_s` (`lib/node-lib.sh`), the shape of a raw
+    `ssh … bash -s` here-document with a run tag. An interrupt of the script
+    stops the payload on the node.
+  - A run shipped from a subshell (a command substitution, a background
+    subshell) has a detached watcher. Reason: on a hangup, bash now and then
+    kills the subshell and the script's shell both without running either
+    exit trap. Measured on bash 5.2.21 with plain bash, five of twenty runs.
+    A killed local ssh client stops the run at once.
+  - `uninstall-zfsutilities` and the three bookkeeping legs of
+    `upgrade-zfsutilities` still send plain `ssh … bash -s`. None is a
+    worker, and each is better finished than stopped half-written. The entry
+    in `PREEXISTING.md` asks the owner whether an interrupt should stop them
+    too.
+  - Not run: an interrupt over a real ssh connection between the two nodes.
+    The suites stand in for ssh.
+  - The checkagainst print-once markers are keyed on the caller's PID and
+    its process start time (`checkagainst_run_key`, `bin/bashinit`). A
+    recycled PID cannot inherit the markers of a sweep that was missed.
+  - `zfs-migrate-dataset` reports a refused unmount of its temporary mounts
+    with a WARN that carries the unmount's own error. The copy's temporary
+    directory goes with `rmdir` after the unmount, never while the copy is
+    mounted there: `rm -rf` would delete the copy's files through the mount.
+  - j22, stage I: the selection list keeps an empty column's place when it
+    is read, so every CLI item runs with the response profile its archive
+    drew. This closes the `IFS=$'\t'` drop named above. The `zfssend` recipe
+    clears an earlier item's `nextsnap_*` file first and passes a busy
+    world's holder-named lock refusal only.
+  - Smaller items: the realized Migrate-dialog check waits for a laid-out
+    frame before it measures and reports its own assertion when a
+    measurement fails; the enroll suite's dialog tests stand in for the lock
+    manager, so they also pass outside the pytest harness; the cron-log test
+    pins the migration switch instead of inheriting it; the page viewports
+    and the Retention pool box are checked for a missing child; seven
+    over-long lines and ShellCheck's two info notes.
+- 2026-12-14: review repairs to the volume-snapshot mount.
+  - A volume snapshot row is drawn mounted by its own loop device from the
+    first load of the tree. Before, the mount listing decided, and it knows
+    nothing of loop devices.
+  - Mount and Unmount on a volume row or a volume-snapshot row ask the
+    loop-device listing themselves. A row that is out of date, after a
+    detach outside the page, never makes the action do nothing.
+  - A mount that fails after the snapshot devices were exposed restores the
+    volume's `snapdev` setting at once. The wait for the snapshot's device
+    is bounded at ten seconds, because the action runs on the GUI's main
+    thread.
+  - The reconcile at a GUI start runs under each volume's dataset lock
+    (`reconcile_volume_snapshots(lock=...)`). A volume whose lock is held
+    stays recorded.
+  - `get_property_source` keeps an empty value empty. `save_exposures`
+    accepts a bare file name.
+- 2026-12-14: the deprecated `Gtk.STOCK_*` button constants are gone from the
+  GUI. Dialog buttons carry plain labels, as the newer dialogs already did.
+  - Visible effect: those buttons show no stock icon and no mnemonic
+    underline.
+  - The survey probe reads Cancel and Close buttons correctly from now on. A
+    stock id never matched its negative-label pattern.
+  - Not run: the GUI on a production node. The button labels, the snapshot
+    row state and the failed-mount release are judged there.
+- 2026-12-14: nine-step wrap-up of the merged tree under 0.146.0, on
+  `afb941f` (the change set is everything since the 0.145.3 publication
+  tip `5b0cee8`, committed and working tree). The full gate's result and
+  the commit are in the turn report.
+  - A suite that sources an engine with exit traps must put
+    `_EXIT_TRAP_HANDLERS` back in its reset. `test-zfs-migrate-dataset`
+    did not: the leak fired only at suite exit, after the mock world was
+    gone, and left one retained log per run. The Bash tips in
+    `developer-guide/testing.md` say so now.
+  - A command's error text goes to a temporary file, never into a command
+    substitution, when the command must run in the calling shell (`zfs
+    destroy` under a wrapped `zfs`). Without a file the step still runs
+    and still reports; the suites cover that case.
+  - `test-deploy-version` held a hand copy of the critical-script list,
+    and it had drifted from the script. The suite reads the list from the
+    script and runs the real function.
+  - `conventions.md` said the opposite of the coding policies on `exit`
+    and `return`. The section is written by context now and links to the
+    policies.
+  - Not run: the GUI on a production node; an interrupt over a real ssh
+    connection between the two nodes.
+- Changelog entries are for the publication pass.
