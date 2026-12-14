@@ -241,12 +241,17 @@ def on_retention_prune(app, ctx):
         endwith = widgets["endwith"].get_text().strip()
         snapshot_has = widgets["snapshot_has"].get_text().strip()
         releaseholds = "Y" if widgets["releaseholds"].get_active() == 0 else "N"
+        allow_off_widget = widgets.get("allow_offline_counterpart")
+        allow_offline = (
+            "Y" if allow_off_widget is not None and allow_off_widget.get_active() == 0 else "N"
+        )
 
         var_assignments = f"{_dryrun_assignments(dryrun)}"
         var_assignments += 'ignore_retention_policies="Y"; '
         var_assignments += f'releaseholds="{releaseholds}"; '
         if releaseholds == "Y":
             var_assignments += 'releaseholds_tags=("offsite-*"); '
+        var_assignments += f'allow_offline_counterpart="{allow_offline}"; '
         var_assignments += f'snapshot_label="{label}"; '
         var_assignments += f'snapshot_has="{snapshot_has}"; '
         if includes:

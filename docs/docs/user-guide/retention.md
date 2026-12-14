@@ -179,14 +179,34 @@ A counterpart can also be **absent**: its pool is online but the dataset does
 not exist. No incremental chain can run through a missing dataset, so an
 absent counterpart never blocks deletion. This is the normal verdict for
 the property-manifest store, whose snapshots ride the backup chain while
-the store itself exists only at the destination. When every matched entry
-is absent, the snapshot is safe to delete; the absent dataset is reported
-once per run at `INFO`.
+the store itself exists only at the destination; the store's checkagainst
+row is flagged for that expected absence. When every matched entry
+is absent, the snapshot is safe to delete. An absence that is expected
+(the flagged store rows) is recorded at `VERB`; a genuine disappearance —
+a source removed by archiving, a destroyed dataset — is reported once per
+run at `INFO`.
 
 If no fss entry matches a snapshot at all, deletion needs a person's answer:
 an interactive run asks for confirmation, while a scheduled or GUI prune
 keeps the snapshot. The warning that explains this logs once per dataset
 per run, not once per snapshot.
+
+When deleting a snapshot that carries an `offsite-<counterpart_pool>` hold
+(`releaseholds='Y'`), `zfsdelsnap` also synchronizes the counterpart snapshot's
+reciprocal hold:
+
+- When the counterpart pool is **online**, `zfsdelsnap` releases
+  `offsite-<local_pool>` on the counterpart snapshot once local destruction
+  succeeds.
+- When the counterpart pool is **offline** during normal retention pruning,
+  `zfscheckagainst` has already verified that another receipt protects the
+  incremental chain, so deletion proceeds and logs an `INFO` note reminding
+  you to run [`zfsauditholds`](../commands-and-modules/commands.md#zfsauditholds)
+  after importing the offline pool.
+- When `zfscheckagainst` is **bypassed** (ignore-retention mode,
+  `zfsdelallsnaps`, `zfsdelfs`, or `delsnap ... nocheckagainst`), an offline
+  counterpart pool refuses deletion (exit code 6) unless
+  `allow_offline_counterpart='Y'` is set.
 
 For the full safety-check algorithm, see the
 [`zfscheckagainst` module reference](../commands-and-modules/modules.md#zfscheckagainst).

@@ -1,5 +1,82 @@
 # Changelog
 
+## 0.146.0
+
+*Released 2026-12-13*
+
+### Added
+
+- **Audit and repair `offsite-*` holds across online pools.** The new
+  `zfsauditholds` command (and the Offsite tab's **Audit Holds** button)
+  verifies that every `offsite-*` hold across online pools matches reality.
+  It flags missing holds when both sides of an `offsite` checkagainst
+  relationship are online and carry the same `@offsite-*` snapshot, and
+  flags stale holds when an online peer lacks the matching snapshot (absent,
+  different GUID, or self-referencing). Holds pointing at an offline pool
+  are skipped and listed in the summary instead of being removed. Use
+  `--dry-run` (or the GUI **Dry Run** toggle) to report without changes, and
+  `--fix` (with optional `--yes`) to apply missing holds and release stale
+  holds under per-dataset write locks.
+
+- **Explicit override for deleting snapshots whose offsite peer is
+  offline.** `$allow_offline_counterpart` (default `'N'`), the fifth
+  positional argument `'allowoffline'` to `delsnap`, the Retention tab's
+  **allow_offline_counterpart** setting in **Advanced Prune Options**
+  (active in ignore-retention mode), and the Datasets tab's **Delete Anyway
+  (Override)** dialog let an operator override the default offline-peer
+  refusal when needed.
+
+### Changed
+
+- **Deleting an `offsite-*` snapshot keeps reciprocal holds in sync.**
+  `zfsdelsnap`, `zfs-send-receive` rollbacks, and the Datasets tab's
+  **Delete** action now release the reciprocal `offsite-<local_pool>` hold
+  on any online counterpart snapshot once local destruction succeeds. If
+  destruction fails, the counterpart hold stays untouched; if an online
+  counterpart dataset is locked, deletion is refused (exit 6) and names the
+  lock holder. When the peer pool is offline, normal
+  `zfscheckagainst`-verified retention pruning proceeds (another receipt
+  keeps the chain intact) and logs an `INFO` reminder to run `zfsauditholds`
+  after import; bypassed-checkagainst deletions (`nocheckagainst`,
+  ignore-retention mass delete, `zfsdelallsnaps`, `zfsdelfs`,
+  `zfs-send-receive` rollbacks, and Datasets **Delete**) refuse by default
+  unless overridden.
+
+- **Disks tab action bar follows the Disk Inventory selection.** The six
+  pool-action buttons (**Add Data Vdev…**, **Expand Vdev…**, **Replace…**,
+  **Detach…**, **Add Infra Vdev…**, and **Migrate…**) now follow the pool
+  selector like **Enroll in Proxmox…**: selecting a disk that belongs to no
+  pool clears the selector and disables the family with tooltips naming what
+  re-enables them, and picking a pool re-enables them. **Create Pool…**
+  disables on rows that already belong to a pool, **SMART Details** disables
+  on partition rows (SMART data pertains to physical devices only) and empty
+  selections, and the pool-growth tooltips name the selected pool.
+
+- **Expected property-manifest store absences log at `VERB` (config schema
+  version 35).** `derive_checkagainst_entries` flags derived
+  `zfsutilities-manifests` store rows with `expect_absent` (preserved when
+  shadowed by an identical manual user entry), and
+  `zfsconfig_get_checkagainst` emits `expect_absent` as a fourth field.
+  `zfscheckagainst` logs those expected store-row absences and
+  all-expected-absent rc-4 verdicts at `VERB` instead of `INFO`, keeping
+  `INFO` for genuine counterpart disappearances. Config migration 34→35
+  refreshes stored derived rows automatically on load.
+
+### Fixed
+
+- **Cron log short-prefix rendering keeps blank separator lines on their own
+  line.** `format_log_text_short` now takes each line's newline from the
+  source line rather than the stripped body, so timestamp-only separator
+  lines no longer glue onto the following timestamp (for example
+  `00:17:0100:17:01  INFO:`).
+
+- **Property-manifest store close reports unmount failures and lock
+  refusals.** `propmanifest_finish` no longer swallows unmount errors or
+  lock refusals silently: a failed unmount logs a `WARN` carrying `zfs
+  unmount`'s error text (`not currently mounted` stays quiet; clean unmounts
+  log `VERB`), and a refused store write lock logs a `WARN` naming the lock
+  holder.
+
 ## 0.145.3
 
 *Released 2026-12-06*

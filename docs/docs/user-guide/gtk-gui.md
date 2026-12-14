@@ -816,6 +816,7 @@ offline most of the time.
 | **Revert Config**            | Reloads from JSON and refreshes the detected pool label                                                                                                                                                                                                          |
 | **Add Profile to Schedule**  | Saves a copy of the current offsite settings as a profile in the Schedule tab. Label turns **red** alongside Save Config while there are unsaved changes. The dialog lists existing profiles of this tab for click-to-overwrite.                                                                                                        |
 | **Recall Profile**           | Loads a previously-saved offsite profile into this tab for editing or on-demand execution                                                                                                                                                                        |
+| **Audit Holds**              | Runs [`zfsauditholds`](../commands-and-modules/commands.md#zfsauditholds) across online pools to detect missing or stale `offsite-*` holds while skipping offline pools. Respects the **Dry Run** toggle: Dry Run reports findings without making changes; live mode runs `--fix` and asks confirmation in the log panel before applying or releasing holds. |
 
 !!! note "Concurrent GUI runners"
     The Offsite tab can run at the same time as the Backup or Restore tabs when
@@ -1295,9 +1296,15 @@ which snapshots a mass delete matches:
   considered
 - **Release Holds** — release ZFS holds before deleting; this one applies in
   both normal and ignore-retention prune
+- **Allow Offline Counterpart** — override the default refusal in
+  ignore-retention mode when deleting a snapshot whose `offsite-*` hold points
+  to an offline pool (`N` by default; normal prune relies on Checkagainst
+  receipts and allows deletion). Run **Audit Holds** on the Offsite tab once
+  that pool returns online.
 
-The filter fields only apply when **Ignore Retention Policies** is checked, so
-they are greyed out otherwise; **Release Holds** stays editable in both modes.
+The filter fields and **Allow Offline Counterpart** only apply when **Ignore
+Retention Policies** is checked, so they are greyed out otherwise; **Release
+Holds** stays editable in both modes.
 An inline caption under the toggle restates this, so the card explains itself
 without the manual.
 
@@ -2368,8 +2375,10 @@ confirmation of the pool name. The exact command is `zpool detach <pool> <by-id>
 The toolbar button follows the topology selection. Any node except a mirror
 vdev or one of its members disables the button: raidz and stripe members,
 special/log/cache/spare devices, non-mirror groups, and the pool row. The
-tooltip explains that only mirror members can be detached. With nothing
-selected, the button stays enabled and the dialog guides the choice.
+tooltip explains that only mirror members can be detached. Like every pool
+action, the button also needs a pool in context (see
+[Actions](#actions)). With nothing selected, the drop-down keeps its default
+pool, so the button stays enabled and the dialog guides the choice.
 
 #### Add Infrastructure Vdev
 
@@ -2809,35 +2818,53 @@ actions — each one is refused, at confirmation time, only when the datasets or
 pool it touches are locked by another operation, and the warning names the
 lock's holder.
 
+The action bar also follows the Disk Inventory selection. The pool actions
+(Add Data Vdev, Expand Vdev, Replace, Detach, Add Infra Vdev, Migrate…, Enroll
+in Proxmox) act on the selected pool, so they need a pool in context. A pool
+is in context when a member row is selected, when a pool is picked in the
+drop-down, or when nothing is selected — the drop-down then names the first
+pool. Selecting a disk that belongs to no pool clears the drop-down and
+disables the whole family; each button's tooltip names the selection that
+brings it back. Create Pool refuses a selected row that already belongs to a
+pool, and SMART Details requires a physical device — a partition never carries
+SMART data.
+
 - **Create Pool…** — open the create-pool wizard to build a new pool from
   unused disks (see [Creating Pools](#creating-pools)). Storage host only on
   two-node systems. The system
-  boot disk and its partitions never appear in the disk picker.
+  boot disk and its partitions never appear in the disk picker. Disabled while
+  the selected row belongs to a pool.
 - **Add Data Vdev…** — add a new data vdev to an existing pool (see
   [Add Data Vdev](#add-data-vdev)). Storage host only on two-node systems;
+  needs a pool in context;
   refused at confirmation while another operation holds the pool's lock.
 - **Expand Vdev…** — expand a pool vdev by attaching a device: convert a
   stripe to a mirror, grow a mirror, or expand a raidz vdev (see
   [Expand Vdev](#expand-vdev)). Storage host only on two-node systems;
+  needs a pool in context;
   refused at confirmation while another operation holds the pool's lock.
   Raidz expansion additionally
   requires OpenZFS 2.3+ in the running kernel module — without it, raidz
   rows are greyed and only the mirror-related tasks are available.
 - **Replace…** — replace a pool member with an eligible disk and watch the
   resilver (see [Replace](#replace)). Storage host only on two-node systems;
+  needs a pool in context;
   refused at confirmation while another operation holds the pool's lock.
 - **Detach…** — detach a member from a mirror vdev (see [Detach](#detach)).
   Storage host only on two-node systems;
+  needs a pool in context;
   refused at confirmation while another operation holds the pool's lock.
 - **Add Infra Vdev…** — add a special, log (SLOG), or cache (L2ARC) vdev (see
   [Add Infrastructure Vdev](#add-infrastructure-vdev)). Storage host only on
   two-node systems;
+  needs a pool in context;
   refused at confirmation while another operation holds the pool's lock.
 - **Migrate…** — copy a pool to new disks (or via a holding pool) to
   change its topology or blocksize, then swap (see [Migrate Pool](#migrate-pool)),
   or rewrite selected datasets with a dataset profile (see
   [Selected datasets](#selected-datasets)).
   Storage host only on two-node systems;
+  needs a pool in context;
   refused at confirmation while another operation holds the source pool's lock.
 - **Enroll in Proxmox…** — register the pool selected in the pool drop-down as
   a Proxmox storage (see [Creating Pools](#creating-pools)). This is the same
@@ -2853,7 +2880,9 @@ lock's holder.
   [Wipe Labels](#wipe-labels)). Requires a single disk that belongs to no
   pool; storage host only on two-node systems.
 - **SMART Details** — dumps `smartctl -a` output for the selected disk to the
-  GUI log panel. Requires a single selected disk and an installed `smartctl`.
+  GUI log panel. Requires a single selected physical disk and an installed
+  `smartctl`; a partition row never qualifies, since SMART data pertains to
+  the device, not to a slice of it.
   The report prints even when smartctl flags problems — failing health,
   error-log entries, self-test errors. A WARN line before the dump names the
   flags. When smartctl prints nothing at all, the WARN names the smartctl
@@ -3211,7 +3240,7 @@ Action buttons are enabled or disabled based on what is selected.
 | Button                         | Enabled when                                                                                                                          | Behavior                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | **Snapshot**                   | One or more dataset or pool-root rows (filesystems or volumes) selected; snapshots, holds, and volume partitions disable it             | Creates a new snapshot on each selected dataset (prompts once for a name; suggests `manual-YYYY-mm-ddTHH:MM`). With multiple datasets selected, the dialog lists them and the snapshot is created on each in turn; per-dataset success and failure are logged, and a failure (e.g. the name already exists on that dataset) does not stop the remaining datasets.                                                                                                                                                     |
-| **Delete**                     | Only datasets, snapshots, and/or holds selected                                                                                       | Destroys the selected datasets (`zfs destroy`, with their snapshots and holds listed in the confirmation dialog). Releases the selected hold tags, then destroys the selected snapshots. If a selected snapshot still has holds that were not selected, the operation is aborted and the unselected hold tags are listed so you can select them as well. If a destroy is refused with "dataset is busy", the job log shows what holds it (an exported VM disk, a hold tag, a leftover transfer, a mounted snapshot folder), and the job panel's answer box offers one plain-language remedy at a time — for an exported VM disk, for example: unplug it now while the VM keeps running, shut the VM down for me first, or do nothing. Scheduled (unattended) jobs print the findings only and keep today's skip-or-fail behavior.                                                                                                                                                           |
+| **Delete**                     | Only datasets, snapshots, and/or holds selected                                                                                       | Destroys the selected datasets (`zfs destroy`, with their snapshots and holds listed in the confirmation dialog). Releases the selected hold tags, then destroys the selected snapshots. If a selected snapshot still has holds that were not selected, the operation is aborted and the unselected hold tags are listed so you can select them as well. When releasing an `offsite-<pool>` hold alongside a snapshot deletion, the reciprocal `offsite-<local_pool>` hold on any online counterpart snapshot is listed in the confirmation dialog and released after local destruction succeeds; if a counterpart pool is offline, deletion is refused by default unless you explicitly choose **Delete Anyway (Override)** in the warning dialog. If a destroy is refused with "dataset is busy", the job log shows what holds it (an exported VM disk, a hold tag, a leftover transfer, a mounted snapshot folder), and the job panel's answer box offers one plain-language remedy at a time — for an exported VM disk, for example: unplug it now while the VM keeps running, shut the VM down for me first, or do nothing. Scheduled (unattended) jobs print the findings only and keep today's skip-or-fail behavior.                                                                                                                                                           |
 | **Add Hold**                   | At least one snapshot selected                                                                                                        | Prompts for a tag (default `keep`) and applies it to each selected snapshot                                                                                                                                                                                                                                                                                                                                                                      |
 | **Rollback**                   | Exactly one snapshot selected                                                                                                         | Rolls the dataset back to that snapshot (destroys newer snapshots and data updates)                                                                                                                                                                                                                                                                                                                                                              |
 | **Browse**                     | Exactly one mounted filesystem, snapshot, or volume partition selected                                                                | Opens the selected item in the default file manager. Filesystems (including pool root datasets) open at their ZFS mountpoint; snapshots open via `.zfs/snapshot/<name>`; volume partitions open at their loop-mount directory. Nothing launches silently: a filesystem that is not mounted — or a snapshot whose parent dataset is not mounted — is refused with a logged warning, and so is a dataset whose mountpoint path does not exist even though it reports mounted (an orphaned or shadowed mount); that warning points at the Dashboard's **Repair Mount Order**.                                                                                                                                                                                                                   |

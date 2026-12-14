@@ -115,6 +115,7 @@ the GUI tabs and the bash scripts.
 | `load_scrub_state()` / `save_scrub_state()`                                  | Scrub queue persistence                                         |
 | `generate_snapshot_name()`                                                   | Generate a backup snapshot name and update the snapfile         |
 | `generate_offsite_snapshot_name()`                                           | Generate an offsite snapshot name and update the snapfile       |
+| `resolve_offsite_hold_counterparts()` / `fallback_offsite_hold_dataset()`    | Map a snapshot carrying an `offsite-*` hold to counterpart dataset paths on the peer pool |
 | `import_legacy_retention()`                                                  | One-time scan of `zfsretainpol-*` files                         |
 
 **Called modules / imported helpers:**
@@ -1796,6 +1797,7 @@ detection, and snapshot-name generation.
 | `check_offsite_dirty()` / `mark_offsite_clean()`     | Dirty-state tracking                  |
 | `do_detect_offsite_pool()`                           | Find an online offsite candidate pool |
 | `on_offsite_run()` / `on_offsite_cancel()`           | Start/cancel an offsite run           |
+| `on_offsite_audit_holds()`                           | Run `zfsauditholds` via the offsite runner (`--dry-run` or `--fix`) |
 | `offsite_set_all_active()`                           | Toggle step Active checkboxes         |
 
 **Called modules / imported helpers:**
@@ -2803,7 +2805,7 @@ devices.
 | Function                                                     | Purpose                                   |
 | ------------------------------------------------------------ | ----------------------------------------- |
 | `on_datasets_snapshot()`                                     | Snapshot selected datasets                |
-| `on_datasets_delete()`                                       | Delete selected datasets/snapshots/holds  |
+| `on_datasets_delete()`                                       | Delete selected datasets/snapshots/holds; snapshot deletions releasing `offsite-*` holds release online reciprocal holds after destroy and refuse offline counterpart pools unless overridden |
 | `on_datasets_hold()`                                         | Place holds on selected snapshots         |
 | `on_datasets_rollback()`                                     | Rollback a dataset to a selected snapshot |
 | `on_datasets_browse()`                                       | Open the selected filesystem or snapshot in the default file manager; refuses with a warning when the target is not mounted (or the snapshot's parent is not) or the mountpoint path is unreachable despite `mounted=yes` (orphaned/shadowed mount — the warning points at the Dashboard's Repair Mount Order) |

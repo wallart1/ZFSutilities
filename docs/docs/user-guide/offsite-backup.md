@@ -197,8 +197,66 @@ A hold is applied only when both pools have the snapshot. A dataset that a
 run skipped or [set aside](#interrupted-transfers) keeps its source snapshot
 but gets no hold, so the receipt never claims a copy that is missing.
 
+### Keeping Holds Truthful on Deletion
+
+When you delete a snapshot that carries an `offsite-<counterpart_pool>` hold,
+ZFSutilities keeps the counterpart pool's receipt in sync:
+
+- **Counterpart pool online:** after the local snapshot is destroyed,
+  ZFSutilities releases the reciprocal `offsite-<local_pool>` hold on the
+  counterpart snapshot. If destruction fails, the counterpart hold stays
+  untouched.
+- **Counterpart pool offline during normal retention pruning:**
+  [`zfscheckagainst`](../commands-and-modules/modules.md#zfscheckagainst)
+  already verifies that another snapshot carries the offline pool's receipt so
+  the incremental chain stays intact. Deletion proceeds and logs an `INFO`
+  note that the reciprocal hold on the offline pool can be reconciled with
+  [`zfsauditholds`](../commands-and-modules/commands.md#zfsauditholds) once
+  the pool returns online.
+- **Counterpart pool offline when `zfscheckagainst` is bypassed**
+  (`nocheckagainst`, `zfsdelallsnaps`, `zfsmassdelsnaps` ignore-retention
+  mode, `zfsdelfs`, `zfs-send-receive` rollbacks, or the GUI Datasets tab's
+  **Delete**): nothing verified that another common snapshot remains, so
+  ZFSutilities refuses deletion by default unless overridden:
+  - CLI / scripts: set `allow_offline_counterpart='Y'` (for example via
+    `overrides`, or pass `allowoffline` as the fifth argument to `delsnap`).
+  - GUI Retention tab (ignore-retention mode): set
+    **allow_offline_counterpart** to `Y` in **Advanced Prune Options**.
+  - GUI Datasets tab: confirm the offline-counterpart override dialog
+    (**Delete Anyway (Override)**).
+
+Whenever an `offsite-*` snapshot is deleted while its counterpart pool is
+offline, run
+[`zfsauditholds`](../commands-and-modules/commands.md#zfsauditholds) (or the
+Offsite tab's **Audit Holds** button) once that pool comes back online to
+clear any stale reciprocal holds.
+
+### Auditing and Repairing Offsite Holds
+
+Use [`zfsauditholds`](../commands-and-modules/commands.md#zfsauditholds) — or
+click **Audit Holds** on the GUI's **Offsite** tab — to verify that every
+`offsite-*` hold across online pools matches reality:
+
+- **Missing holds:** both pools in an `offsite` checkagainst relationship are
+  online and hold the same `@offsite-*` snapshot, but the `offsite-<counterpart>`
+  hold is absent.
+- **Stale holds:** a snapshot carries `offsite-<pool>`, that pool is online,
+  and the counterpart snapshot is truly absent (or has a different GUID).
+- **Offline pools:** holds pointing at an offline pool cannot be verified, so
+  the audit skips them and lists those pools in its summary rather than
+  removing valid receipts.
+
+```bash
+# Read-only audit (exits 0 if clean, 1 if findings exist)
+sudo zfsauditholds
+
+# Audit and repair interactively (prompts before changing holds)
+sudo zfsauditholds --fix
+```
+
 For the full algorithm, see the
-[`zfscheckagainst` module reference](../commands-and-modules/modules.md#zfscheckagainst).
+[`zfscheckagainst` module reference](../commands-and-modules/modules.md#zfscheckagainst)
+and [`zfsauditholds`](../commands-and-modules/modules.md#zfsauditholds).
 
 ## Cleaning Up Old Offsite Snapshots
 

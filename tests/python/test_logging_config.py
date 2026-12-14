@@ -483,6 +483,47 @@ class TestFormatLogTextShort(unittest.TestCase):
         self.assertIn("10:00:00  INFO: one", result)
         self.assertIn("# END: rc=0, duration=1.0s", result)
 
+    def test_timestamp_only_line_keeps_own_line_before_script_line(self):
+        r"""A blank stamper line must not glue onto the following line.
+
+        The cron log's awk stamper writes a timestamp plus a space for a
+        blank separator line; the timestamp regex's trailing \s+ swallows
+        that space and the newline, so the newline must come from the
+        source line, not the stripped body.
+        """
+        text = (
+            "2026-11-30 00:17:01 /usr/local/lib/zfsutilities/bin/"
+            "backup-settings:619: INFO: === backup-settings ===\n"
+            "2026-11-30 00:17:01 \n"
+            "2026-11-30 00:17:01 /usr/local/lib/zfsutilities/bin/"
+            "backup-settings:671: INFO: Staged 7 settings file(s)\n"
+        )
+        result = format_log_text_short(text)
+        self.assertEqual(
+            result,
+            "00:17:01  INFO: === backup-settings ===\n"
+            "00:17:01\n"
+            "00:17:01  INFO: Staged 7 settings file(s)\n",
+        )
+
+    def test_timestamp_only_line_keeps_own_line_before_breadcrumb(self):
+        """The blank-line-to-breadcrumb pair stays two lines as well."""
+        text = (
+            "2026-12-02 00:17:02 \n"
+            "2026-12-02 06:00:01 [stewie] INFO: Scheduled run started (cron): "
+            "root-backup-dailybackup\n"
+        )
+        result = format_log_text_short(text)
+        self.assertEqual(
+            result,
+            "00:17:02\n06:00:01  INFO: Scheduled run started (cron): root-backup-dailybackup\n",
+        )
+
+    def test_final_line_without_newline_stays_newlineless(self):
+        text = "2026-06-21 10:00:00  /a:1: INFO: one\n2026-06-21 10:00:01 raw tail"
+        result = format_log_text_short(text)
+        self.assertEqual(result, "10:00:00  INFO: one\n10:00:01  raw tail")
+
 
 class TestViewerShouldShow(unittest.TestCase):
     def test_none_level_always_visible(self):

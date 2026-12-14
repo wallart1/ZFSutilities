@@ -75,10 +75,11 @@ class FakeListStore:
         self.rows[it.index][col] = value
 
 
-def _disk_row(path, pools="", highlight=False):
+def _disk_row(path, pools="", highlight=False, disk_type=""):
     """Return a disk ListStore row with *path*, *pools*, and *highlight* filled in."""
     row = [""] * 14
     row[0] = path
+    row[5] = disk_type
     row[10] = pools
     row[13] = highlight
     return row
@@ -2020,6 +2021,106 @@ class TestUpdateButtonSensitivity(unittest.TestCase):
         selection.get_selected_rows.return_value = (app.disks_store, [0])
 
         self.assertTrue(dp._selected_disk_is_wipeable(app))
+
+
+class TestSelectionKindButtonGating(unittest.TestCase):
+    """Create Pool and SMART Details follow what the selected row is."""
+
+    _MEMBER_TOOLTIP = "The selected device already belongs to a pool"
+    _PARTITION_TOOLTIP = "SMART data never pertains to a partition — select the physical disk"
+    _NO_SELECTION_TOOLTIP = "Select a single disk to view SMART details"
+
+    def _make(self, rows, selected=None):
+        dp = _import_disks_page()
+        app = _make_app()
+        app.disks_store = FakeListStore(rows)
+        selection = app.disks_view.get_selection.return_value
+        paths = [] if selected is None else [selected]
+        selection.get_selected_rows.return_value = (app.disks_store, paths)
+        return dp, app
+
+    def _create_btn(self, app):
+        btn = MagicMock()
+        btn._action_tooltip = "static create tooltip"
+        app._disks_create_pool_btn = btn
+        return btn
+
+    def _smart_btn(self, app):
+        btn = MagicMock()
+        btn._action_tooltip = "static smart tooltip"
+        app._disks_smart_details_btn = btn
+        return btn
+
+    def test_create_pool_disabled_for_member_row(self):
+        dp, app = self._make([_disk_row("/dev/sdb2", pools="tank", disk_type="part")], selected=0)
+        btn = self._create_btn(app)
+        dp.update_disks_button_sensitivity(app)
+        btn.set_sensitive.assert_called_with(False)
+        btn.set_tooltip_text.assert_called_with(self._MEMBER_TOOLTIP)
+
+    def test_create_pool_enabled_for_free_disk_row(self):
+        dp, app = self._make([_disk_row("/dev/sda", pools="", disk_type="SSD")], selected=0)
+        btn = self._create_btn(app)
+        dp.update_disks_button_sensitivity(app)
+        btn.set_sensitive.assert_called_with(True)
+        btn.set_tooltip_text.assert_called_with("static create tooltip")
+
+    def test_create_pool_enabled_without_selection(self):
+        """The wizard keeps its cold start: no selection leaves the button on."""
+        dp, app = self._make([_disk_row("/dev/sda", pools="", disk_type="SSD")], selected=None)
+        btn = self._create_btn(app)
+        dp.update_disks_button_sensitivity(app)
+        btn.set_sensitive.assert_called_with(True)
+        btn.set_tooltip_text.assert_called_with("static create tooltip")
+
+    def test_create_pool_enabled_for_partition_in_no_pool(self):
+        """SSD partitions are wizard candidates, so only membership refuses."""
+        dp, app = self._make([_disk_row("/dev/sdb2", pools="", disk_type="part")], selected=0)
+        btn = self._create_btn(app)
+        dp.update_disks_button_sensitivity(app)
+        btn.set_sensitive.assert_called_with(True)
+        btn.set_tooltip_text.assert_called_with("static create tooltip")
+
+    def test_smart_details_disabled_for_partition_row(self):
+        dp, app = self._make(
+            [_disk_row("/dev/nvme0n1p2", pools="tank", disk_type="part")], selected=0
+        )
+        btn = self._smart_btn(app)
+        dp.update_disks_button_sensitivity(app)
+        btn.set_sensitive.assert_called_with(False)
+        btn.set_tooltip_text.assert_called_with(self._PARTITION_TOOLTIP)
+
+    def test_smart_details_enabled_for_physical_row(self):
+        dp, app = self._make([_disk_row("/dev/sda", pools="", disk_type="SSD")], selected=0)
+        btn = self._smart_btn(app)
+        dp.update_disks_button_sensitivity(app)
+        btn.set_sensitive.assert_called_with(True)
+        btn.set_tooltip_text.assert_called_with("static smart tooltip")
+
+    def test_smart_details_disabled_without_selection(self):
+        dp, app = self._make([_disk_row("/dev/sda", pools="", disk_type="SSD")], selected=None)
+        btn = self._smart_btn(app)
+        dp.update_disks_button_sensitivity(app)
+        btn.set_sensitive.assert_called_with(False)
+        btn.set_tooltip_text.assert_called_with(self._NO_SELECTION_TOOLTIP)
+
+    def test_pool_selector_change_re_gates_growth_buttons(self):
+        """A hand-picked pool re-enables the family; a cleared one greys it out."""
+        dp = _import_disks_page()
+        app = _make_app()
+        btn = MagicMock()
+        btn._action_tooltip = "static growth tooltip"
+        app._disks_attach_btn = btn
+
+        app._disks_pool_selector.get_active_text.return_value = ""
+        dp._on_pool_selector_changed(app._disks_pool_selector, app)
+        btn.set_sensitive.assert_called_with(False)
+        btn.set_tooltip_text.assert_called_with("Select a pool to grow")
+
+        app._disks_pool_selector.get_active_text.return_value = "tank"
+        dp._on_pool_selector_changed(app._disks_pool_selector, app)
+        btn.set_sensitive.assert_called_with(True)
+        btn.set_tooltip_text.assert_called_with("static growth tooltip")
 
 
 class TestWipeSafetyManagedScope(unittest.TestCase):

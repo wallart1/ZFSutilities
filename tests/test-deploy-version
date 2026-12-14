@@ -177,7 +177,8 @@ test_docs_site_is_built
 _test_validate_logic() {
     local version_dir="$1"
     local missing=0
-    for script in zfs-diagnose-busy zfsdelsnap zfscleanup zfsretain zfs-send-receive rootcheck; do
+    for script in zfs-diagnose-busy zfsdelsnap zfsauditholds zfscleanup \
+        zfsretain zfs-send-receive rootcheck; do
         if [[ ! -f "$version_dir/bin/$script" ]]; then
             echo "  Missing: $version_dir/bin/$script"
             ((++missing))
@@ -194,7 +195,8 @@ test_validate_all_present() {
     local tmpdir
     tmpdir=$(mktemp -d)
     mkdir -p "$tmpdir/bin"
-    for script in zfs-diagnose-busy zfsdelsnap zfscleanup zfsretain zfs-send-receive rootcheck; do
+    for script in zfs-diagnose-busy zfsdelsnap zfsauditholds zfscleanup \
+        zfsretain zfs-send-receive rootcheck; do
         touch "$tmpdir/bin/$script"
     done
     local output
@@ -233,7 +235,8 @@ test_rootcheck_validation_warns() {
     local tmpdir
     tmpdir=$(mktemp -d)
     mkdir -p "$tmpdir/bin"
-    for script in zfs-diagnose-busy zfsdelsnap zfscleanup zfsretain zfs-send-receive; do
+    for script in zfs-diagnose-busy zfsdelsnap zfsauditholds zfscleanup \
+        zfsretain zfs-send-receive; do
         touch "$tmpdir/bin/$script"
     done
     local output
@@ -247,6 +250,31 @@ test_rootcheck_validation_warns() {
 }
 
 test_rootcheck_validation_warns
+
+test_deploy_version_validates_zfsauditholds() {
+    test_start "deploy-version validate_critical_scripts checks zfsauditholds"
+    local fn_body tmpdir output
+    fn_body=$(sed -n '/^validate_critical_scripts() {/,/^}/p' "$mydir/bin/deploy-version")
+    tmpdir=$(mktemp -d)
+    mkdir -p "$tmpdir/bin"
+    for script in zfs-diagnose-busy zfsdelsnap zfscleanup zfsretain zfs-send-receive rootcheck; do
+        touch "$tmpdir/bin/$script"
+    done
+    output=$(
+        version_dir="$tmpdir"
+        log_msg() { echo "$*"; }
+        eval "$fn_body"
+        validate_critical_scripts 2>&1
+    )
+    if [[ "$output" == *"Missing: $tmpdir/bin/zfsauditholds"* ]]; then
+        test_pass
+    else
+        test_fail "Expected missing zfsauditholds warning from deploy-version, got: $output"
+    fi
+    rm -rf "$tmpdir"
+}
+
+test_deploy_version_validates_zfsauditholds
 
 # ------------------------------------------------------------------
 # Bin copy logic: scripts now live in bin/ and are copied into the

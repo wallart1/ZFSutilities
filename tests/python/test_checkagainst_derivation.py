@@ -10,9 +10,11 @@ from feature_config import (
     _propmanifest_store,
     add_checkagainst_entry,
     derive_checkagainst_entries,
+    fallback_offsite_hold_dataset,
     get_checkagainst,
     merge_checkagainst_entries,
     refresh_checkagainst_derived,
+    resolve_offsite_hold_counterparts,
 )
 from test_support import temp_config_dir
 
@@ -248,6 +250,7 @@ class TestDeriveCheckagainstEntries(unittest.TestCase):
                     "source_root": "fivebays/threeamigos/zfsutilities-manifests",
                     "dest_root": "threeamigos/zfsutilities-manifests",
                     "label": "dailybackup",
+                    "expect_absent": True,
                 },
             ],
         )
@@ -281,9 +284,69 @@ class TestDeriveCheckagainstEntries(unittest.TestCase):
                     "source_root": "fivebays/threeamigos/zfsutilities-manifests",
                     "dest_root": "threeamigos/zfsutilities-manifests",
                     "label": "dailybackup",
+                    "expect_absent": True,
                 },
             ],
         )
+
+    def test_expect_absent_flag_marks_store_rows_only(self):
+        """Only the store row announces its never-existing counterpart.
+
+        Forward and reverse rows name datasets that really exist on both
+        sides, and the offsite section emits no store rows at all, so none
+        of them may carry the flag: a flagged row's absence logs at VERB,
+        which would hide a genuine counterpart disappearance.
+        """
+        config = {
+            "backup": {
+                "variables": {"label": "dailybackup"},
+                "send_receive_steps": [
+                    {"active": True, "source": "threeamigos/proxmox", "dest": "fivebays"},
+                ],
+            },
+            "offsite": {
+                "steps": [{"active": True, "source": "threeamigos/proxmox", "dest": "fivebays"}],
+            },
+        }
+        backup_derived, offsite_derived = derive_checkagainst_entries(config)
+        for row in backup_derived + offsite_derived:
+            if row.get("source_root", "").endswith("/zfsutilities-manifests"):
+                self.assertTrue(row.get("expect_absent"), row)
+            else:
+                self.assertNotIn("expect_absent", row, row)
+
+    def test_dedupe_keeps_flagged_store_row_over_reverse_row(self):
+        """A step naming the store collides with the sub-pool store row.
+
+        Production shape on the nodes: the explicit
+        ``threeamigos/zfsutilities-manifests -> fivebays`` step derives a
+        reverse row identical to the sub-pool step's store row. Dedupe
+        keeps the first — the flagged store row — so the by-design
+        absence stays a VERB event.
+        """
+        config = {
+            "backup": {
+                "variables": {"label": "dailybackup"},
+                "send_receive_steps": [
+                    {"active": True, "source": "threeamigos/proxmox", "dest": "fivebays"},
+                    {"active": True, "source": "threeamigos/zfsutilities", "dest": "fivebays"},
+                    {
+                        "active": True,
+                        "source": "threeamigos/zfsutilities-manifests",
+                        "dest": "fivebays",
+                    },
+                ],
+            },
+            "offsite": {"steps": []},
+        }
+        backup_derived, _ = derive_checkagainst_entries(config)
+        store_rows = [
+            row
+            for row in backup_derived
+            if row["source_root"] == "fivebays/threeamigos/zfsutilities-manifests"
+        ]
+        self.assertEqual(len(store_rows), 1)
+        self.assertTrue(store_rows[0].get("expect_absent"))
 
     def test_store_under_dest_root_needs_no_row(self):
         """A store already covered by the reverse row's source root is skipped."""
@@ -498,6 +561,7 @@ class TestRefreshCheckagainstDerived(unittest.TestCase):
                     "source_root": "fivebays/threeamigos/zfsutilities-manifests",
                     "dest_root": "threeamigos/zfsutilities-manifests",
                     "label": "dailybackup",
+                    "expect_absent": True,
                 },
             ],
         )
@@ -542,6 +606,60 @@ class TestMergeCheckagainstEntries(unittest.TestCase):
         merged = merge_checkagainst_entries(config)
         self.assertEqual(len(merged), 1)
         self.assertEqual(merged[0]["dest_root"], "user/a")
+
+    def test_user_duplicate_of_store_row_keeps_flag(self):
+        """A user entry shadowing a derived store row keeps expect_absent.
+
+        Nodes carry manual Checkagainst-tab entries added before the store
+        rows were derived; they win the (source_root, label) key, but they
+        name the same never-existing counterpart, so the flag must survive
+        the merge or the by-design absence logs at INFO again.
+        """
+        store_row = {
+            "source_root": "fivebays/threeamigos/zfsutilities-manifests",
+            "dest_root": "threeamigos/zfsutilities-manifests",
+            "label": "dailybackup",
+            "expect_absent": True,
+        }
+        config = self._make_config(
+            backup_derived=[store_row],
+            user_entries=[
+                {
+                    "source_root": "fivebays/threeamigos/zfsutilities-manifests",
+                    "dest_root": "threeamigos/zfsutilities-manifests",
+                    "label": "dailybackup",
+                    "comment": "",
+                }
+            ],
+        )
+        merged = merge_checkagainst_entries(config)
+        self.assertEqual(len(merged), 1)
+        self.assertTrue(merged[0]["expect_absent"])
+        self.assertEqual(merged[0]["comment"], "")
+
+    def test_user_row_with_other_dest_root_gets_no_flag(self):
+        """A user entry pointing elsewhere is a genuine counterpart row."""
+        config = self._make_config(
+            backup_derived=[
+                {
+                    "source_root": "fivebays/threeamigos/zfsutilities-manifests",
+                    "dest_root": "threeamigos/zfsutilities-manifests",
+                    "label": "dailybackup",
+                    "expect_absent": True,
+                }
+            ],
+            user_entries=[
+                {
+                    "source_root": "fivebays/threeamigos/zfsutilities-manifests",
+                    "dest_root": "z22tb/fivebays/threeamigos/zfsutilities-manifests",
+                    "label": "dailybackup",
+                    "comment": "",
+                }
+            ],
+        )
+        merged = merge_checkagainst_entries(config)
+        self.assertEqual(len(merged), 1)
+        self.assertNotIn("expect_absent", merged[0])
 
     def test_offsite_overrides_backup(self):
         config = self._make_config(
@@ -627,6 +745,92 @@ class TestAddCheckagainstEntry(unittest.TestCase):
         )
         self.assertFalse(added)
         self.assertEqual(len(config["checkagainst"]["user_entries"]), 1)
+
+
+class TestResolveOffsiteHoldCounterparts(unittest.TestCase):
+    def test_maps_literal_and_placeholder_both_directions(self):
+        config = {
+            "checkagainst": {
+                "offsite_derived_active": True,
+                "offsite_derived": [
+                    {"source_root": "poolA", "dest_root": "hub/poolA", "label": "offsite"},
+                    {"source_root": "hub/poolA", "dest_root": "poolA", "label": "offsite"},
+                    {"source_root": "hub", "dest_root": "<offsite>/hub", "label": "offsite"},
+                    {"source_root": "<offsite>/hub", "dest_root": "hub", "label": "offsite"},
+                ],
+                "backup_derived": [
+                    {"source_root": "poolA", "dest_root": "hub/poolA", "label": "dailybackup"},
+                ],
+                "user_entries": [],
+            }
+        }
+        self.assertEqual(
+            resolve_offsite_hold_counterparts(config, "poolA/sub/d1@offsite-1", "hub"),
+            ["hub/poolA/sub/d1"],
+        )
+        self.assertEqual(
+            resolve_offsite_hold_counterparts(config, "hub/poolA/sub/d1@offsite-1", "poolA"),
+            ["poolA/sub/d1"],
+        )
+        self.assertEqual(
+            resolve_offsite_hold_counterparts(config, "hub/poolA/sub@offsite-1", "ext1"),
+            ["ext1/hub/poolA/sub"],
+        )
+        self.assertEqual(
+            resolve_offsite_hold_counterparts(config, "ext1/hub/poolA/sub@offsite-1", "hub"),
+            ["hub/poolA/sub"],
+        )
+        self.assertEqual(
+            resolve_offsite_hold_counterparts(config, "poolA/sub@offsite-1", "poolA"),
+            [],
+        )
+
+    def test_fallback_dataset_transform(self):
+        self.assertEqual(fallback_offsite_hold_dataset("poolA/sub", "hub"), "hub/poolA/sub")
+        self.assertEqual(fallback_offsite_hold_dataset("hub/poolA/sub", "poolA"), "poolA/sub")
+
+    def test_configured_candidates_gate_placeholder_expansion(self):
+        """Configured offsite candidates expand <offsite>; non-candidates do not."""
+        config = {
+            "pools": [
+                {"name": "hub", "offsite_candidate": False},
+                {"name": "ext1", "offsite_candidate": True},
+            ],
+            "checkagainst": {
+                "offsite_derived_active": True,
+                "offsite_derived": [
+                    {"source_root": "hub", "dest_root": "<offsite>/hub", "label": "offsite"},
+                    {"source_root": "<offsite>/hub", "dest_root": "hub", "label": "offsite"},
+                ],
+                "backup_derived": [],
+                "user_entries": [],
+            },
+        }
+        self.assertEqual(
+            resolve_offsite_hold_counterparts(config, "hub/ds@offsite-1", "ext1"),
+            ["ext1/hub/ds"],
+        )
+        self.assertEqual(
+            resolve_offsite_hold_counterparts(config, "hub/ds@offsite-1", "other"),
+            [],
+        )
+
+    def test_merge_handles_non_list_derived_sections(self):
+        """merge_checkagainst_entries tolerates malformed derived list fields."""
+        config = {
+            "checkagainst": {
+                "backup_derived_active": False,
+                "offsite_derived_active": False,
+                "backup_derived": None,
+                "offsite_derived": "invalid",
+                "user_entries": [
+                    {"source_root": "poolA/ds", "dest_root": "poolB/ds", "label": "offsite"}
+                ],
+            }
+        }
+        merged = merge_checkagainst_entries(config)
+        self.assertEqual(len(merged), 1)
+        self.assertNotIn("expect_absent", merged[0])
 
 
 if __name__ == "__main__":

@@ -5248,5 +5248,193 @@ class TestMountRepair(unittest.TestCase):
         self.assertTrue(approved)
 
 
+class TestDeleteSnapshotsOffsiteCounterparts(unittest.TestCase):
+    """_delete_snapshots cleans up online counterpart holds and refuses offline ones."""
+
+    def _import_under_mock(self):
+        with mock_gtk():
+            return import_gui_fresh("dataset_actions")
+
+    def _make_app(self, online_pools, holds_by_snap, config=None):
+        app = MagicMock()
+        repo = MagicMock()
+        repo.list_pools.return_value = [SimpleNamespace(name=p) for p in online_pools]
+        repo.list_holds.side_effect = lambda snap: [
+            SimpleNamespace(snapshot=snap, tag=t) for t in holds_by_snap.get(snap, [])
+        ]
+        repo.release.return_value = True
+        repo.destroy.return_value = True
+        app.ctx = SimpleNamespace(
+            zfs_repository=repo,
+            config=config
+            or {
+                "checkagainst": {
+                    "offsite_derived_active": True,
+                    "offsite_derived": [
+                        {"source_root": "poolA", "dest_root": "hub/poolA", "label": "offsite"},
+                        {"source_root": "hub/poolA", "dest_root": "poolA", "label": "offsite"},
+                        {"source_root": "hub", "dest_root": "<offsite>/hub", "label": "offsite"},
+                    ],
+                    "backup_derived": [],
+                    "user_entries": [],
+                }
+            },
+        )
+        return app, repo
+
+    def test_online_counterpart_hold_released_after_destroy(self):
+        da = self._import_under_mock()
+        app, repo = self._make_app(
+            online_pools=["poolA", "hub"],
+            holds_by_snap={
+                "poolA/ds@offsite-1": ["offsite-hub"],
+                "hub/poolA/ds@offsite-1": ["offsite-poolA"],
+            },
+        )
+        snaps = [{"type": "snapshot", "dataset": "poolA/ds", "name": "offsite-1"}]
+        holds = [
+            {"type": "hold", "dataset": "poolA/ds", "snapshot": "offsite-1", "tag": "offsite-hub"}
+        ]
+        with (
+            patch.object(da, "_confirm_yes_no", return_value=True) as mock_confirm,
+            patch.object(da, "zlm") as mock_zlm,
+            patch.object(da, "refresh_datasets_page"),
+            patch.object(da, "log_msg"),
+        ):
+            da._delete_snapshots(app, snaps, selected_holds=holds)
+
+        # Confirmation dialog names the reciprocal counterpart hold.
+        self.assertIn("offsite-poolA on hub/poolA/ds@offsite-1", mock_confirm.call_args.args[2])
+        # Both local and counterpart parent datasets are write-locked together.
+        mock_zlm.locks.assert_called_once_with("w", ["poolA/ds", "hub/poolA/ds"])
+        # Both local and counterpart holds released; snapshot destroyed.
+        repo.release.assert_any_call("offsite-hub", "poolA/ds@offsite-1")
+        repo.destroy.assert_called_once_with("poolA/ds@offsite-1")
+        repo.release.assert_any_call("offsite-poolA", "hub/poolA/ds@offsite-1")
+
+    def test_offline_counterpart_refused_on_cancel(self):
+        da = self._import_under_mock()
+        app, repo = self._make_app(
+            online_pools=["hub"],
+            holds_by_snap={"hub/ds@offsite-1": ["offsite-ext1"]},
+        )
+        snaps = [{"type": "snapshot", "dataset": "hub/ds", "name": "offsite-1"}]
+        holds = [
+            {"type": "hold", "dataset": "hub/ds", "snapshot": "offsite-1", "tag": "offsite-ext1"}
+        ]
+        with (
+            patch.object(
+                da, "_confirm_offline_counterpart_override", return_value=False
+            ) as mock_ov,
+            patch.object(da, "_confirm_yes_no") as mock_confirm,
+            patch.object(da, "log_msg") as mock_log,
+        ):
+            da._delete_snapshots(app, snaps, selected_holds=holds)
+
+        mock_ov.assert_called_once()
+        mock_confirm.assert_not_called()
+        repo.release.assert_not_called()
+        repo.destroy.assert_not_called()
+        logged = " ".join(c.args[0] for c in mock_log.call_args_list)
+        self.assertIn("refused", logged)
+        self.assertIn("ext1", logged)
+
+    def test_offline_counterpart_override_allows_deletion(self):
+        da = self._import_under_mock()
+        app, repo = self._make_app(
+            online_pools=["hub"],
+            holds_by_snap={"hub/ds@offsite-1": ["offsite-ext1"]},
+        )
+        snaps = [{"type": "snapshot", "dataset": "hub/ds", "name": "offsite-1"}]
+        holds = [
+            {"type": "hold", "dataset": "hub/ds", "snapshot": "offsite-1", "tag": "offsite-ext1"}
+        ]
+        with (
+            patch.object(da, "_confirm_offline_counterpart_override", return_value=True),
+            patch.object(da, "_confirm_yes_no", return_value=True),
+            patch.object(da, "zlm"),
+            patch.object(da, "refresh_datasets_page"),
+            patch.object(da, "log_msg") as mock_log,
+        ):
+            da._delete_snapshots(app, snaps, selected_holds=holds)
+
+        repo.release.assert_called_once_with("offsite-ext1", "hub/ds@offsite-1")
+        repo.destroy.assert_called_once_with("hub/ds@offsite-1")
+        logged = " ".join(c.args[0] for c in mock_log.call_args_list)
+        self.assertIn("Override accepted", logged)
+        self.assertIn("zfsauditholds", logged)
+
+    def test_destroy_failure_preserves_counterpart_hold(self):
+        da = self._import_under_mock()
+        app, repo = self._make_app(
+            online_pools=["poolA", "hub"],
+            holds_by_snap={
+                "poolA/ds@offsite-1": ["offsite-hub"],
+                "hub/poolA/ds@offsite-1": ["offsite-poolA"],
+            },
+        )
+        repo.destroy.return_value = False
+        snaps = [{"type": "snapshot", "dataset": "poolA/ds", "name": "offsite-1"}]
+        holds = [
+            {"type": "hold", "dataset": "poolA/ds", "snapshot": "offsite-1", "tag": "offsite-hub"}
+        ]
+        with (
+            patch.object(da, "_confirm_yes_no", return_value=True),
+            patch.object(da, "zlm"),
+            patch.object(da, "diagnose_dataset_busy"),
+            patch.object(da, "refresh_datasets_page"),
+            patch.object(da, "log_msg"),
+        ):
+            da._delete_snapshots(app, snaps, selected_holds=holds)
+
+        self.assertEqual(repo.release.call_args_list, [call("offsite-hub", "poolA/ds@offsite-1")])
+
+    def test_online_counterpart_release_failure_warns(self):
+        da = self._import_under_mock()
+        app, repo = self._make_app(
+            online_pools=["poolA", "hub"],
+            holds_by_snap={
+                "poolA/ds@offsite-1": ["offsite-hub"],
+                "hub/poolA/ds@offsite-1": ["offsite-poolA"],
+            },
+        )
+        repo.release.side_effect = [True, False]
+        snaps = [{"type": "snapshot", "dataset": "poolA/ds", "name": "offsite-1"}]
+        holds = [
+            {"type": "hold", "dataset": "poolA/ds", "snapshot": "offsite-1", "tag": "offsite-hub"}
+        ]
+        with (
+            patch.object(da, "_confirm_yes_no", return_value=True),
+            patch.object(da, "zlm"),
+            patch.object(da, "refresh_datasets_page"),
+            patch.object(da, "log_msg") as mock_log,
+        ):
+            da._delete_snapshots(app, snaps, selected_holds=holds)
+
+        logged = " ".join(c.args[0] for c in mock_log.call_args_list)
+        self.assertIn("Error releasing counterpart hold", logged)
+        self.assertIn("zfsauditholds", logged)
+
+    def test_confirm_offline_counterpart_override_defaults_cancel_and_returns_choice(self):
+        da = self._import_under_mock()
+        parent = MagicMock()
+        offline = [("hub/ds@offsite-1", "offsite-ext1", "ext1", "offsite-hub")]
+        with (
+            patch.object(da.Gtk, "MessageDialog") as mock_cls,
+            patch.object(da, "run_dialog", return_value=da.Gtk.ResponseType.CANCEL) as mock_run,
+        ):
+            dlg = mock_cls.return_value
+            self.assertFalse(da._confirm_offline_counterpart_override(parent, offline))
+            dlg.set_default_response.assert_called_once_with(da.Gtk.ResponseType.CANCEL)
+            mock_run.assert_called_once_with(dlg)
+            dlg.destroy.assert_called_once()
+
+        with (
+            patch.object(da.Gtk, "MessageDialog") as mock_cls,
+            patch.object(da, "run_dialog", return_value=da.Gtk.ResponseType.YES),
+        ):
+            self.assertTrue(da._confirm_offline_counterpart_override(parent, offline))
+
+
 if __name__ == "__main__":
     unittest.main()

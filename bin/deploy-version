@@ -156,7 +156,8 @@ my_host=$(hostname -s)
 # ------------------------------------------------------------------
 validate_critical_scripts() {
     local missing=0
-    for script in zfs-diagnose-busy zfsdelsnap zfscleanup zfsretain zfs-send-receive rootcheck; do
+    for script in zfs-diagnose-busy zfsdelsnap zfsauditholds zfscleanup \
+        zfsretain zfs-send-receive rootcheck; do
         if [[ ! -f "$version_dir/bin/$script" ]]; then
             log_msg "WARN:   Missing: $version_dir/bin/$script"
             ((++missing))

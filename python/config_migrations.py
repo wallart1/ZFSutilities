@@ -2,7 +2,7 @@
 
 import copy
 
-CONFIG_VERSION = 34
+CONFIG_VERSION = 35
 
 
 def _migrate_1_to_2(config):
@@ -475,6 +475,22 @@ def _migrate_33_to_34(config):
     return config
 
 
+def _migrate_34_to_35(config):
+    """Flag the derived manifest-store checkagainst rows expect_absent.
+
+    The store rows' counterparts never exist by design, but their absence
+    still logged at INFO on every prune run. The refreshed rows carry
+    ``expect_absent`` so checkagainst logs that absence at VERB; genuine
+    counterpart absences keep the INFO audit line. Lazy import:
+    config_core imports this module at load time.
+    """
+    from feature_config import refresh_checkagainst_derived
+
+    refresh_checkagainst_derived(config)
+    config["config_version"] = 35
+    return config
+
+
 MIGRATIONS = [
     _migrate_1_to_2,
     _migrate_2_to_3,
@@ -509,6 +525,7 @@ MIGRATIONS = [
     _migrate_31_to_32,
     _migrate_32_to_33,
     _migrate_33_to_34,
+    _migrate_34_to_35,
 ]
 
 

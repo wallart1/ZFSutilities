@@ -816,7 +816,16 @@ _pg_run() {
             MOCK_RH="${MOCK_RH:-N}" \
             MOCK_TAGS="${MOCK_TAGS:-offsite-*}" \
             MOCK_CTX="${MOCK_CTX:-Bucket}" \
+            MOCK_ONLINE_POOLS="${MOCK_ONLINE_POOLS:-}" \
+            MOCK_ALLOW_OFFLINE="${MOCK_ALLOW_OFFLINE:-N}" \
             bash -c '
+                zpool() {
+                    if [[ "$1" == "list" && "$2" == "-Ho" && "$3" == "name" && -n "${4:-}" ]]; then
+                        [[ " ${MOCK_ONLINE_POOLS:-} " == *" $4 "* ]]
+                        return $?
+                    fi
+                    return 1
+                }
                 zfs() {
                     if [[ "$1" == "holds" && "$2" == "-H" ]]; then
                         printf "%s\n" "${MOCK_HOLDS:-}"
@@ -830,6 +839,7 @@ _pg_run() {
                     fi
                     command zfs "$@"
                 }
+                allow_offline_counterpart="${MOCK_ALLOW_OFFLINE:-N}"
                 read -r -a releaseholds_tags <<< "${MOCK_TAGS:-offsite-*}"
                 source "'"$old_mydir"'/bin/zfsdelsnap"
                 if _delsnap_preview_gate "pool/fs@snap" "${MOCK_MINAGE:-0}" \
@@ -988,16 +998,16 @@ test_preview_gate_holds_remaining_tags_block_when_releasing() {
 }
 
 test_preview_gate_releasable_holds_proceed() {
-    test_start "preview gate proceeds when every hold matches the tags"
+    test_start "preview gate proceeds when every hold matches tags (incl. offline receipt)"
     local tmpdir _holds
     tmpdir=$(mktemp -d)
     _pg_mkstubs "$tmpdir"
     _holds=$'pool/fs@snap\toffsite-z22tb\tThu Oct 1 12:00 2026'
-    MOCK_HOLDS="$_holds" MOCK_RH=Y MOCK_TAGS='offsite-*' _pg_run "$tmpdir"
+    MOCK_HOLDS="$_holds" MOCK_RH=Y MOCK_TAGS='offsite-*' MOCK_ONLINE_POOLS="" _pg_run "$tmpdir"
     if [[ "$_pg_output" == *"GATE:PROCEED"* ]]; then
         test_pass
     else
-        test_fail "Expected proceed on fully-releasable holds, got: $_pg_output"
+        test_fail "Expected proceed on releasable holds after checkagainst rc 0, got: $_pg_output"
     fi
     rm -rf "$tmpdir"
 }
@@ -1209,6 +1219,215 @@ EOF
     rm -rf "$tmpdir"
 }
 
+# ------------------------------------------------------------------
+# Tests: offsite-* counterpart hold cleanup and offline refusal
+# ------------------------------------------------------------------
+_counterpart_delsnap_run() {
+    local _online="$1" _destroy_rc="$2" _extra_env="$3"
+    local _arg5="${4:-}" _locked="${5:-}" _arg4="${6-nocheckagainst}"
+    local _extra_local_holds="${7:-}"
+    local tmpdir
+    tmpdir=$(mktemp -d)
+
+    cat > "$tmpdir/zfscheckagainst" << 'EOF'
+checkagainst() { return 0; }
+EOF
+    cp "$old_mydir/bin/zfsdelallholds" "$tmpdir/zfsdelallholds"
+    cp "$old_mydir/bin/zfsauditholds" "$tmpdir/zfsauditholds"
+    cat > "$tmpdir/zfsconfig" << 'EOF'
+zfsconfig_get_checkagainst() {
+    printf '%s\n' "poolA poolB/poolA offsite"
+    printf '%s\n' "poolB/poolA poolA offsite"
+}
+zfsconfig_get_offsite_candidates() {
+    printf '%s\n' "poolB"
+}
+EOF
+    cat > "$tmpdir/zfslockmanager" << 'EOF'
+zfslock_init() { true; }
+zfslock_acquire() {
+    if [[ " ${MOCK_LOCKED:-} " == *" $1 "* ]]; then
+        zfslock_conflict_info=""
+        return 1
+    fi
+    zfslock_id="lock:$1"
+    return 0
+}
+zfslock_wait_or_resolve() { zfslock_id="lock:$1"; return 0; }
+zfslock_release() { true; }
+EOF
+    cat > "$tmpdir/zfs-diagnose-busy" << 'EOF'
+diagnose_dataset_busy() { true; }
+busy_resolve_dataset_busy() { return 1; }
+EOF
+    cat > "$tmpdir/bashfatal" << 'EOF'
+#!/usr/bin/bash
+exit ${1:-8}
+EOF
+
+    _cp_rc=0
+    _cp_out=$(
+        env mydir="$tmpdir" \
+            ZFSUTILITIES_BIN_DIR="$tmpdir" \
+            ZFSUTILITIES_CURRENT_BIN_DIR="$tmpdir" \
+            ZFSUTILITIES_SYSTEM_LIB_DIR="$tmpdir" \
+            OLD_MYDIR="$old_mydir" \
+            MOCK_ONLINE="$_online" \
+            MOCK_DESTROY_RC="$_destroy_rc" \
+            MOCK_LOCKED="$_locked" \
+            MOCK_ARG4="$_arg4" \
+            MOCK_ARG5="$_arg5" \
+            MOCK_EXTRA_LOCAL_HOLDS="$_extra_local_holds" \
+            MOCK_LOG="$tmpdir/events" \
+            bash -c '
+                eval "'"$_extra_env"'"
+                _local_holds="offsite-poolB"
+                if [[ -n "${MOCK_EXTRA_LOCAL_HOLDS:-}" ]]; then
+                    _local_holds+=" ${MOCK_EXTRA_LOCAL_HOLDS}"
+                fi
+                declare -A HOLDS=(
+                    ["poolA/ds@offsite-1"]="$_local_holds"
+                    ["poolB/poolA/ds@offsite-1"]="offsite-poolA"
+                )
+                zpool() {
+                    if [[ "$1" == "list" && "$2" == "-Ho" && "$3" == "name" ]]; then
+                        [[ " ${MOCK_ONLINE:-} " == *" ${4:-} "* ]]
+                        return $?
+                    fi
+                    return 1
+                }
+                zfs() {
+                    case "$1" in
+                        list)
+                            if [[ "$2" == "-H" && "$3" == "-o" && "$4" == "clones" ]]; then
+                                echo "-"
+                                return 0
+                            fi
+                            local want="${@: -1}"
+                            if [[ "$want" == "poolA/ds@offsite-1" \
+                                || "$want" == "poolB/poolA/ds@offsite-1" ]]; then
+                                echo "$want"
+                                return 0
+                            fi
+                            return 1
+                            ;;
+                        holds)
+                            local s="${@: -1}" t
+                            for t in ${HOLDS[$s]:-}; do
+                                printf "%s\t%s\t2026-12-01\n" "$s" "$t"
+                            done
+                            return 0
+                            ;;
+                        release)
+                            echo "RELEASE:$2:$3" >> "$MOCK_LOG"
+                            local cur="${HOLDS[$3]:-}" next="" t
+                            for t in $cur; do
+                                [[ "$t" != "$2" ]] && next="${next:+${next} }${t}"
+                            done
+                            HOLDS["$3"]="$next"
+                            return 0
+                            ;;
+                        destroy)
+                            echo "DESTROY:$2" >> "$MOCK_LOG"
+                            return "${MOCK_DESTROY_RC:-0}"
+                            ;;
+                    esac
+                    return 0
+                }
+                source "$OLD_MYDIR/bin/zfsdelsnap"
+                delsnap "poolA/ds@offsite-1" "0" "releaseholds" "$MOCK_ARG4" "$MOCK_ARG5"
+            ' 2>&1
+    ) || _cp_rc=$?
+    _cp_events=""
+    [[ -f "$tmpdir/events" ]] && _cp_events=$(cat "$tmpdir/events")
+    rm -rf "$tmpdir"
+}
+
+test_delsnap_online_counterpart_hold_released_after_destroy() {
+    test_start "delsnap releases reciprocal hold on online counterpart after destroy"
+    _counterpart_delsnap_run "poolA poolB" 0 ""
+    if [[ $_cp_rc -eq 0 \
+        && "$_cp_events" == *"RELEASE:offsite-poolB:poolA/ds@offsite-1"* \
+        && "$_cp_events" == *"DESTROY:poolA/ds@offsite-1"* \
+        && "$_cp_events" == *"RELEASE:offsite-poolA:poolB/poolA/ds@offsite-1"* ]]; then
+        test_pass
+    else
+        test_fail "rc=$_cp_rc out=$_cp_out events=$_cp_events"
+    fi
+}
+
+test_delsnap_offline_counterpart_refused_when_nocheckagainst() {
+    test_start "delsnap refuses (rc=6) on offline counterpart when checkagainst is bypassed"
+    _counterpart_delsnap_run "poolA" 0 "" "" "" "nocheckagainst"
+    if [[ $_cp_rc -eq 6 && "$_cp_out" == *"poolB"* && "$_cp_out" == *"offline"* \
+        && -z "$_cp_events" ]]; then
+        test_pass
+    else
+        test_fail "Expected rc=6 with zero mutations. rc=$_cp_rc out=$_cp_out events=$_cp_events"
+    fi
+}
+
+test_delsnap_offline_counterpart_allowed_when_checkagainst_verified() {
+    test_start "delsnap allows offline counterpart when checkagainst verifies receipt (rc=0)"
+    _counterpart_delsnap_run "poolA" 0 "" "" "" ""
+    if [[ $_cp_rc -eq 0 \
+        && "$_cp_events" == *"DESTROY:poolA/ds@offsite-1"* \
+        && "$_cp_out" == *"checkagainst verified another common snapshot"* \
+        && "$_cp_out" == *"zfsauditholds"* ]]; then
+        test_pass
+    else
+        test_fail "Expected rc=0 with INFO note. rc=$_cp_rc out=$_cp_out events=$_cp_events"
+    fi
+}
+
+test_delsnap_offline_counterpart_override_global_and_arg5() {
+    test_start "delsnap allows bypassed offline counterpart via global or \$5=allowoffline"
+    _counterpart_delsnap_run "poolA" 0 "allow_offline_counterpart=Y" "" "" "nocheckagainst"
+    local ok1=0
+    if [[ $_cp_rc -eq 0 && "$_cp_events" == *"DESTROY:poolA/ds@offsite-1"* \
+        && "$_cp_out" == *"Override active"* ]]; then
+        ok1=1
+    fi
+    _counterpart_delsnap_run "poolA" 0 "" "allowoffline" "" "nocheckagainst"
+    if (( ok1 )) && [[ $_cp_rc -eq 0 && "$_cp_events" == *"DESTROY:poolA/ds@offsite-1"* ]]; then
+        test_pass
+    else
+        test_fail "Override failed: ok1=$ok1 rc=$_cp_rc out=$_cp_out events=$_cp_events"
+    fi
+}
+
+test_delsnap_destroy_failure_preserves_counterpart_hold() {
+    test_start "delsnap preserves counterpart hold when zfs destroy fails"
+    _counterpart_delsnap_run "poolA poolB" 1 "skipbusy=Y" ""
+    if [[ $_cp_rc -eq 1 \
+        && "$_cp_events" == *"DESTROY:poolA/ds@offsite-1"* \
+        && "$_cp_events" != *"RELEASE:offsite-poolA:poolB/poolA/ds@offsite-1"* ]]; then
+        test_pass
+    else
+        test_fail "Counterpart hold must survive failed destroy. rc=$_cp_rc events=$_cp_events"
+    fi
+}
+
+test_delsnap_locked_counterpart_refused() {
+    test_start "delsnap refuses (rc=6) when online counterpart dataset is locked"
+    _counterpart_delsnap_run "poolA poolB" 0 "" "" "poolB/poolA/ds"
+    if [[ $_cp_rc -eq 6 && "$_cp_out" == *"locked"* && -z "$_cp_events" ]]; then
+        test_pass
+    else
+        test_fail "Expected rc=6 locked refusal. rc=$_cp_rc out=$_cp_out events=$_cp_events"
+    fi
+}
+
+test_delsnap_user_hold_blocks_without_touching_counterpart() {
+    test_start "delsnap skips without releasing local or counterpart holds when user hold exists"
+    _counterpart_delsnap_run "poolA poolB" 0 "" "" "" "nocheckagainst" "keep"
+    if [[ $_cp_rc -eq 1 && "$_cp_out" == *"keep"* && -z "$_cp_events" ]]; then
+        test_pass
+    else
+        test_fail "Expected rc=1 with zero mutations. rc=$_cp_rc out=$_cp_out events=$_cp_events"
+    fi
+}
+
 test_busy_resolved_retries_destroy_once
 test_preview_gate_rc0_and_rc4_proceed
 test_preview_gate_rc7_keeps_last_common
@@ -1224,6 +1443,13 @@ test_preview_gate_clone_dependents_block
 test_preview_gate_context_folds_into_keep_reason
 test_strict_mode_caller_gets_defaults_not_unbound
 test_strict_mode_caller_missing_minage_is_clean_fatal
+test_delsnap_online_counterpart_hold_released_after_destroy
+test_delsnap_offline_counterpart_refused_when_nocheckagainst
+test_delsnap_offline_counterpart_allowed_when_checkagainst_verified
+test_delsnap_offline_counterpart_override_global_and_arg5
+test_delsnap_destroy_failure_preserves_counterpart_hold
+test_delsnap_locked_counterpart_refused
+test_delsnap_user_hold_blocks_without_touching_counterpart
 
 test_summary
 teardown_test_env

@@ -63,6 +63,7 @@ DEBUG:  VERB:  INFO:  WARN:  FATAL:  [none]
 | `INFO: Skipping ... (rollback declined).` | The operator answered n at the rollback prompt | Dataset skipped, run continues |
 | `INFO: Dry-run: Would release matching holds and rollback ... to ...` | Dry-run replacement for the rollback branch | Informational; nothing rolled back |
 | `WARN: Cannot roll back ... to ... — snapshot(s) still have user holds: .... Skipping .....` | After releasing the offsite holds, other user holds still block `zfs rollback` | Dataset skipped; release the listed holds or re-examine why they are set |
+| `WARN: Cannot roll back ... to ... — offsite counterpart unavailable. Skipping .....` | A snapshot slated for rollback carries an `offsite-*` hold whose counterpart pool is offline (or whose counterpart dataset is locked) | Dataset skipped; bring the counterpart pool online, wait for the lock, or set `$allow_offline_counterpart='Y'` |
 | `FATAL: Unable to roll back to snapshot .....` | `zfs rollback -r` itself failed | Script aborts (exit 8) |
 | `FATAL: Failed to determine common snapshot for .....` | Common-snapshot handling returned an unexpected result (rollback failure or an unhandled `zfscommsnap` return code — see also the `WARN: Unhandled return code=... from zfscommsnap` line just above) | Script aborts (exit 8) |
 | `INFO: Found resume token for .... Preparing to resume transfer.` | The destination has a live receive resume token; an interrupted transfer resumes instead of restarting | Informational; the token is validated next |
@@ -120,6 +121,9 @@ DEBUG:  VERB:  INFO:  WARN:  FATAL:  [none]
 | `WARN: Could not mount ... — skipping property manifests for this run.` | The manifest dataset exists but `zfs mount` refused | Check the dataset's mount state; manifests are skipped for the rest of the run (fail open) |
 | `WARN: Property-manifest dataset ... has no usable mountpoint ('...') — skipping property manifests for this run.` | The manifest dataset's mountpoint is `legacy`/`none`, so files cannot be written through it | Give the manifest dataset a real mountpoint, or accept backups without property manifests |
 | `WARN: Could not snapshot property-manifest dataset ... — retention lockstep may lag this generation.` | The lockstep snapshot of the manifest store failed; files were written but the store keeps only its previous snapshots | Informational; the next successful generation snapshot restores lockstep |
+| `VERB: Unmounted ... (temporary mount from this run).` | The manifest store this run mounted for its writes was put away again at the end | Informational |
+| `WARN: Left ... mounted — unmount failed (...)` | The manifest store this run mounted could not be returned to unmounted; the message carries `zfs unmount`'s own error (for example a busy mountpoint) | Unmount it yourself once the named cause is gone |
+| `WARN: Left ... mounted — could not lock it to unmount (locked by ...)` | Another operation holds the manifest store's write lock, so the unmount waits; the process-end backstop asks once more | The mount goes away on its own when the holder finishes, or unmount it yourself once free |
 | `INFO: Dry-run: Would replay property manifest for ... from ...` | Dry-run replacement for the post-restore property replay (`replay_properties='Y'`); nothing is looked up, mounted, or set | Informational; set `replay_properties='N'` to skip the line |
 | `INFO: Dry-run: Would replay property manifest ... onto ...` | Dry-run replacement for the `.props` sibling replay in `zfsrestoresendstream` | Informational |
 | `VERB: Replayed ... properties onto ... from its property manifest (... skipped).` | The dataset's captured local properties were re-applied with `zfs set` after its restore (0 properties = nothing was recorded locally) | Informational |
@@ -432,6 +436,24 @@ Emits no log messages; it only prints the matching online offsite pool name (or 
 | `INFO: Pool ... is offline — skipping.` | The pool is not imported; skipping protects snapshots an offline offsite pool still needs | Informational; import the pool to prune it |
 | `INFO: zfsoffsiteretain completed.` | Every discovered pool was pruned or skipped | Informational |
 
+### [zfsauditholds](../commands-and-modules/commands.md#zfsauditholds)
+
+Audits and repairs `offsite-*` snapshot holds across online pools, and runs the deletion preflight and reciprocal hold cleanup for `zfsdelsnap` and `zfs-send-receive`.
+
+| Message prefix | Meaning | Response |
+| -------------- | ------- | -------- |
+| `INFO: Counterpart pool(s) ... offline while deleting ... (checkagainst verified another common snapshot); reciprocal hold '...' remains on ... until zfsauditholds runs after import.` | Normal retention pruning deleted a snapshot whose offsite peer is offline after `zfscheckagainst` verified another receipt | Run `zfsauditholds --fix` (or **Audit Holds** on the Offsite tab) once the offline pool returns online |
+| `WARN: Deletion of ... refused — counterpart pool(s) ... for hold(s) ... are offline. ...` | `zfscheckagainst` was bypassed and an `offsite-*` hold names an offline counterpart pool | Deletion refused (`rc=6`); bring the pool online first, or set `$allow_offline_counterpart='Y'` (`$5='allowoffline'`) to override |
+| `WARN: Override active (allow_offline_counterpart=Y): deleting ... while counterpart pool(s) ... are offline. ...` | Operator overrode the offline-counterpart refusal | Deletion proceeds; run `zfsauditholds` once the offline pool returns online |
+| `WARN: Cannot update counterpart hold on ... — locked by ....` / `WARN: Deletion of ... blocked — counterpart dataset ... is locked.` | Non-blocking write lock on an online counterpart dataset was refused; the holder is named | Deletion refused (`rc=6`); rerun once the locking operation finishes |
+| `INFO: Released counterpart hold '...' on ....` | The reciprocal `offsite-<local_pool>` hold on an online counterpart was released after local destruction succeeded | Informational |
+| `WARN: Failed to release counterpart hold '...' on ...; run zfsauditholds to reconcile.` | Releasing an online counterpart's reciprocal hold failed after local destruction | Run `zfsauditholds --fix` to reconcile |
+| `WARN: MISSING hold '...' on ... (...).` | Both pools in an `offsite` checkagainst row are online and carry the same `@offsite-*` snapshot, but the hold is missing | Run `zfsauditholds --fix` to apply missing holds |
+| `WARN: STALE hold '...' on ... (...).` | The named peer pool is online and has no matching counterpart snapshot (absent, GUID mismatch, or self-hold) | Run `zfsauditholds --fix` to release stale holds |
+| `WARN: Hold '...' on ... has matching snapshot ... on ..., but no Checkagainst entry links them; keeping hold.` | An online unconfigured peer carries a matching-GUID snapshot; kept for safety | Add a Checkagainst entry if the relationship is active |
+| `INFO: Offsite hold audit complete across pool(s) ...: N missing, M stale...` | Audit summary (lists skipped offline pools and unconfigured-pair warnings when present) | Informational; exit 0 when clean, 1 when findings exist |
+| `INFO: Offsite hold repair finished: N applied, M released, K failed.` | `--fix` summary after applying missing holds and releasing stale holds under dataset write locks | Informational; inspect any `WARN` lines if `failed > 0` |
+
 ### [offsite_page](../commands-and-modules/python-modules.md#offsite_pagepy)
 
 GUI Offsite tab. Builds and launches the offsite run and owns the tab's Save/Revert. The same run launched from the Schedule tab is logged by [profile_runner](#profile_runner) instead; the generated send step's messages are listed under [offsite_runner](#offsite_runner) and [command_builders](#command_builders).
@@ -452,6 +474,8 @@ GUI Offsite tab. Builds and launches the offsite run and owns the tab's Save/Rev
 | `INFO: Nothing to revert` | No saved-state tracker | Revert aborted |
 | `INFO: Offsite config reverted to last saved state` | Revert applied | Informational |
 | `INFO: All offsite steps selected` / `All offsite steps deselected` | Mass toggle of step Active checkboxes | Informational |
+| `WARN: Offsite runner not available` / `WARN: An offsite operation is already running` | **Audit Holds** clicked without an available runner or while an offsite operation is already running | Action skipped; wait for the running offsite task to finish |
+| `INFO: Dry run mode enabled — auditing offsite-* holds without making changes` | **Audit Holds** launched with the **Dry Run** toggle active (`audit_offsite_holds --dry-run`) | Informational; read-only audit |
 
 ### [offsite_runner](../commands-and-modules/python-modules.md#offsite_runnerpy)
 
@@ -558,8 +582,8 @@ Builds the two-part restore script. The messages below are emitted inside the ge
 | `WARN: Cannot verify counterpart - offline: ...[; locked: ...]` | Every counterpart for the matched fss rows is unavailable — its pool is offline, or another operation holds the dataset — and no hold-based verification succeeded | Deletion blocked for safety (return 6); bring the counterpart pool online or let the locking operation finish, then rerun |
 | `WARN: cannot read <dataset> — locked by <script> (pid ..., since ...).` | The dataset's shared read lock could not be taken; the named holder owns the conflict | That counterpart is treated as unavailable (see the row above) |
 | `WARN: Cannot verify <snapshot> — source dataset is locked.` | The candidate's own dataset is locked, so the snapshot list cannot be read safely | Deletion blocked for safety (return 6); re-run once the locking operation finishes |
-| `INFO: Counterpart dataset ... absent - no chain through this fss row.` | The counterpart's pool is online but the dataset does not exist (destination-only dataset such as a manifest store, or a source removed by archiving) | Logged once per run per dataset; that fss row cannot block deletion |
-| `INFO: All matched counterparts absent for ... (...) - nothing to protect.` | Every fss row matching the snapshot found no counterpart dataset | Verified as not common (return 4); deletion may proceed; logged once per run per dataset |
+| `INFO: Counterpart dataset ... absent - no chain through this fss row.` | The counterpart's pool is online but the dataset does not exist — a genuine disappearance (a source removed by archiving, a destroyed dataset). Manifest-store rows whose counterpart never exists by design carry the `expect_absent` flag and log this at `VERB` instead | Logged once per run per dataset; that fss row cannot block deletion |
+| `INFO: All matched counterparts absent for ... (...) - nothing to protect.` | Every fss row matching the snapshot found no counterpart dataset, and at least one was absent for a real reason | Verified as not common (return 4); deletion may proceed; logged once per run per dataset. When every matched counterpart is absent by design (`expect_absent` store rows only), the same verdict logs at `VERB` instead |
 | `VERB: Offline pool ...: another snapshot carries hold '...' — incremental chain intact.` | The counterpart pool is offline, but the `offsite-<pool>` hold on another snapshot proves the chain is intact | Counts as verified; deletion may proceed |
 | `WARN: <offsite> used in source root but no offsite candidate pools are configured. Skipping fss row: ...` / `WARN: <offsite> placeholder used but no offsite candidate pools are configured. Snapshot: ...` | The fss table uses the `<offsite>` placeholder while the JSON config lists no offsite-candidate pools | The fss row is skipped, or the snapshot counts as unverifiable (deletion may be blocked) |
 | `FATAL: Unexpected RC=... from .../zfscommsnap.` / `FATAL: Internal error = ...` | An unexpected return code from the common-snapshot helper or an internal inconsistency | Script aborts (exit 8) |
@@ -2366,6 +2390,9 @@ GUI Datasets tab actions: snapshot, delete (with hold gate), holds, rollback, br
 | `WARN: cannot sever clone ...: dataset is locked by another operation (...)` | A write lock on a selected clone dataset is unavailable at confirmation; the holder is named | Sever clone aborted |
 | `WARN: Dataset runner not available` | Runner tracker missing (defensive) | Action aborted |
 | `WARN: Cannot delete: the following snapshots have holds that were not selected:\n ...` | Safety gate — selected snapshots carry holds the user did not select for release | Batch delete aborted; select the holds too |
+| `WARN: Snapshot deletion refused — offsite counterpart pool(s) offline: ....` | Deleting a snapshot with an `offsite-*` hold while its peer pool is offline was cancelled at the override dialog | Batch delete aborted; bring the peer pool online or override |
+| `WARN: Override accepted — deleting snapshot(s) while offsite counterpart pool(s) ... are offline. Run Audit Holds (zfsauditholds) once online.` | Operator confirmed **Delete Anyway (Override)** in the offline-counterpart warning dialog | Deletion proceeds; run **Audit Holds** once the offline pool returns online |
+| `INFO: Released counterpart hold '...' on ...` / `WARN: Error releasing counterpart hold '...' on ...; run Audit Holds (zfsauditholds) to reconcile` | Online reciprocal hold cleanup after local snapshot destruction succeeded | Informational on success; run **Audit Holds** on warning |
 | `INFO: Deleted ... snapshot(s)` | Final summary — all selected snapshots destroyed with zero errors after Yes/No confirm | Page refreshed |
 | `WARN: Error deleting ...` | Destroying one snapshot failed (busy diagnosis appended) | Error counted; other snapshots still attempted |
 | `WARN: Error releasing '...' on ...` / `Error setting hold '...' on ...` | The release/hold command failed for one item | Continue with the remaining items; that hold stays |

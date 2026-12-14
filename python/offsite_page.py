@@ -9,6 +9,7 @@ optional ZFS hold application.
 import gi
 
 gi.require_version("Gtk", "3.0")
+from command_builders import BashStep
 from feature_config import (
     OFFSITE_DEFAULTS,
     OFFSITE_SNAPFILE,
@@ -657,6 +658,45 @@ def on_offsite_cancel(app, ctx):
     """Cancel the running offsite backup."""
     if app.offsite_runner:
         app.offsite_runner.cancel()
+    app.update_action_buttons("offsite")
+
+
+def on_offsite_audit_holds(app, ctx):
+    """Run zfsauditholds via the offsite runner (respects Dry Run toggle)."""
+    app.clear_log_status()
+    runner = getattr(app, "offsite_runner", None)
+    if runner is None:
+        log_msg("WARN: Offsite runner not available")
+        return
+    if runner.running:
+        log_msg("WARN: An offsite operation is already running")
+        return
+
+    dryrun = getattr(app, "_dry_run_active", False)
+    if dryrun:
+        log_msg("INFO: Dry run mode enabled — auditing offsite-* holds without making changes")
+        flags = "--dry-run"
+        desc = "Audit offsite holds (dry run)"
+    else:
+        flags = "--fix"
+        desc = "Audit and repair offsite holds"
+
+    runner.prepare_session_log()
+    bash_cmd = (
+        f'source ~/bashinit; bashinit; mydir="{ctx.parent_dir}"; '
+        f'source "$mydir/zfsauditholds"; '
+        f"audit_offsite_holds {flags}"
+    )
+    step = BashStep(
+        ["bash", "-c", bash_cmd],
+        desc,
+        is_rsync=False,
+        fatal=False,
+    )
+    runner.set_steps([step])
+    runner.start(
+        on_complete=lambda cancelled=False, rc=None: _on_offsite_complete(app, cancelled, rc)
+    )
     app.update_action_buttons("offsite")
 
 

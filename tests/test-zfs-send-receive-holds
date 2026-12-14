@@ -410,6 +410,160 @@ test_full_copy_keeps_dest_precreate_for_plain_filesystem() {
     fi
 }
 
+_setup_rollback_world() {
+    reset_mocks
+    set_msg_level INFO
+    _mock_zfs_fs_list=$'pool/src/data\npool/dest/data'
+    _mock_zfs_props["pool/src/data:origin"]="-"
+    _mock_zfs_props["pool/dest/data:origin"]="-"
+    _mock_zfs_props["pool/dest/data:receive_resume_token"]="-"
+    _mock_zfs_props["pool:available"]="10000000000"
+    _mock_zfs_props["pool/src/data@base:type"]="snapshot"
+    _mock_zfs_props["pool/src/data@base:creation"]="1700000000"
+    _mock_zfs_props["pool/src/data@next:type"]="snapshot"
+    _mock_zfs_props["pool/src/data@next:creation"]="1700001000"
+    _mock_zfs_props["pool/dest/data@base:type"]="snapshot"
+    _mock_zfs_props["pool/dest/data@base:creation"]="1700000000"
+    _mock_zfs_props["pool/dest/data@offsite-2025-06-14T10:00Z-s:type"]="snapshot"
+    _mock_zfs_props["pool/dest/data@offsite-2025-06-14T10:00Z-s:creation"]="1700000500"
+    _mock_zfs_snaps["pool/src/data@base"]=1
+    _mock_zfs_snaps["pool/src/data@next"]=1
+    _mock_zfs_snaps["pool/dest/data@base"]=1
+    _mock_zfs_snaps["pool/dest/data@offsite-2025-06-14T10:00Z-s"]=1
+    _mock_zfs_datasets["pool/dest/data"]=1
+    _mock_zfs_snap_lists["pool/src/data"]=$'pool/src/data@next\npool/src/data@base'
+    local _dest_snaps="pool/dest/data@offsite-2025-06-14T10:00Z-s"
+    _dest_snaps+=$'\npool/dest/data@base'
+    _mock_zfs_snap_lists["pool/dest/data"]="$_dest_snaps"
+    _mock_zfs_guid_lists["pool/src/data"]=$'2222\n1111'
+    _mock_zfs_guid_lists["pool/dest/data"]=$'3333\n1111'
+}
+
+test_rollback_refuses_offline_counterpart() {
+    test_start "Rollback refuses when rolled-back snapshot has offsite-* hold for offline pool"
+    _setup_rollback_world
+    _mock_zfs_holds["pool/dest/data@offsite-2025-06-14T10:00Z-s"]="offsite-offpool"
+
+    capture_stderr
+    (
+        zpool() {
+            [[ "$1" == "list" && "${4:-}" == "pool" ]] && { echo "pool"; return 0; }
+            return 1
+        }
+        doincrementals='Y'; force='N'; autoproceed='Y'
+        sourcefsremovequalifiers=2
+        nextsnap='@next'
+        send-receive "pool/src" "pool/dest"
+    )
+    restore_stderr
+
+    local log
+    log=$(get_stderr_log)
+    if [[ "$log" == *"offsite counterpart unavailable"* \
+        && "$log" == *"offpool"* \
+        && "$log" == *"offline"* ]]; then
+        test_pass
+    else
+        test_fail "Expected offline-counterpart rollback refusal. log: $log"
+    fi
+}
+
+test_rollback_releases_online_counterpart_hold() {
+    test_start "Rollback releases reciprocal hold on online counterpart after zfs rollback"
+    _setup_rollback_world
+    _mock_zfs_datasets["peer/pool/dest/data"]=1
+    _mock_zfs_snaps["peer/pool/dest/data@offsite-2025-06-14T10:00Z-s"]=1
+    _mock_zfs_snap_lists["peer/pool/dest/data"]="peer/pool/dest/data@offsite-2025-06-14T10:00Z-s"
+    _mock_zfs_holds["pool/dest/data@offsite-2025-06-14T10:00Z-s"]="offsite-peer"
+    _mock_zfs_holds["peer/pool/dest/data@offsite-2025-06-14T10:00Z-s"]="offsite-pool"
+
+    local _mark="$_mock_zfs_state_dir/rollback-counterpart-released"
+    rm -f "$_mark"
+    capture_stderr
+    (
+        zpool() {
+            if [[ "$1" == "list" && ( "${4:-}" == "pool" || "${4:-}" == "peer" ) ]]; then
+                echo "${4}"
+                return 0
+            fi
+            return 1
+        }
+        zfsconfig_get_checkagainst() {
+            printf '%s\n' "pool/dest peer/pool/dest offsite"
+            printf '%s\n' "peer/pool/dest pool/dest offsite"
+        }
+        doincrementals='Y'; force='N'; autoproceed='Y'
+        sourcefsremovequalifiers=2
+        nextsnap='@next'
+        send-receive "pool/src" "pool/dest"
+        if [[ -z "${_mock_zfs_holds[peer/pool/dest/data@offsite-2025-06-14T10:00Z-s]:-}" ]]; then
+            touch "$_mark"
+        fi
+    )
+    restore_stderr
+
+    local log _exp_rel
+    log=$(get_stderr_log)
+    _exp_rel="Released counterpart hold 'offsite-pool' on"
+    _exp_rel+=" peer/pool/dest/data@offsite-2025-06-14T10:00Z-s"
+    if [[ -f "$_mark" && "$log" == *"$_exp_rel"* ]]; then
+        test_pass
+    else
+        test_fail "Expected counterpart hold released on rollback. log: $log"
+    fi
+    rm -f "$_mark"
+}
+
+test_rollback_offline_override_and_caller_var_isolation() {
+    test_start "Rollback ignores caller checkagainst_verified and honors allow_offline_counterpart"
+    _setup_rollback_world
+    _mock_zfs_holds["pool/dest/data@offsite-2025-06-14T10:00Z-s"]="offsite-offpool"
+
+    capture_stderr
+    (
+        zpool() {
+            [[ "$1" == "list" && "${4:-}" == "pool" ]] && { echo "pool"; return 0; }
+            return 1
+        }
+        # shellcheck disable=SC2034
+        offsite_hold_checkagainst_verified='Y'
+        doincrementals='Y'; force='N'; autoproceed='Y'
+        sourcefsremovequalifiers=2
+        nextsnap='@next'
+        send-receive "pool/src" "pool/dest"
+    )
+    restore_stderr
+    local log1
+    log1=$(get_stderr_log)
+
+    _setup_rollback_world
+    _mock_zfs_holds["pool/dest/data@offsite-2025-06-14T10:00Z-s"]="offsite-offpool"
+    capture_stderr
+    (
+        zpool() {
+            [[ "$1" == "list" && "${4:-}" == "pool" ]] && { echo "pool"; return 0; }
+            return 1
+        }
+        # shellcheck disable=SC2034
+        allow_offline_counterpart='Y'
+        doincrementals='Y'; force='N'; autoproceed='Y'
+        sourcefsremovequalifiers=2
+        nextsnap='@next'
+        send-receive "pool/src" "pool/dest"
+    )
+    restore_stderr
+    local log2
+    log2=$(get_stderr_log)
+
+    if [[ "$log1" == *"offsite counterpart unavailable"* \
+        && "$log2" == *"Override active"* \
+        && "$log2" != *"offsite counterpart unavailable"* ]]; then
+        test_pass
+    else
+        test_fail "Rollback isolation/override failed. log1=$log1 log2=$log2"
+    fi
+}
+
 # ---------------------------------------------------------------------------
 # Run tests
 # ---------------------------------------------------------------------------
@@ -424,6 +578,9 @@ test_rollback_reads_remaining_tags_contract
 test_full_copy_skips_dest_precreate_for_encrypted_source
 test_full_copy_skips_dest_precreate_for_volume_source
 test_full_copy_keeps_dest_precreate_for_plain_filesystem
+test_rollback_refuses_offline_counterpart
+test_rollback_releases_online_counterpart_hold
+test_rollback_offline_override_and_caller_var_isolation
 
 teardown_test_env
 test_summary

@@ -502,6 +502,61 @@ $out2"
     assert_equals 2 "$_info_count"
 }
 
+test_expect_absent_row_verb_only_returns_4() {
+    test_start "expect_absent row logs absence at VERB only, still returns 4"
+    reset_mocks
+    checkagainst_sweep_print_once_markers
+    # Production shape: the derived store row carries the expect_absent
+    # flag, so its by-design absence never logs at INFO.
+    local _store="fivebays/threeamigos/zfsutilities-manifests"
+    local _src_store="threeamigos/zfsutilities-manifests"
+    _zfscheckagainst_checkagainst_lines=(
+        "${_store} ${_src_store} dailybackup expect_absent"
+    )
+    set_online_pools threeamigos
+    local rc=0 out vout _snap
+    _snap="${_store}@dailybackup-2026-11-04T11:00Z-d"
+    out=$(checkagainst "$_snap" 2>&1) || rc=$?
+    assert_rc 4 "$rc"
+    if grep -q "INFO: Counterpart dataset ${_src_store} absent" <<< "$out" \
+        || grep -q "INFO: All matched counterparts absent" <<< "$out"; then
+        test_fail "expect_absent absence logged at INFO; out='$out'"
+    fi
+    # The verdict still records itself where an operator can open it.
+    rc=0
+    vout=$(with_msg_level VERB checkagainst "$_snap" 2>&1) || rc=$?
+    assert_rc 4 "$rc"
+    local _exp_verb="VERB: Counterpart dataset ${_src_store} absent"
+    _exp_verb+=" - no chain through this fss row."
+    assert_contains "$vout" "$_exp_verb"
+    assert_contains "$vout" "VERB: All matched counterparts absent for $_snap"
+}
+
+test_expect_absent_with_genuine_absent_logs_info() {
+    test_start "expect_absent plus genuine absent: INFO names the genuine one"
+    reset_mocks
+    checkagainst_sweep_print_once_markers
+    # Two rows match: the flagged store row (absent by design) and an
+    # unflagged row whose counterpart is genuinely gone. The rc-4 verdict
+    # stays an INFO event, naming only the genuine counterpart.
+    local _store="fivebays/threeamigos/zfsutilities-manifests"
+    local _src_store="threeamigos/zfsutilities-manifests"
+    _zfscheckagainst_checkagainst_lines=(
+        "${_store} ${_src_store} dailybackup expect_absent"
+        "${_store} poolC/zfsutilities-manifests dailybackup"
+    )
+    set_online_pools threeamigos poolC
+    local rc=0 out _snap
+    _snap="${_store}@dailybackup-2026-11-04T11:00Z-d"
+    out=$(checkagainst "$_snap" 2>&1) || rc=$?
+    assert_rc 4 "$rc"
+    assert_contains "$out" "INFO: Counterpart dataset poolC/zfsutilities-manifests absent"
+    assert_contains "$out" "(poolC/zfsutilities-manifests) - nothing to protect."
+    if grep -q "INFO: Counterpart dataset ${_src_store} absent" <<< "$out"; then
+        test_fail "expect_absent counterpart named in the INFO audit; out='$out'"
+    fi
+}
+
 test_noentry_warn_once_per_dataset_then_verb() {
     test_start "No-eligible-entry WARN prints once per dataset, then VERB"
     reset_mocks
@@ -667,8 +722,9 @@ test_manifest_store_row_absent_returns_4() {
     test_start "Manifest-store row absent counterpart returns 4 - nothing to protect"
     reset_mocks
     checkagainst_sweep_print_once_markers
-    # Production shape: the derived store row names the never-existing
-    # source-side counterpart, so pruning the store auto-deletes.
+    # Unflagged row shape (a stored row predating the expect_absent
+    # derivation, or a manual entry no derived store row matches): the
+    # absent counterpart still logs at INFO and pruning auto-deletes.
     _zfscheckagainst_checkagainst_lines=(
         "fivebays/threeamigos/zfsutilities-manifests threeamigos/zfsutilities-manifests dailybackup"
     )
@@ -978,6 +1034,8 @@ test_absent_counterparts_are_joined
 test_absent_counterpart_info_once_then_verb
 test_all_absent_info_once_per_dataset_then_verb
 test_all_absent_new_dataset_relogs
+test_expect_absent_row_verb_only_returns_4
+test_expect_absent_with_genuine_absent_logs_info
 test_noentry_warn_once_per_dataset_then_verb
 test_noentry_warn_new_dataset_rewarns
 test_print_once_markers_live_under_run_dir

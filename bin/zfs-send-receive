@@ -51,6 +51,9 @@
 #                             $receive_encryption='Y' (validated at entry: a value that is not
 #                             file:///<non-empty path> is FATAL before any transfer).
 #     $releaseholds           'Y' releases matching holds when destroying snapshots.
+#     $allow_offline_counterpart
+#                             'Y' overrides rollback refusal when a rolled-back snapshot carries
+#                             an offsite-* hold whose counterpart pool is offline. Default 'N'.
 # Execution control:
 #     $autoproceed            'Y' (default) suppresses "press enter" confirmations.
 #     $dryrun                 'Y' reports actions without executing. Default 'N'.
@@ -104,6 +107,7 @@ function send-receive {
     source_helper zfsdelallholds
     source_helper zfsholds
     source_helper zfsreapplyholds
+    source_helper zfsauditholds
     source_helper iscsi-lib.sh
     source_helper transfer-lib.sh
     source_helper property-manifest-lib.sh
@@ -554,6 +558,46 @@ function send-receive {
                 else
                     local _save_autoproceed="$autoproceed"
                     local _remaining_holds=""
+                    local _rb_line _rb_tag _rb_preflight_rc=0
+                    # shellcheck disable=SC2034  # Read by sourced zfsauditholds preflight.
+                    local offsite_hold_checkagainst_verified='N'
+                    local -a _rb_offsite_tags=()
+                    # Pre-flight all snapshots to be rolled back before releasing
+                    # any holds: refuse if user holds exist or an offsite-*
+                    # counterpart pool is offline (unless overridden).
+                    offsite_hold_reset
+                    for snap in "${snaparray_d[@]}"; do
+                        _rb_offsite_tags=()
+                        while IFS= read -r _rb_line; do
+                            [[ -z "$_rb_line" ]] && continue
+                            _rb_tag=$(echo "$_rb_line" | awk '{print $2}')
+                            [[ -n "$_rb_tag" ]] || continue
+                            if [[ "$_rb_tag" == offsite-* ]]; then
+                                _rb_offsite_tags+=("$_rb_tag")
+                            else
+                                _remaining_holds+=" $snap:${_rb_tag}"
+                            fi
+                        done < <(zfs holds -H "$snap" 2>/dev/null || true)
+                        if [[ -z "$_remaining_holds" && ${#_rb_offsite_tags[@]} -gt 0 ]]; then
+                            offsite_hold_preflight_append "$snap" "${_rb_offsite_tags[@]}" \
+                                || _rb_preflight_rc=$?
+                            if (( _rb_preflight_rc != 0 )); then
+                                break
+                            fi
+                        fi
+                    done
+                    if [[ -n "$_remaining_holds" ]]; then
+                        offsite_hold_cleanup_locks
+                        log_msg "WARN: Cannot roll back $destfs_restorefs to $commsnap —" \
+                            "snapshot(s) still have user holds:$_remaining_holds. Skipping $fs."
+                        return 1
+                    fi
+                    if (( _rb_preflight_rc != 0 )); then
+                        offsite_hold_cleanup_locks
+                        log_msg "WARN: Cannot roll back $destfs_restorefs to $commsnap —" \
+                            "offsite counterpart unavailable. Skipping $fs."
+                        return 1
+                    fi
                     autoproceed='Y'
                     for snap in "${snaparray_d[@]}"; do
                         delallholds "$snap" 'offsite-*' || true
@@ -563,14 +607,17 @@ function send-receive {
                     done
                     autoproceed="$_save_autoproceed"
                     if [[ -n "$_remaining_holds" ]]; then
+                        offsite_hold_cleanup_locks
                         log_msg "WARN: Cannot roll back $destfs_restorefs to $commsnap —" \
                             "snapshot(s) still have user holds:$_remaining_holds. Skipping $fs."
                         return 1
                     fi
                     if ! zfs rollback -r "$destfs_restorefs$commsnap"; then
+                        offsite_hold_cleanup_locks
                         log_msg "FATAL: Unable to roll back to snapshot $destfs_restorefs$commsnap."
                         return 2
                     fi
+                    offsite_hold_release_counterparts || true
                 fi
                 receive_F_option='F'
             fi

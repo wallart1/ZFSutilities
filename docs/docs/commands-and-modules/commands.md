@@ -39,6 +39,7 @@ arrays and on-disk tables are on [Data Structures](../developer-guide/data-struc
 - [`watchit`](#watchit)
 - [`zfsaddisk`](#zfsaddisk)
 - [`zfsallthepools`](#zfsallthepools)
+- [`zfsauditholds`](#zfsauditholds)
 - [`zfscleanup`](#zfscleanup)
 - [`zfsdailybackup`](#zfsdailybackup)
 - [`zfsdelallsnaps`](#zfsdelallsnaps)
@@ -1278,6 +1279,65 @@ source zfsallthepools
 | Code | Meaning                        |
 | ---- | ------------------------------ |
 | `0`  | Pool array loaded successfully |
+
+---
+
+### `zfsauditholds`
+
+Audits and optionally repairs `offsite-*` ZFS snapshot holds across online
+pools so every hold matches reality.
+
+```bash
+sudo zfsauditholds [--fix] [--yes] [--dry-run] [pool ...]
+```
+
+**Arguments:**
+
+| Argument      | Description                                                                                     |
+| ------------- | ----------------------------------------------------------------------------------------------- |
+| `--fix`       | Apply missing holds and release stale holds (asks for confirmation interactively unless `--yes`) |
+| `-y`, `--yes` | Skip the interactive confirmation prompt with `--fix`                                           |
+| `--dry-run`   | Report findings without modifying any holds (overrides `--fix`)                                 |
+| `[pool ...]`  | Optional pool names to scope the audit; defaults to all online pools                            |
+
+**What it checks:**
+
+- **Missing holds:** when both pools in an `offsite` checkagainst relationship
+  are online and carry the same `@offsite-*` snapshot (matching GUID), the
+  expected `offsite-<counterpart_pool>` hold must be present.
+- **Stale holds:** when a snapshot carries `offsite-<pool>` and that pool is
+  online, the counterpart snapshot must truly exist there (matching GUID);
+  otherwise the hold is flagged as stale. Self-referencing holds are also
+  flagged as stale.
+- **Offline pools:** holds naming a pool that is currently offline are never
+  flagged or removed; those pools are listed in the summary as skipped.
+
+**Globals:**
+
+| Variable       | Role                                              | Reference                                                                     |
+| -------------- | ------------------------------------------------- | ----------------------------------------------------------------------------- |
+| `$dryrun`      | `'Y'` forces report-only mode                     | [Execution Control](../developer-guide/global-variables.md#execution-control) |
+| `$autoproceed` | `'Y'` skips interactive confirmation with `--fix` | [Execution Control](../developer-guide/global-variables.md#execution-control) |
+
+**Called modules:**
+
+| Module                                  | Purpose                                                 |
+| --------------------------------------- | ------------------------------------------------------- |
+| [`bashinit`](modules.md#bashinit)       | Logging and `$mydir` initialization                     |
+| [`rootcheck`](modules.md#rootcheck)     | Enforce root privileges when `--fix` mutates holds      |
+| [`zfsconfig`](modules.md#zfsconfig)     | Read `offsite` checkagainst rows and offsite candidates |
+| [`zfslockmanager`](modules.md#zfslockmanager) | Per-dataset write locks during `--fix` repairs    |
+
+**Return codes:**
+
+| Code | Meaning                                                                   |
+| ---- | ------------------------------------------------------------------------- |
+| `0`  | Clean (no missing or stale holds), or all findings repaired successfully  |
+| `1`  | Findings present (audit-only / `--dry-run`), repair declined, or failures |
+| `8`  | Fatal usage or runtime error                                              |
+
+Also usable as a sourceable helper module — see
+[`zfsauditholds` in Modules](modules.md#zfsauditholds).
 
 ---
 

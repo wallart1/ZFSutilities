@@ -27,6 +27,7 @@ arrays and on-disk tables are on [Data Structures](../developer-guide/data-struc
 - [`enclosure_rate.py`](#enclosure_ratepy)
 - [`upgrade-lib.sh`](#upgrade-libsh)
 - [`zfsconfig`](#zfsconfig)
+- [`zfsauditholds`](#zfsauditholds)
 - [`zfsbuildfsarray`](#zfsbuildfsarray)
 - [`zfscheckagainst`](#zfscheckagainst)
 - [`zfscheckrunningvms`](#zfscheckrunningvms)
@@ -953,7 +954,7 @@ zfsconfig_get_pools                         # one pool name per line
 zfsconfig_get_offsite_candidates            # one candidate pool name per line
 
 # Checkagainst table
-zfsconfig_get_checkagainst                  # "<source_root> <dest_root> <label>" per line
+zfsconfig_get_checkagainst                  # "<source_root> <dest_root> <label> [expect_absent]" per line
 
 # Retention policy (sourceable bash fragment)
 eval "$(zfsconfig_get_retention threeamigos)"
@@ -969,7 +970,7 @@ zfsconfig_invalidate
 | ---------------------------------- | --------- | ----------------------------------------------------------------------------------------------------------------------------------- |
 | `zfsconfig_get_pools`              | —         | Print one pool name per line from `config.pools`. Accepts string entries or `{"name", "offsite_candidate"}` objects                 |
 | `zfsconfig_get_offsite_candidates` | —         | Print one offsite-candidate pool name per line (pools with `offsite_candidate: true`)                                               |
-| `zfsconfig_get_checkagainst`       | —         | Print entries: `<source_root> <dest_root> <label>` (the JSON `comment` field is not emitted)                                        |
+| `zfsconfig_get_checkagainst`       | —         | Print entries: `<source_root> <dest_root> <label> [expect_absent]` (the JSON `comment` field is not emitted)                        |
 | `zfsconfig_get_retention`          | `<pool>`  | Emit `bktname[i]/bktretain[i]/minage[i]` fragment for `<pool>`. Resolution order: pool entry, then `<offsite>` when `<pool>` is an offsite candidate, then `default`, then legacy `zfsretainpol-<pool>` file |
 | `zfsconfig_invalidate`             | —         | Drop the in-shell cache                                                                                                             |
 | `poolarray`                        | —         | Fills `$zfspoolarray` from `config.pools`                                                                                           |
@@ -1097,8 +1098,8 @@ The fss table tells `checkagainst` how to transform a snapshot name into the
 counterpart dataset name that must still share a common snapshot with it. It
 is loaded from the JSON config's `checkagainst` key via
 [`zfsconfig_get_checkagainst`](#zfsconfig). Each runtime entry is a single
-line of three whitespace-separated fields. An optional `comment` is stored
-in the JSON config and shown in the GUI, but it is not emitted by
+line of three or four whitespace-separated fields. An optional `comment` is
+stored in the JSON config and shown in the GUI, but it is not emitted by
 `zfsconfig_get_checkagainst`:
 
 | Field | Name in code     | Purpose                                                                                                                                                                                                                   |
@@ -1106,7 +1107,8 @@ in the JSON config and shown in the GUI, but it is not emitted by
 | 1     | source root      | Source dataset tree this entry applies to. The snapshot being checked must belong to this dataset or one of its descendants. May contain `<offsite>`; expanded per offsite-candidate pool at run-time                     |
 | 2     | destination root | Destination dataset tree where the counterpart is expected. The counterpart dataset is built by replacing the source-root prefix of the snapshot's dataset with this value. May contain `<offsite>`; expanded at run-time |
 | 3     | label            | Snapshot label to match (`dailybackup`, `offsite`, etc.). Only snapshots carrying this label are checked against this entry                                                                                               |
-| 4     | comment          | Optional note stored in JSON / shown in GUI; ignored by `zfscheckagainst`                                                                                                                                                 |
+| 4     | expect_absent    | Printed only for derived manifest-store rows: the counterpart dataset is never expected to exist, so its absence logs at `VERB` instead of `INFO`                                                                          |
+| —     | comment          | Optional note stored in JSON / shown in GUI; never emitted by `zfsconfig_get_checkagainst`                                                                                                                                |
 
 **Example fss table:**
 
@@ -1150,11 +1152,13 @@ destination as a sibling of the mapped datasets. When the destination names a
 pool, the reverse row covers only the mapped dataset, not the store. The store
 row names the source-side counterpart that never exists (the store is created
 at the first hop by capture), which resolves to the decisive absent verdict
-instead of the no-entry confirm. For a step sending `threeamigos/proxmox` to
-`fivebays`, the store row is:
+instead of the no-entry confirm. The row is flagged `expect_absent`, so its
+by-design absence is recorded at `VERB` rather than logged at `INFO` on every
+prune run. For a step sending `threeamigos/proxmox` to `fivebays`, the store
+row is:
 
 ```
-fivebays/threeamigos/zfsutilities-manifests    threeamigos/zfsutilities-manifests    dailybackup
+fivebays/threeamigos/zfsutilities-manifests    threeamigos/zfsutilities-manifests    dailybackup    expect_absent
 ```
 
 No store row is derived when the reverse row already reaches the store. That
@@ -1176,6 +1180,9 @@ merged with `user_entries` at runtime by `zfsconfig_get_checkagainst`:
    `backup_derived_active` is `true`.
 2. Active `offsite_derived` rows overlay them by `(source_root, label)`.
 3. `user_entries` overlay everything by `(source_root, label)`.
+4. A merged row whose exact `(source_root, dest_root, label)` triple matches
+   a derived `expect_absent` store row keeps the flag — a manual entry that
+   duplicates a store row names the same never-existing counterpart.
 
 Refresh the derived lists manually in the GUI with **Get Entries**. The
 `user_entries` list is maintained manually (Add pair / Add row / Remove Row);
@@ -1221,11 +1228,12 @@ exist. Two common cases: datasets that exist only on the destination (the
 property-manifest store is created at the first hop by capture, so the
 source pool has no matching dataset), and backups of datasets whose source
 was later removed (for example, an archived VM's disks). No incremental
-chain can exist through such a row, so the row cannot block deletion: the
-absent dataset is reported once per run at `INFO` (repeats at `VERB`), and
-if every matched row is absent the verdict is "not common" (return 4). An
-absent counterpart never overrides a different row that is offline or
-locked — those still block for safety (return 6).
+chain can exist through such a row, so the row cannot block deletion. An
+absence that is expected — an `expect_absent` store row — is recorded at
+`VERB`; a genuine disappearance is reported once per run at `INFO` (repeats
+at `VERB`). Either way, if every matched row is absent the verdict is "not
+common" (return 4). An absent counterpart never overrides a different row
+that is offline or locked — those still block for safety (return 6).
 
 #### Return codes
 
@@ -1478,25 +1486,83 @@ sudo ./zfsdelallholdssubtree <dataset> [hold-tag]
 
 ---
 
+### `zfsauditholds`
+
+Sourceable helper module and standalone command
+([`zfsauditholds`](commands.md#zfsauditholds)) that resolves `offsite-*` hold
+counterparts, enforces counterpart hold cleanup and offline-pool refusal on
+snapshot deletion, and audits/repairs `offsite-*` holds across online pools.
+
+```bash
+source_helper zfsauditholds
+offsite_hold_counterparts <snapshot> <counterpart_pool>
+offsite_hold_preflight <snapshot> <tag1> [<tag2> ...]
+offsite_hold_release_counterparts
+offsite_hold_cleanup_locks
+audit_offsite_holds [--fix] [--yes] [--dry-run] [pool ...]
+```
+
+**Functions:**
+
+| Function                            | Purpose                                                                                                                                                                  |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `offsite_hold_counterparts`         | Maps `<snapshot>` to counterpart dataset path(s) on `<counterpart_pool>` using `offsite` checkagainst rows (preferring literal rows and configured offsite candidates)  |
+| `offsite_hold_reset`                | Clears the pending counterpart release queues                                                                                                                            |
+| `offsite_hold_preflight`            | Resets queues and checks every `offsite-<Q>` tag slated for release on `<snapshot>`: when `Q` is offline, allows with an `INFO` reconciliation note if `$offsite_hold_checkagainst_verified='Y'` (normal `checkagainst`-verified deletion), otherwise refuses (`rc=6`) unless `$allow_offline_counterpart='Y'`; queues online reciprocal holds under non-blocking write locks (refusing `rc=6` if busy) |
+| `offsite_hold_preflight_append`     | Accumulating variant for multi-snapshot batches (used by `zfs-send-receive` rollbacks)                                                                                   |
+| `offsite_hold_release_counterparts` | Releases queued reciprocal `offsite-<local_pool>` holds after local snapshot destruction succeeds, then releases counterpart write locks                                  |
+| `offsite_hold_cleanup_locks`        | Releases queued counterpart write locks without modifying counterpart holds (used when local destruction fails or is aborted)                                             |
+| `audit_offsite_holds`               | Runs the read-only audit (or `--fix` repair) across online pools; skips offline pools without removing their holds                                                        |
+
+**Globals:**
+
+| Variable                            | Role                                                                                                | Reference                                                                     |
+| ----------------------------------- | --------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| `$dryrun`                           | `'Y'` forces report-only mode in `audit_offsite_holds`                                              | [Execution Control](../developer-guide/global-variables.md#execution-control) |
+| `$autoproceed`                      | `'Y'` skips interactive confirmation in `audit_offsite_holds --fix`                                 | [Execution Control](../developer-guide/global-variables.md#execution-control) |
+| `$allow_offline_counterpart`        | `'Y'` overrides the offline-counterpart refusal during deletion and rollbacks                       | [Execution Control](../developer-guide/global-variables.md#execution-control) |
+| `$offsite_hold_checkagainst_verified` | `'Y'` when `zfscheckagainst` already verified another receipt (set locally by `delsnap` on `rc=0`) | —                                                                             |
+
+---
+
 ### `zfsdelsnap`
 
 Deletes a single snapshot after running `zfscheckagainst` as a safety check.
 
 ```bash
 source_helper zfsdelsnap
-delsnap <snapshot> [minage] [releaseholds]
+delsnap <snapshot> [minage] [releaseholds] [nocheckagainst] [allowoffline]
 ```
 
 **Arguments:**
 
-| Argument | Default | Description                                                  |
-| -------- | ------- | ------------------------------------------------------------ |
-| `$1`     | —       | Snapshot to delete                                           |
-| `$2`     | `0`     | Minimum age in days; snapshots younger than this are skipped |
-| `$3`     | `N`     | `'releaseholds'` to release matching holds before destroying |
+| Argument | Default | Description                                                                                             |
+| -------- | ------- | ------------------------------------------------------------------------------------------------------- |
+| `$1`     | —       | Snapshot to delete                                                                                      |
+| `$2`     | `0`     | Minimum age in days; snapshots younger than this are skipped                                            |
+| `$3`     | `N`     | `'releaseholds'` to release matching holds before destroying                                            |
+| `$4`     | —       | `'nocheckagainst'` to bypass counterpart snapshot checking                                              |
+| `$5`     | —       | `'allowoffline'` to override refusal when an `offsite-*` hold's counterpart pool is offline             |
 
 The holds released are controlled by `$releaseholds_tags` (default
-`offsite-*`). Any remaining holds cause the snapshot to be skipped.
+`offsite-*`). Any remaining holds cause the snapshot to be skipped without
+releasing local or counterpart holds. Clone dependents are checked before any
+holds are released.
+
+When `$releaseholds='Y'` releases an `offsite-<counterpart_pool>` hold,
+`delsnap` delegates to [`zfsauditholds`](#zfsauditholds) before destroying:
+
+- If the counterpart pool is offline and `zfscheckagainst` ran and verified
+  another common snapshot (`rc=0`), deletion proceeds and logs an `INFO` note
+  that the offline pool's reciprocal hold can be reconciled with
+  `zfsauditholds` after import.
+- If the counterpart pool is offline and `zfscheckagainst` was bypassed
+  (`$4='nocheckagainst'`, or `rc!=0`), deletion is refused (`rc=6`) unless
+  `$allow_offline_counterpart='Y'` or `$5='allowoffline'`.
+- If the counterpart pool is online and the counterpart snapshot carries the
+  reciprocal `offsite-<local_pool>` hold, `delsnap` takes a non-blocking write
+  lock on the counterpart dataset (refusing with `rc=6` if busy) and releases
+  the reciprocal hold only after `zfs destroy` succeeds.
 
 The module also exports `snapshot_age_days <snapshot>`, the shared whole-day
 age helper behind the `$2` minimum-age gate. [`zfsretain`](#zfsretain)'s
@@ -1510,20 +1576,21 @@ dry-run preview runs for every would-remove candidate. It evaluates every
 gate that can be decided without mutating anything — minimum age, the
 `zfscheckagainst` counterpart gates (in a subshell, so their fatal exits
 cannot kill the preview), snapshot holds classified exactly like
-`zfsdelallholds` without releasing anything, and clone dependents — and
-logs a `Would: Keep` line naming the gate that would hold the snapshot
-(returning 1); a snapshot `delsnap` would destroy returns 0. It never
-prompts: the interactive confirm `delsnap` raises for snapshots with no
-eligible checkagainst entries maps to the conservative keep a
-non-interactive real run gets.
+`zfsdelallholds` without releasing anything, and clone dependents — and logs a
+`Would: Keep` line naming the gate that would hold the snapshot (returning 1);
+a snapshot `delsnap` would destroy returns 0. It never prompts: the
+interactive confirm `delsnap` raises for snapshots with no eligible
+checkagainst entries maps to the conservative keep a non-interactive real run
+gets.
 
 **Globals:**
 
-| Variable        | Role                                               | Reference                                                                     |
-| --------------- | -------------------------------------------------- | ----------------------------------------------------------------------------- |
-| `$dryrun`       | `'Y'` = report only                                | [Execution Control](../developer-guide/global-variables.md#execution-control) |
-| `$autoproceed`  | `'Y'` = skip prompt before each deletion           | [Execution Control](../developer-guide/global-variables.md#execution-control) |
-| `$releaseholds` | `'Y'` = release holds even if third arg is not set | [Execution Control](../developer-guide/global-variables.md#execution-control) |
+| Variable                     | Role                                                                | Reference                                                                     |
+| ---------------------------- | ------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| `$dryrun`                    | `'Y'` = report only                                                 | [Execution Control](../developer-guide/global-variables.md#execution-control) |
+| `$autoproceed`               | `'Y'` = skip prompt before each deletion                            | [Execution Control](../developer-guide/global-variables.md#execution-control) |
+| `$releaseholds`              | `'Y'` = release holds even if third arg is not set                  | [Execution Control](../developer-guide/global-variables.md#execution-control) |
+| `$allow_offline_counterpart` | `'Y'` = allow deleting a snapshot whose `offsite-*` pool is offline | [Execution Control](../developer-guide/global-variables.md#execution-control) |
 
 Delegates the safety check to [`zfscheckagainst`](#zfscheckagainst) — if the
 snapshot is the last common snapshot with a counterpart, deletion is blocked.
@@ -1534,13 +1601,14 @@ whether to warn/continue (when `$skipbusy='Y'`) or exit fatally.
 
 **Called modules:**
 
-| Module              | Purpose in this entry                               |
-| ------------------- | --------------------------------------------------- |
-| `bashinit`          | Logging and `$mydir` initialization                 |
-| `zfscheckagainst`   | Verify the snapshot is not the last common snapshot |
-| `zfsdelallholds`    | Release holds when `$releaseholds='Y'`              |
-| `zfslockmanager`    | Acquire/release a write lock on the parent dataset  |
-| `zfs-diagnose-busy` | Report why `zfs destroy` failed                     |
+| Module              | Purpose in this entry                                                     |
+| ------------------- | ------------------------------------------------------------------------- |
+| `bashinit`          | Logging and `$mydir` initialization                                       |
+| `zfscheckagainst`   | Verify the snapshot is not the last common snapshot                       |
+| `zfsdelallholds`    | Release holds when `$releaseholds='Y'`                                    |
+| `zfsauditholds`     | Preflight offline counterparts and release online reciprocal holds        |
+| `zfslockmanager`    | Acquire/release a write lock on the parent dataset                        |
+| `zfs-diagnose-busy` | Report why `zfs destroy` failed                                           |
 
 **Data structures consumed / produced:**
 
@@ -1551,14 +1619,14 @@ whether to warn/continue (when `$skipbusy='Y'`) or exit fatally.
 
 **Return codes:**
 
-| Code | Meaning                                                        |
-| ---- | -------------------------------------------------------------- |
-| 0    | Snapshot deleted successfully                                  |
-| 1    | Lock aborted by user, snapshot too young, or busy/held skipped |
-| 5    | No checkagainst entry matched (with user prompt)               |
-| 6    | Counterpart pool offline — deletion blocked                    |
-| 7    | Last remaining common snapshot — deletion blocked              |
-| 8    | Fatal error                                                    |
+| Code | Meaning                                                                             |
+| ---- | ----------------------------------------------------------------------------------- |
+| 0    | Snapshot deleted successfully                                                       |
+| 1    | Lock aborted by user, snapshot too young, or busy/held skipped                      |
+| 5    | No checkagainst entry matched (with user prompt)                                    |
+| 6    | Counterpart pool offline or counterpart dataset locked — deletion blocked           |
+| 7    | Last remaining common snapshot — deletion blocked                                   |
+| 8    | Fatal error                                                                         |
 
 ---
 
@@ -2168,6 +2236,7 @@ arguments. Callers set the variables below, then invoke `send-receive`.
 | `$resume_live_receive_poll_seconds`                              | `5`             | Pause between the checks of that wait                                                                                                                                                                   | [Send/Receive](../developer-guide/global-variables.md#zfs-sendreceive)             |
 | `$releaseholds`                                                  | `'N'`           | `'Y'` = release matching holds before deleting destination snapshots during full copy/rollback                                                                                                          | [Execution Control](../developer-guide/global-variables.md#execution-control)      |
 | `$releaseholds_tags`                                             | `('offsite-*')` | Hold tag patterns released when `$releaseholds='Y'`                                                                                                                                                     | [Execution Control](../developer-guide/global-variables.md#execution-control)      |
+| `$allow_offline_counterpart`                                     | `'N'`           | `'Y'` = override rollback refusal when a rolled-back snapshot carries an `offsite-*` hold for an offline counterpart pool                                                                               | [Execution Control](../developer-guide/global-variables.md#execution-control)      |
 | `$preserve_target_holds`                                         | `'Y'`           | `'Y'` = capture and reapply destination hold tags around a full copy (no-op on plain incrementals and in dry-run)                                                                                       | [Send/Receive](../developer-guide/global-variables.md#zfs-sendreceive)             |
 | `$includes` / `$excludes` / `$startwith` / `$endwith` / `$depth` | varies          | Dataset filters (delegated to `zfsbuildfsarray`)                                                                                                                                                        | [Selection](../developer-guide/global-variables.md#dataset-and-snapshot-selection) |
 
@@ -2273,6 +2342,7 @@ before returning.
 | `zfscommsnap`                | Find common snapshot for incremental sends       |
 | `zfsdelallsnaps`             | Clear destination snapshots before full copy     |
 | `zfsdelallholds`             | Release holds during rollback                    |
+| `zfsauditholds`              | Preflight offline counterparts and release online reciprocal holds on rollback |
 | `zfsholds`                   | List holds for diagnostic output                 |
 | `iscsi-lib.sh`               | Tear down and rebuild iSCSI LUNs around VM zvols |
 | `transfer-lib.sh`            | Shared resumable/pv transfer pipeline helpers    |

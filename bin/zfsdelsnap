@@ -8,8 +8,17 @@
 # $3    (Optional) "releaseholds" means to remove matching holds on the snapshot
 #       before destroying it. The holds to release are controlled by the
 #       releaseholds_tags array (default: offsite-*). Any remaining holds cause
-#       the snapshot to be skipped rather than destroyed.
+#       the snapshot to be skipped rather than destroyed. When an offsite-*
+#       hold is released, the reciprocal offsite-<local_pool> hold on any
+#       online counterpart snapshot is also released after destruction succeeds.
+#       If the counterpart pool is offline: normal checkagainst-verified
+#       deletions proceed (checkagainst already verified another receipt) and
+#       log INFO to reconcile with zfsauditholds later; when checkagainst is
+#       bypassed (nocheckagainst), deletion is refused (rc 6) unless
+#       $allow_offline_counterpart='Y' or $5='allowoffline'.
 # $4    (Optional) 'nocheckagainst' means bypass counterpart snap checking.
+# $5    (Optional) 'allowoffline' overrides refusal when checkagainst is
+#       bypassed and an offsite-* hold's counterpart pool is offline.
 
 _local_bashinit=$(dirname "$(realpath "${BASH_SOURCE[0]}")")/bashinit
 if [[ -f "$_local_bashinit" ]]; then
@@ -106,7 +115,9 @@ _delsnap_preview_gate() {
     if [[ "$_rh" = "Y" ]]; then
         # delallholds would release tags matching releaseholds_tags; the
         # rest survive and delsnap skips the deletion. Nothing is released
-        # here — the preview only reads.
+        # here — the preview only reads. Offline counterpart pools are not
+        # blocked here because checkagainst above already verified receipts
+        # for normal retention pruning.
         while IFS= read -r _holdline; do
             [[ -z "$_holdline" ]] && continue
             _holdtag=$(echo "$_holdline" | awk '{print $2}')
@@ -168,6 +179,7 @@ function delsnap {
     source_helper zfsdelallholds
     source_helper zfslockmanager
     source_helper zfs-diagnose-busy
+    source_helper zfsauditholds
 
     if [[ "${1:-}" != '' ]]; then
         snaptoremove="${1:-}"
@@ -235,12 +247,18 @@ function delsnap {
         fi
     fi
 
+    # shellcheck disable=SC2034
+    # Read by sourced zfsauditholds (offsite_hold_preflight).
+    local offsite_hold_checkagainst_verified='N'
     if [[ ${4:-} != 'nocheckagainst' ]]; then
         exec 3>&1  # Save stdout to fd 3
         checkagainst "$snaptoremove" >&3
         rc=$?
         exec 3>&-  # Close fd 3
-        if [[ $rc -ne 0 ]]; then
+        if [[ $rc -eq 0 ]]; then
+            # shellcheck disable=SC2034
+            offsite_hold_checkagainst_verified='Y'
+        else
 #            log_msg $message   # There never seems to be a message here.
             if [[ $rc = 6 ]]; then
                 # Counterpart unavailable (pool offline or dataset locked) —
@@ -261,11 +279,70 @@ function delsnap {
         fi
     fi
 
+    # Check for clone dependents before touching any local or counterpart holds
+    local _clone_deps
+    _clone_deps=$(zfs list -H -o clones "$snaptoremove" 2>/dev/null || true)
+    if [[ "$_clone_deps" != "-" && -n "$_clone_deps" ]]; then
+        log_msg "WARN: Snapshot $snaptoremove has clone dependents. Skipping deletion."
+        zfslock_release "$delsnap_lock"
+        return 1
+    fi
+
+    local allow_offline_counterpart="${allow_offline_counterpart:-N}"
+    if [[ "${5:-}" == 'allowoffline' ]]; then
+        allow_offline_counterpart='Y'
+    fi
+
+    local _counterpart_preflight_done=0
     if [[ $releaseholds = 'Y' ]]; then
+        # Classify holds before mutating anything: a non-matching (user) hold
+        # blocks deletion without touching local or counterpart holds, and any
+        # offsite-* hold whose counterpart pool is offline refuses deletion
+        # unless overridden.
+        local _hline _htag _hpat _hrel
+        local -a _delsnap_rel_tags=() _delsnap_keep_tags=()
+        while IFS= read -r _hline; do
+            [[ -z "$_hline" ]] && continue
+            _htag=$(echo "$_hline" | awk '{print $2}')
+            [[ -n "$_htag" ]] || continue
+            _hrel='N'
+            for _hpat in "${releaseholds_tags[@]}"; do
+                # shellcheck disable=SC2053
+                if [[ "$_htag" == $_hpat ]]; then
+                    _hrel='Y'
+                    break
+                fi
+            done
+            if [[ "$_hrel" == 'Y' ]]; then
+                _delsnap_rel_tags+=("$_htag")
+            else
+                _delsnap_keep_tags+=("$_htag")
+            fi
+        done < <(zfs holds -H "$snaptoremove" 2>/dev/null || true)
+
+        if [[ ${#_delsnap_keep_tags[@]} -gt 0 ]]; then
+            log_msg "WARN: Snapshot $snaptoremove still has holds" \
+                "(${_delsnap_keep_tags[*]}); skipping deletion."
+            zfslock_release "$delsnap_lock"
+            return 1
+        fi
+
+        if [[ ${#_delsnap_rel_tags[@]} -gt 0 ]]; then
+            local _pf_rc=0
+            offsite_hold_preflight "$snaptoremove" "${_delsnap_rel_tags[@]}" \
+                || _pf_rc=$?
+            if (( _pf_rc != 0 )); then
+                zfslock_release "$delsnap_lock"
+                return "$_pf_rc"
+            fi
+            _counterpart_preflight_done=1
+        fi
+
         delallholds "$snaptoremove" "${releaseholds_tags[@]}"
         # :- default: a caller-provided delallholds that leaves the
         # variable unset must not abort a strict caller here.
         if [[ -n "${zfs_delallholds_remaining_tags:-}" ]]; then
+            (( _counterpart_preflight_done )) && offsite_hold_cleanup_locks
             log_msg "WARN: Snapshot $snaptoremove still has holds" \
                 "($zfs_delallholds_remaining_tags); skipping deletion."
             zfslock_release "$delsnap_lock"
@@ -273,22 +350,15 @@ function delsnap {
         fi
     fi
 
-    # Check for clone dependents before attempting destruction
-    local _clone_deps
-    _clone_deps=$(zfs list -H -o clones "$snaptoremove" 2>/dev/null)
-    if [[ "$_clone_deps" != "-" && -n "$_clone_deps" ]]; then
-        log_msg "WARN: Snapshot $snaptoremove has clone dependents. Skipping deletion."
-        zfslock_release "$delsnap_lock"
-        return 1
-    fi
-
     local _busy_err=""
     if ! _busy_err=$(zfs destroy "$snaptoremove" 2>&1); then
         if busy_resolve_dataset_busy "$snaptoremove" "$_busy_err" \
                 && zfs destroy "$snaptoremove"; then
+            (( _counterpart_preflight_done )) && { offsite_hold_release_counterparts || true; }
             zfslock_release "$delsnap_lock"
             return 0
         fi
+        (( _counterpart_preflight_done )) && offsite_hold_cleanup_locks
         rc=1
         # Direct delsnap calls carry no skipbusy: the documented default
         # is 'N' (zfscleanup's header) — the FATAL branch. retain() sets
@@ -304,7 +374,8 @@ function delsnap {
         fi
     fi
 
+    (( _counterpart_preflight_done )) && { offsite_hold_release_counterparts || true; }
     zfslock_release "$delsnap_lock"
     return 0
 }
-if calledbybash; then delsnap "$1" "$2" "$3" "$4"; fi
+if calledbybash; then delsnap "${1:-}" "${2:-}" "${3:-}" "${4:-}" "${5:-}"; fi

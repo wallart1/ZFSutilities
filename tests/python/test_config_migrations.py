@@ -181,8 +181,8 @@ class TestIndividualMigrations(unittest.TestCase):
         self.assertEqual(result["checkagainst"][2], "not-a-dict")
         self.assertEqual(result["checkagainst"][3]["comment"], "existing")
 
-    def test_config_version_is_34(self):
-        self.assertEqual(config_migrations.CONFIG_VERSION, 34)
+    def test_config_version_is_35(self):
+        self.assertEqual(config_migrations.CONFIG_VERSION, 35)
 
     def test_migrate_32_to_33_derives_manifest_store_rows(self):
         config = {
@@ -217,6 +217,9 @@ class TestIndividualMigrations(unittest.TestCase):
                     "source_root": "fivebays/threeamigos/zfsutilities-manifests",
                     "dest_root": "threeamigos/zfsutilities-manifests",
                     "label": "dailybackup",
+                    # The refresh runs the current derivation, which marks
+                    # store rows expect_absent.
+                    "expect_absent": True,
                 }
             ],
         )
@@ -668,6 +671,79 @@ class TestIndividualMigrations(unittest.TestCase):
         result2 = config_migrations._migrate_33_to_34(result1)
         self.assertEqual(result1, result2)
 
+    def test_migrate_34_to_35_flags_store_rows_expect_absent(self):
+        config = {
+            "config_version": 34,
+            "backup": {
+                "variables": {"label": "dailybackup"},
+                "send_receive_steps": [
+                    {"active": True, "source": "threeamigos/proxmox", "dest": "fivebays"},
+                ],
+            },
+            "offsite": {"steps": []},
+            "checkagainst": {
+                "backup_derived_active": True,
+                "offsite_derived_active": True,
+                "backup_derived": [
+                    {
+                        "source_root": "fivebays/threeamigos/zfsutilities-manifests",
+                        "dest_root": "threeamigos/zfsutilities-manifests",
+                        "label": "dailybackup",
+                    }
+                ],
+                "offsite_derived": [],
+                "user_entries": [
+                    {
+                        "source_root": "fivebays/threeamigos/zfsutilities-manifests",
+                        "dest_root": "threeamigos/zfsutilities-manifests",
+                        "label": "dailybackup",
+                        "comment": "",
+                    }
+                ],
+            },
+        }
+        result = config_migrations._migrate_34_to_35(config)
+        self.assertEqual(result["config_version"], 35)
+        # The bash side reads STORED rows, so the refresh must persist the
+        # flag on the derived store row; the user entry is preserved as-is.
+        store_rows = [
+            row
+            for row in result["checkagainst"]["backup_derived"]
+            if row["source_root"] == "fivebays/threeamigos/zfsutilities-manifests"
+        ]
+        self.assertEqual(len(store_rows), 1)
+        self.assertTrue(store_rows[0]["expect_absent"])
+        self.assertNotIn("expect_absent", result["checkagainst"]["user_entries"][0])
+        self.assertEqual(len(result["checkagainst"]["user_entries"]), 1)
+
+    def test_migrate_34_to_35_is_idempotent(self):
+        config = {
+            "config_version": 34,
+            "backup": {
+                "variables": {"label": "dailybackup"},
+                "send_receive_steps": [
+                    {"active": True, "source": "threeamigos/proxmox", "dest": "fivebays"},
+                ],
+            },
+            "offsite": {"steps": []},
+        }
+        result1 = config_migrations._migrate_34_to_35(dict(config))
+        result2 = config_migrations._migrate_34_to_35(result1)
+        self.assertEqual(result1, result2)
+
+    def test_migrate_34_to_35_survives_malformed_sections(self):
+        """Migrations never raise even when sections have unexpected types."""
+        config = {
+            "config_version": 34,
+            "backup": "not-a-dict",
+            "offsite": ["not-a-dict"],
+            "checkagainst": "not-a-dict",
+        }
+        result = config_migrations._migrate_34_to_35(config)
+        self.assertEqual(result["config_version"], 35)
+        self.assertEqual(result["checkagainst"]["backup_derived"], [])
+        self.assertEqual(result["checkagainst"]["offsite_derived"], [])
+
     def test_migrate_15_to_16_adds_prune_pools_order(self):
         config = {"config_version": 15}
         result = config_migrations._migrate_15_to_16(config)
@@ -886,6 +962,7 @@ class TestRunMigrations(unittest.TestCase):
                     "source_root": "fivebays/threeamigos/zfsutilities-manifests",
                     "dest_root": "threeamigos/zfsutilities-manifests",
                     "label": "dailybackup",
+                    "expect_absent": True,
                 },
             ],
         )
