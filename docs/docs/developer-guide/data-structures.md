@@ -92,7 +92,9 @@ object rather than a flat list:
 ```
 
 Each row object contains `source_root`, `dest_root`, `label`, and optional
-`comment`.
+`comment`; derived manifest-store rows carry `expect_absent: true` (the
+counterpart dataset is never expected to exist, so its absence logs at
+`VERB` instead of `INFO`).
 
 The three sub-lists are merged by `zfsconfig_get_checkagainst` /
 `feature_config.merge_checkagainst_entries()` into the flat runtime table
@@ -103,6 +105,10 @@ used by `zfscheckagainst`:
 2. Overlay active `offsite_derived` rows if `offsite_derived_active` is
    `true`, keyed by `(source_root, label)`.
 3. Overlay `user_entries`, keyed by `(source_root, label)`.
+4. A merged row whose exact `(source_root, dest_root, label)` triple
+   matches a derived `expect_absent` store row keeps the flag — a manual
+   entry that duplicates a store row names the same never-existing
+   counterpart.
 
 Precedence is therefore `user_entries` > `offsite_derived` >
 `backup_derived` for the same `(source_root, label)` pair. Inactive derived
@@ -248,12 +254,12 @@ Top-level keys:
 | Key                                                                   | Type                                 | Contents                                                                                                             |
 | --------------------------------------------------------------------- | ------------------------------------ | -------------------------------------------------------------------------------------------------------------------- |
 | `pools`                                                               | array of strings or objects          | Registered pool names. String entries are supported for backward compatibility; v14 migrates them to `{"name", "offsite_candidate"}` objects |
-| [zfscheckagainst](../commands-and-modules/modules.md#zfscheckagainst) | object                               | Nested fss table: `backup_derived_active`, `offsite_derived_active`, `backup_derived`, `offsite_derived`, `user_entries`. Each row contains `source_root`, `dest_root`, `label`, optional `comment`. |
+| [zfscheckagainst](../commands-and-modules/modules.md#zfscheckagainst) | object                               | Nested fss table: `backup_derived_active`, `offsite_derived_active`, `backup_derived`, `offsite_derived`, `user_entries`. Each row contains `source_root`, `dest_root`, `label`, optional `comment`; derived manifest-store rows add `expect_absent` |
 | `retention`                                                           | object keyed by pool name | Per-pool retention policy. Each value is an array of `{name, retain, minage}` entries. Key `default` is the fallback; the special key `<offsite>` applies to pools marked `offsite_candidate` (see [retention.md](../user-guide/retention.md)) |
 | `workload_profiles`                                                   | object keyed by profile name | Pre-defined and user-defined workload profiles used by the Datasets tab Apply Profile action. Each value follows the profile schema below |
 | `prune_label`                                                         | string                    | Default snapshot label used by the Retention tab prune runner (default `dailybackup`)                                |
 | `prune_pools_order`                                                   | array of strings          | Persisted order of pools in the Retention tab Prune list                                                             |
-| `retention_mass_delete`                                               | object                    | Settings for the Retention tab Advanced Prune Options card (`includes`, `excludes`, `startwith`, `endwith`, `snapshot_has`, `releaseholds`, `ignore_retention_policies`) |
+| `retention_mass_delete`                                               | object                    | Settings for the Retention tab Advanced Prune Options card (`includes`, `excludes`, `startwith`, `endwith`, `snapshot_has`, `releaseholds`, `allow_offline_counterpart`, `ignore_retention_policies`) |
 | `backup`                                                              | object                    | GUI Backup tab settings (see below)                                                                                  |
 | `offsite`                                                             | object                    | GUI Offsite tab settings                                                                                             |
 | `restore`                                                             | object                    | GUI Restore tab settings                                                                                             |
@@ -542,7 +548,7 @@ the software release version. When the config structure changes, bump
 **Migration chain** (`config_migrations.py`):
 
 ```python
-CONFIG_VERSION = 35
+CONFIG_VERSION = 36
 
 MIGRATIONS = [
     _migrate_1_to_2,
@@ -578,6 +584,8 @@ MIGRATIONS = [
     _migrate_31_to_32,
     _migrate_32_to_33,
     _migrate_33_to_34,
+    _migrate_34_to_35,
+    _migrate_35_to_36,
 ]
 ```
 

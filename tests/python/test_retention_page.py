@@ -202,7 +202,11 @@ class TestMassDeleteVarTooltips(unittest.TestCase):
 
     def test_dict_covers_every_mass_delete_variable(self):
         rp, _app = self._build_page()
-        expected = set(rp.MASS_DELETE_VARIABLES) | {"snapshot_has", "releaseholds"}
+        expected = set(rp.MASS_DELETE_VARIABLES) | {
+            "snapshot_has",
+            "releaseholds",
+            "allow_offline_counterpart",
+        }
         self.assertEqual(set(rp._RETENTION_MASS_DELETE_TOOLTIPS), expected)
         for key, tooltip in rp._RETENTION_MASS_DELETE_TOOLTIPS.items():
             self.assertTrue(tooltip.strip(), f"{key} tooltip is empty")
@@ -217,11 +221,39 @@ class TestMassDeleteVarTooltips(unittest.TestCase):
             self.assertIn(rp._RETENTION_MASS_DELETE_TOOLTIPS[key], texts)
 
     def test_releaseholds_combo_receives_tooltip(self):
-        """The one Y/N mass-delete row's combo carries its dict tooltip."""
-        rp, app = self._build_page()
-        widget = app._ret_mass_delete_widgets["releaseholds"]
-        texts = [c.args[0] for c in widget.set_tooltip_text.call_args_list]
-        self.assertIn(rp._RETENTION_MASS_DELETE_TOOLTIPS["releaseholds"], texts)
+        """Each Y/N mass-delete combo carries its own dict tooltip."""
+        _clear_cached_modules(
+            "retention_page",
+            "retention_actions",
+            "action_dispatch",
+            "zfsutilities_gui",
+        )
+        with temp_config_dir(), mock_gtk(fresh=True):
+            import retention_page as rp
+
+            rp._imported_pool_rows = MagicMock(return_value=[])
+            rp._load_pool_into_store = MagicMock()
+            app = MagicMock()
+            app.ctx = AppContext(
+                config={"retention": {"default": []}},
+                script_dir="",
+                parent_dir=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                version="dev",
+            )
+            with (
+                patch.object(rp, "import_legacy_retention", return_value=False),
+                patch.object(
+                    rp.add_var_row.__globals__["Gtk"],
+                    "ComboBoxText",
+                    side_effect=lambda *_a, **_kw: MagicMock(),
+                ),
+            ):
+                rp.create_retention_page(app, app.ctx)
+
+            for key in ("releaseholds", "allow_offline_counterpart"):
+                widget = app._ret_mass_delete_widgets[key]
+                texts = [c.args[0] for c in widget.set_tooltip_text.call_args_list]
+                self.assertIn(rp._RETENTION_MASS_DELETE_TOOLTIPS[key], texts)
 
 
 class TestRetentionStaticTooltips(unittest.TestCase):
@@ -1699,12 +1731,21 @@ class TestRetentionPageMassDelete(unittest.TestCase):
             rp._load_pool_into_store = MagicMock()
             app = self._make_app(rp, {"retention": {"default": []}})
 
-            with patch.object(rp, "import_legacy_retention", return_value=False):
+            with (
+                patch.object(rp, "import_legacy_retention", return_value=False),
+                patch.object(
+                    rp.add_var_row.__globals__["Gtk"],
+                    "ComboBoxText",
+                    side_effect=lambda *_a, **_kw: MagicMock(),
+                ),
+            ):
                 rp.create_retention_page(app, app.ctx)
 
             rh_widget = app._ret_mass_delete_widgets["releaseholds"]
+            ao_widget = app._ret_mass_delete_widgets["allow_offline_counterpart"]
             app._ret_ignore_retention_check.set_active.assert_called_with(False)
             rh_widget.set_sensitive.assert_called_with(True)
+            ao_widget.set_sensitive.assert_called_with(False)
 
     def test_filters_desensitized_when_not_ignoring(self):
         with temp_config_dir():
@@ -1755,13 +1796,23 @@ class TestRetentionPageMassDelete(unittest.TestCase):
                 },
             )
 
-            with patch.object(rp, "import_legacy_retention", return_value=False):
+            with (
+                patch.object(rp, "import_legacy_retention", return_value=False),
+                patch.object(
+                    rp.add_var_row.__globals__["Gtk"],
+                    "ComboBoxText",
+                    side_effect=lambda *_a, **_kw: MagicMock(),
+                ),
+            ):
                 rp.create_retention_page(app, app.ctx)
 
             rh_widget = app._ret_mass_delete_widgets["releaseholds"]
+            ao_widget = app._ret_mass_delete_widgets["allow_offline_counterpart"]
             app._ret_ignore_retention_check.set_active.assert_called_with(True)
             rh_widget.set_sensitive.assert_called_with(True)
             rh_widget.set_active.assert_called_with(0)
+            ao_widget.set_sensitive.assert_called_with(True)
+            ao_widget.set_active.assert_called_with(1)
 
     def test_respect_mode_preserves_releaseholds(self):
         """If ignore is unchecked, releaseholds keeps its saved value."""
@@ -1780,12 +1831,58 @@ class TestRetentionPageMassDelete(unittest.TestCase):
                 },
             )
 
-            with patch.object(rp, "import_legacy_retention", return_value=False):
+            with (
+                patch.object(rp, "import_legacy_retention", return_value=False),
+                patch.object(
+                    rp.add_var_row.__globals__["Gtk"],
+                    "ComboBoxText",
+                    side_effect=lambda *_a, **_kw: MagicMock(),
+                ),
+            ):
                 rp.create_retention_page(app, app.ctx)
 
             rh_widget = app._ret_mass_delete_widgets["releaseholds"]
+            ao_widget = app._ret_mass_delete_widgets["allow_offline_counterpart"]
             rh_widget.set_sensitive.assert_called_with(True)
             rh_widget.set_active.assert_called_with(0)
+            ao_widget.set_sensitive.assert_called_with(False)
+            ao_widget.set_active.assert_called_with(1)
+
+    def test_allow_offline_counterpart_dirty_save_and_revert(self):
+        """allow_offline_counterpart participates in dirty detection, save, and revert."""
+        with temp_config_dir():
+            rp = self._fresh_module()
+            config = {"retention": {"default": []}}
+            app = self._mass_delete_dirty_app(rp, ignore=True, releaseholds="Y")
+            app.ctx = AppContext(
+                config=config,
+                script_dir="",
+                parent_dir="",
+                version="dev",
+            )
+            ao = MagicMock()
+            ao.get_active.return_value = 1  # N
+            app._ret_mass_delete_widgets["allow_offline_counterpart"] = ao
+            app._ret_mass_delete_original["allow_offline_counterpart"] = "N"
+            self.assertFalse(rp._is_dirty(app))
+
+            ao.get_active.return_value = 0  # Y
+            self.assertTrue(rp._is_dirty(app))
+
+            with patch.object(rp, "_update_ret_status"):
+                rp._on_ret_save(None, app, app.ctx)
+            self.assertEqual(config["retention_mass_delete"]["allow_offline_counterpart"], "Y")
+            self.assertFalse(rp._is_dirty(app))
+
+            ao.get_active.return_value = 1  # N (unsaved edit)
+            self.assertTrue(rp._is_dirty(app))
+            # The revert path re-syncs sensitivity on every widget, so the
+            # entry stand-ins used for the plain rows need the call.
+            for widget in app._ret_mass_delete_widgets.values():
+                widget.set_sensitive = MagicMock()
+            with patch.object(rp, "_update_ret_status"):
+                rp._on_ret_revert(None, app, app.ctx)
+            ao.set_active.assert_called_with(0)
 
 
 class TestRetentionPageLayout(unittest.TestCase):

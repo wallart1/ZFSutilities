@@ -715,5 +715,55 @@ class TestCheckRetentionDirty(unittest.TestCase):
         mock_style.assert_called_once_with(app, True)
 
 
+class TestOnRetentionPruneOfflineCounterpart(unittest.TestCase):
+    """allow_offline_counterpart applies to ignore-retention prune only."""
+
+    def test_normal_prune_does_not_set_allow_offline_counterpart(self):
+        ra = _import_retention_actions()
+        app, _model = _make_prune_app([["tank", "ONLINE"]], selected_paths=[0])
+        allow_off = MagicMock()
+        allow_off.get_active.return_value = 0  # Y (greyed out in normal mode)
+        app._ret_mass_delete_widgets["allow_offline_counterpart"] = allow_off
+
+        ctx = _make_prune_ctx()
+        with patch.object(ra, "show_error"), patch.object(ra, "log_msg"):
+            ra.on_retention_prune(app, ctx)
+
+        steps = app.retention_runner.set_steps.call_args[0][0]
+        self.assertNotIn("allow_offline_counterpart=", steps[0].command[2])
+
+    def test_ignore_prune_propagates_allow_offline_counterpart(self):
+        ra = _import_retention_actions()
+        app, _model = _make_prune_app(
+            [["tank", "ONLINE"]], selected_paths=[0], ignore_retention=True
+        )
+        allow_off = MagicMock()
+        allow_off.get_active.return_value = 0  # Y
+        app._ret_mass_delete_widgets["allow_offline_counterpart"] = allow_off
+
+        ctx = _make_prune_ctx()
+        with patch.object(ra, "show_error"), patch.object(ra, "log_msg"):
+            ra.on_retention_prune(app, ctx)
+
+        steps = app.retention_runner.set_steps.call_args[0][0]
+        self.assertIn('allow_offline_counterpart="Y"; ', steps[0].command[2])
+
+    def test_ignore_prune_defaults_allow_offline_counterpart_N(self):
+        ra = _import_retention_actions()
+        app, _model = _make_prune_app(
+            [["tank", "ONLINE"]], selected_paths=[0], ignore_retention=True
+        )
+        allow_off = MagicMock()
+        allow_off.get_active.return_value = 1  # N
+        app._ret_mass_delete_widgets["allow_offline_counterpart"] = allow_off
+
+        ctx = _make_prune_ctx()
+        with patch.object(ra, "show_error"), patch.object(ra, "log_msg"):
+            ra.on_retention_prune(app, ctx)
+
+        steps = app.retention_runner.set_steps.call_args[0][0]
+        self.assertIn('allow_offline_counterpart="N"; ', steps[0].command[2])
+
+
 if __name__ == "__main__":
     unittest.main()

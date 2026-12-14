@@ -630,8 +630,8 @@ discarded.
 ## initramfs
 
 The small file system Linux loads at boot, before the real root
-filesystem is mounted. It holds the drivers and tools the boot needs
-to find and mount the root. When the root filesystem is on an LVM
+filesystem is mounted. It holds the drivers and tools the boot needs to
+find and mount the root. When the root filesystem is on an LVM
 logical volume, the initramfs carries its own copy of LVM's
 configuration file, so a change to `/etc/lvm/lvm.conf` takes effect at
 boot only after the initramfs images are rebuilt
@@ -1212,6 +1212,18 @@ the userland and kernel-module versions, because `zfs receive` runs in
 userland while the effect lands in the kernel module — a split stack
 (one half old, one half new) must clear the bar on both sides. See
 `RECEIVE_FAMILY` in `python/zfs_capabilities.py`.
+
+## reciprocal hold
+
+The matching `offsite-<local_pool>` [hold tag](#hold-tag) placed on the
+other pool's copy of an offsite snapshot. Each side wears a tag naming
+the peer pool so `zfscheckagainst` can verify an incremental chain while
+the peer is offline. Deleting a snapshot with an `offsite-*` hold
+releases the reciprocal hold on any online peer once destruction
+succeeds; if the peer is offline and `zfscheckagainst` was bypassed,
+deletion is refused by default so the offline pool is not left with a
+stale hold. `zfsauditholds` (and the Offsite tab's **Audit Holds**
+button) reconciles missing or stale holds across online pools.
 
 ## RECORD file
 

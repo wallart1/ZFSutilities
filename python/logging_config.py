@@ -264,7 +264,8 @@ def format_log_text_short(text):
     Each timestamped line keeps only the time part of its timestamp, with the
     date, the bracketed hostname tag, and any file:line prefixes removed; the
     time and body are always joined by two spaces regardless of the source
-    line's separators.  Lines without a timestamp (e.g. rsync's own
+    line's separators.  A timestamp-only (blank message) line keeps its own
+    line, showing just the time.  Lines without a timestamp (e.g. rsync's own
     ``[host] rsync …`` output) are returned unchanged so their host stays
     visible.
     """
@@ -277,10 +278,12 @@ def format_log_text_short(text):
             rest = line[ts_match.end() :]
             rest = _HOST_TAG_RE.sub("", rest, count=1)
             rest = _FILE_LINE_PREFIX_RE.sub("", rest)
-            if rest.endswith("\n"):
-                body, eol = rest[:-1], "\n"
-            else:
-                body, eol = rest, ""
+            # The line's own ending decides the newline: the timestamp regex's
+            # trailing \s+ swallows the newline of a timestamp-only (blank
+            # message) line, so deriving it from *rest* would glue that line
+            # onto the next one.
+            body = rest.removesuffix("\n")
+            eol = "\n" if line.endswith("\n") else ""
             out.append(f"{time_only}  {body}{eol}" if body else f"{time_only}{eol}")
         else:
             out.append(line)

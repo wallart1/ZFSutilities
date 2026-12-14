@@ -1113,5 +1113,53 @@ class TestOffsiteTrackerMirrorButton(unittest.TestCase):
         )
 
 
+class TestOnOffsiteAuditHolds(unittest.TestCase):
+    """Audit Holds runs zfsauditholds via offsite_runner and respects Dry Run."""
+
+    def _make_app(self, dry_run=False, running=False):
+        app = MagicMock()
+        app._dry_run_active = dry_run
+        app.offsite_runner = MagicMock()
+        app.offsite_runner.running = running
+        app.ctx = SimpleNamespace(parent_dir="/opt/zfsutilities/bin", config={})
+        return app
+
+    def test_dry_run_passes_dry_run_flag(self):
+        op = _import_offsite_page()
+        app = self._make_app(dry_run=True)
+        with patch.object(op, "log_msg"):
+            op.on_offsite_audit_holds(app, app.ctx)
+        app.offsite_runner.prepare_session_log.assert_called_once()
+        steps = app.offsite_runner.set_steps.call_args[0][0]
+        self.assertEqual(len(steps), 1)
+        self.assertIn("audit_offsite_holds --dry-run", steps[0].command[2])
+        app.offsite_runner.start.assert_called_once()
+
+    def test_live_mode_passes_fix_flag(self):
+        op = _import_offsite_page()
+        app = self._make_app(dry_run=False)
+        with patch.object(op, "log_msg"):
+            op.on_offsite_audit_holds(app, app.ctx)
+        steps = app.offsite_runner.set_steps.call_args[0][0]
+        self.assertEqual(len(steps), 1)
+        self.assertIn("audit_offsite_holds --fix", steps[0].command[2])
+
+    def test_refuses_when_runner_busy(self):
+        op = _import_offsite_page()
+        app = self._make_app(running=True)
+        with patch.object(op, "log_msg") as mock_log:
+            op.on_offsite_audit_holds(app, app.ctx)
+        app.offsite_runner.start.assert_not_called()
+        self.assertTrue(any("already running" in c.args[0] for c in mock_log.call_args_list))
+
+    def test_warns_when_runner_unavailable(self):
+        op = _import_offsite_page()
+        app = self._make_app()
+        app.offsite_runner = None
+        with patch.object(op, "log_msg") as mock_log:
+            op.on_offsite_audit_holds(app, app.ctx)
+        self.assertTrue(any("not available" in c.args[0] for c in mock_log.call_args_list))
+
+
 if __name__ == "__main__":
     unittest.main()

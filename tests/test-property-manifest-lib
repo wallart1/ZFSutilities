@@ -126,6 +126,11 @@ zfs() {
             return 0
             ;;
         unmount)
+            if [[ "${_pmock_unmount_rc:-0}" != "0" ]]; then
+                # shellcheck disable=SC2016  # single quotes mirror zfs's own error text
+                echo "${_pmock_unmount_err:-cannot unmount '${2}': pool or dataset is busy}" >&2
+                return "${_pmock_unmount_rc}"
+            fi
             _pmock_mounted="no"
             _pmock_mounted_ds["$2"]="no"
             return 0
@@ -179,6 +184,8 @@ reset_state() {
     _pmock_create_rc=0
     _pmock_list_snaps_rc=0
     _pmock_mount_rc=0
+    _pmock_unmount_rc=0
+    _pmock_unmount_err=""
     _pmock_snapshot_rc=0
     _pmock_get_rc=0
     _pmock_mountpoint="$_pmock_store"
@@ -975,6 +982,82 @@ test_finish_nowait_leaves_a_refused_mount() {
     fi
 }
 
+test_finish_warns_when_the_unmount_fails() {
+    test_start "a failed unmount WARNs, clears the record, releases the lock"
+
+    reset_state
+    _lock_mocks_record
+    propmanifest_capture tank/src/data backup '@daily-20261102T0500Z-d' || true
+    local store="backup/tank/zfsutilities-manifests"
+    _pmock_unmount_rc=1
+    # Scope the call counts to finish itself: capture already locked and
+    # released this store once.
+    : > "$_zfs_capture_file"
+    propmanifest_finish
+    _lock_mocks_default
+    local failed=0
+    if [[ "$(grep -c -F -- "zfs unmount $store" "$_zfs_capture_file")" != "1" ]]; then
+        failed=1
+        echo "    expected exactly one unmount attempt"
+    fi
+    if [[ "$(grep -c -F -- "zfslock_release mock-lock-$store" "$_zfs_capture_file")" != "1" ]]; then
+        failed=1
+        echo "    the store's lock was not released after the failure"
+    fi
+    if [[ -n "$_propmanifest_mounted" ]]; then
+        failed=1
+        echo "    a failed unmount must still clear the record (single attempt)"
+    fi
+    if (( failed )); then
+        test_fail "failed-unmount bookkeeping"
+        return
+    fi
+    assert_contains "$(get_log)" \
+        "WARN: Left $store mounted — unmount failed \
+(cannot unmount '$store': pool or dataset is busy)"
+}
+
+test_finish_quiet_when_already_unmounted() {
+    test_start "'not currently mounted' is the goal state reached, not a failure"
+
+    reset_state
+    propmanifest_capture tank/src/data backup '@daily-20261102T0500Z-d' || true
+    _pmock_unmount_rc=1
+    _pmock_unmount_err="cannot unmount 'backup/tank/zfsutilities-manifests': not currently mounted"
+    propmanifest_finish
+    if [[ -n "$_propmanifest_mounted" ]]; then
+        test_fail "the record must clear on the goal state"
+        return
+    fi
+    if [[ "$(get_log)" == *"unmount failed"* ]]; then
+        test_fail "'not currently mounted' must not WARN"
+        return
+    fi
+    test_pass
+}
+
+test_finish_warns_naming_the_holder_when_the_lock_is_refused() {
+    test_start "a refused store lock WARNs, naming the conflict holder"
+
+    reset_state
+    propmanifest_capture tank/src/data backup '@daily-20261102T0500Z-d' || true
+    local store="backup/tank/zfsutilities-manifests"
+    local saved_holder
+    saved_holder=$(declare -f zfslock_conflict_holder)
+    zfslock_conflict_holder() { printf 'nightly backup (pid 4211)'; }
+    _lock_mocks_refuse
+    propmanifest_finish
+    _lock_mocks_default
+    eval "$saved_holder"
+    if grep -q -F -- "zfs unmount $store" "$_zfs_capture_file"; then
+        test_fail "unmounted although the lock was refused"
+        return
+    fi
+    assert_contains "$(get_log)" \
+        "WARN: Left $store mounted — could not lock it to unmount \
+(locked by nightly backup (pid 4211))"
+}
+
 test_capture_puts_an_earlier_store_away_first() {
     test_start "a second store: the first is put away before the second is locked"
 
@@ -1045,6 +1128,9 @@ test_capture_legacy_mountpoint_latches_skip
 test_finish_unmounts_what_we_mounted
 test_finish_unmounts_directly_without_a_lock_manager
 test_finish_skips_preexisting_mount
+test_finish_warns_when_the_unmount_fails
+test_finish_quiet_when_already_unmounted
+test_finish_warns_naming_the_holder_when_the_lock_is_refused
 test_mount_arms_exit_trap
 test_finish_unmounts_under_the_store_lock
 test_finish_leaves_the_mount_when_the_lock_is_refused

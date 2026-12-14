@@ -369,5 +369,80 @@ class TestDetachButtonMirrorGate(unittest.TestCase):
         btn.set_tooltip_text.assert_called_with(self._HOST_TOOLTIP)
 
 
+class TestPoolContextGating(unittest.TestCase):
+    """The six pool-action buttons follow the pool selector, like Enroll."""
+
+    # (attr, tooltip) shown when no pool is in context (selector cleared).
+    _NO_POOL = (
+        ("_disks_add_vdev_btn", "Select a pool to grow"),
+        ("_disks_attach_btn", "Select a pool to grow"),
+        ("_disks_add_infra_vdev_btn", "Select a pool to grow"),
+        ("_disks_migrate_pool_btn", "Select a pool to migrate"),
+        ("_disks_replace_btn", "Select a pool to maintain"),
+        ("_disks_detach_btn", "Select a pool to maintain"),
+    )
+
+    def _make(self, pool_name="tank", topology_selected=None):
+        dp = _import_disks_page()
+        app = _make_app()
+        selector = MagicMock()
+        selector.get_active_text.return_value = pool_name
+        app._disks_pool_selector = selector
+        if topology_selected is not None:
+            app.disks_topology_view = FakeTreeView(_gate_topology_store(), topology_selected)
+        return dp, app
+
+    def test_all_six_disabled_without_pool(self):
+        dp, app = self._make(pool_name="")
+        with _single_host(dp):
+            dp.update_disks_button_sensitivity(app)
+        for attr, tooltip in self._NO_POOL:
+            btn = getattr(app, attr)
+            with self.subTest(attr=attr):
+                btn.set_sensitive.assert_called_with(False)
+                btn.set_tooltip_text.assert_called_with(tooltip)
+
+    def test_all_six_enabled_with_pool(self):
+        dp, app = self._make(pool_name="tank")
+        with _single_host(dp):
+            dp.update_disks_button_sensitivity(app)
+        for attr, _tooltip in self._NO_POOL:
+            btn = getattr(app, attr)
+            with self.subTest(attr=attr):
+                btn.set_sensitive.assert_called_with(True)
+                btn.set_tooltip_text.assert_called_with(btn._action_tooltip)
+
+    def test_compute_host_reason_wins_over_missing_pool(self):
+        dp, app = self._make(pool_name="")
+        with _compute_host(dp):
+            dp.update_disks_button_sensitivity(app)
+        app._disks_add_vdev_btn.set_tooltip_text.assert_called_with(
+            "Pool growth is available only on the storage host"
+        )
+        app._disks_replace_btn.set_tooltip_text.assert_called_with(
+            "Pool maintenance is available only on the storage host"
+        )
+        app._disks_migrate_pool_btn.set_tooltip_text.assert_called_with(
+            "Migrate is available only on the storage host"
+        )
+
+    def test_detach_no_pool_beats_mirror_selection(self):
+        """A mirror member in the topology still greys out with no pool."""
+        dp, app = self._make(pool_name="", topology_selected=[(0, 0, 0)])
+        with _single_host(dp):
+            dp.update_disks_button_sensitivity(app)
+        app._disks_detach_btn.set_sensitive.assert_called_with(False)
+        app._disks_detach_btn.set_tooltip_text.assert_called_with("Select a pool to maintain")
+
+    def test_detach_mirror_reason_with_pool(self):
+        dp, app = self._make(pool_name="tank", topology_selected=[(1, 0, 0)])
+        with _single_host(dp):
+            dp.update_disks_button_sensitivity(app)
+        app._disks_detach_btn.set_sensitive.assert_called_with(False)
+        app._disks_detach_btn.set_tooltip_text.assert_called_with(
+            "Only mirror members can be detached"
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

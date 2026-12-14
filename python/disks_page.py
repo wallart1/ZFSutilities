@@ -1304,9 +1304,15 @@ def _on_topology_selection_changed(selection, app):
 
 
 def _on_pool_selector_changed(selector, app):
-    """Update inventory highlights and topology expansion for the selected pool."""
+    """Update highlights, topology expansion, and pool-action buttons.
+
+    The pool-scoped action buttons follow the selector (a hand-picked pool
+    re-enables them, a cleared one greys them out), so a selector change
+    re-runs the sensitivity pass alongside the highlights.
+    """
     _highlight_pool_disks(app, selector.get_active_text())
     _apply_topology_expansion(app)
+    update_disks_button_sensitivity(app)
 
 
 def _repopulate_topology(app):
@@ -1335,39 +1341,87 @@ def update_disks_button_sensitivity(app):
     selection = app.disks_view.get_selection()
     _model, pathlist = selection.get_selected_rows()
     single_selection = len(pathlist) == 1
-    btn = getattr(app, "_disks_smart_details_btn", None)
-    if btn:
-        btn.set_sensitive(single_selection)
-
     compute_host = node_config.is_two_node() and not node_config.is_storage_host()
+
+    smart_btn = getattr(app, "_disks_smart_details_btn", None)
+    if smart_btn:
+        # SMART data pertains to the physical device, never to a partition
+        # (the inventory's own column law), so a partition row refuses the
+        # report even though smartctl itself would follow it to the parent.
+        if single_selection and _selected_disk_is_partition(app):
+            smart_btn.set_sensitive(False)
+            set_action_tooltip(
+                smart_btn, "SMART data never pertains to a partition — select the physical disk"
+            )
+        else:
+            smart_btn.set_sensitive(single_selection)
+            set_action_tooltip(
+                smart_btn,
+                None if single_selection else "Select a single disk to view SMART details",
+            )
+
+    # The pool context every pool-scoped action follows, the rule Enroll in
+    # Proxmox already used: the selector names a pool when nothing is
+    # selected (it defaults to the first pool) or a member row is selected,
+    # and clears when the selected disk belongs to no pool.
+    selector = getattr(app, "_disks_pool_selector", None)
+    pool_name = selector.get_active_text() if selector is not None else ""
 
     create_btn = getattr(app, "_disks_create_pool_btn", None)
     if create_btn:
         if compute_host:
             create_btn.set_sensitive(False)
             set_action_tooltip(create_btn, "Pool creation is available only on the storage host")
+        elif single_selection and _selected_disk_is_pool_member(app):
+            # A member row can never become a new pool; the wizard's own
+            # eligibility remains the fence for everything subtler.
+            create_btn.set_sensitive(False)
+            set_action_tooltip(create_btn, "The selected device already belongs to a pool")
         else:
             create_btn.set_sensitive(True)
             set_action_tooltip(create_btn)
 
-    # Pool-growth/maintenance buttons share the Create Pool gating:
-    # storage-host only. Dataset locks refuse a conflicting operation at
-    # confirmation time, so the buttons stay enabled while other dataset
-    # actions run.
+    # Pool-growth/maintenance buttons follow the pool context above in
+    # addition to the storage-host gate. Dataset locks refuse a conflicting
+    # operation at confirmation time, so the buttons stay enabled while other
+    # dataset actions run.
     growth_attrs = (
-        ("_disks_add_vdev_btn", "Pool growth is available only on the storage host"),
-        ("_disks_attach_btn", "Pool growth is available only on the storage host"),
-        ("_disks_add_infra_vdev_btn", "Pool growth is available only on the storage host"),
-        ("_disks_migrate_pool_btn", "Migrate is available only on the storage host"),
-        ("_disks_replace_btn", "Pool maintenance is available only on the storage host"),
+        (
+            "_disks_add_vdev_btn",
+            "Pool growth is available only on the storage host",
+            "Select a pool to grow",
+        ),
+        (
+            "_disks_attach_btn",
+            "Pool growth is available only on the storage host",
+            "Select a pool to grow",
+        ),
+        (
+            "_disks_add_infra_vdev_btn",
+            "Pool growth is available only on the storage host",
+            "Select a pool to grow",
+        ),
+        (
+            "_disks_migrate_pool_btn",
+            "Migrate is available only on the storage host",
+            "Select a pool to migrate",
+        ),
+        (
+            "_disks_replace_btn",
+            "Pool maintenance is available only on the storage host",
+            "Select a pool to maintain",
+        ),
     )
-    for attr, host_tooltip in growth_attrs:
+    for attr, host_tooltip, no_pool_tooltip in growth_attrs:
         btn = getattr(app, attr, None)
         if btn is None:
             continue
         if compute_host:
             btn.set_sensitive(False)
             set_action_tooltip(btn, host_tooltip)
+        elif not pool_name:
+            btn.set_sensitive(False)
+            set_action_tooltip(btn, no_pool_tooltip)
         else:
             btn.set_sensitive(True)
             set_action_tooltip(btn)
@@ -1379,6 +1433,9 @@ def update_disks_button_sensitivity(app):
         if compute_host:
             detach_btn.set_sensitive(False)
             set_action_tooltip(detach_btn, "Pool maintenance is available only on the storage host")
+        elif not pool_name:
+            detach_btn.set_sensitive(False)
+            set_action_tooltip(detach_btn, "Select a pool to maintain")
         else:
             detachable, reason = _topology_selection_detach_gate(app)
             detach_btn.set_sensitive(detachable)
@@ -1387,8 +1444,6 @@ def update_disks_button_sensitivity(app):
     # Proxmox enrollment acts on the selected pool.
     proxmox_btn = getattr(app, "_disks_proxmox_enroll_btn", None)
     if proxmox_btn:
-        selector = getattr(app, "_disks_pool_selector", None)
-        pool_name = selector.get_active_text() if selector is not None else ""
         if compute_host:
             proxmox_btn.set_sensitive(False)
             set_action_tooltip(
@@ -1478,6 +1533,38 @@ def _selected_disk_is_hdd(app) -> bool:
     try:
         tree_iter = model.get_iter(pathlist[0])
         return model.get_value(tree_iter, COL_D_TYPE) == "HDD"
+    except (IndexError, ValueError):
+        return False
+
+
+def _selected_disk_is_partition(app) -> bool:
+    """Return True when the Disk Inventory selection is exactly one partition row."""
+    selection = app.disks_view.get_selection()
+    model, pathlist = selection.get_selected_rows()
+    if len(pathlist) != 1:
+        return False
+    try:
+        tree_iter = model.get_iter(pathlist[0])
+        return model.get_value(tree_iter, COL_D_TYPE) == "part"
+    except (IndexError, ValueError):
+        return False
+
+
+def _selected_disk_is_pool_member(app) -> bool:
+    """Return True when the selected row's Pools cell names a managed pool.
+
+    The cell carries managed pools only — membership in an unregistered pool
+    stays off screen (the Pool Registry shows it) — so this gate is button
+    hygiene, not the fence: the create-pool wizard re-checks full eligibility
+    (imported and importable pools, partitions, by-id presence) itself.
+    """
+    selection = app.disks_view.get_selection()
+    model, pathlist = selection.get_selected_rows()
+    if len(pathlist) != 1:
+        return False
+    try:
+        tree_iter = model.get_iter(pathlist[0])
+        return bool(model.get_value(tree_iter, COL_D_POOLS))
     except (IndexError, ValueError):
         return False
 

@@ -471,6 +471,10 @@ def derive_checkagainst_entries(config):
                     "source_root": store,
                     "dest_root": f"{source_pool}/zfsutilities-manifests",
                     "label": backup_label,
+                    # The counterpart is never expected to exist: checkagainst
+                    # resolves it silently (VERB, not INFO) so a by-design
+                    # absence is not logged as if a real counterpart went away.
+                    "expect_absent": True,
                 }
             )
 
@@ -518,7 +522,9 @@ def merge_checkagainst_entries(config):
     Precedence for the same (source_root, label) key:
       user_entries > offsite_derived > backup_derived
 
-    Legacy rows are normalized to source_root/dest_root on the fly.
+    Legacy rows are normalized to source_root/dest_root on the fly. Rows
+    whose exact triple matches a derived expect_absent store row keep the
+    flag regardless of which side won the key.
     """
     data = get_checkagainst(config)
     merged = {}
@@ -537,7 +543,94 @@ def merge_checkagainst_entries(config):
         row = _normalize_checkagainst_row(row)
         merged[_checkagainst_row_key(row)] = row
 
+    # A row whose exact (source_root, dest_root, label) triple matches a
+    # derived store row has the same never-existing counterpart whether it
+    # reached the merge as that derived row or as a user entry shadowing it.
+    # Stamp the flag so checkagainst logs the absence at VERB either way.
+    expect_absent_triples = {
+        (r.get("source_root", ""), r.get("dest_root", ""), r.get("label", ""))
+        for rows in (data.get("backup_derived", []), data.get("offsite_derived", []))
+        if isinstance(rows, list)
+        for r in rows
+        if isinstance(r, dict) and r.get("expect_absent")
+    }
+    for row in merged.values():
+        triple = (row.get("source_root", ""), row.get("dest_root", ""), row.get("label", ""))
+        if triple in expect_absent_triples:
+            row["expect_absent"] = True
+
     return list(merged.values())
+
+
+def fallback_offsite_hold_dataset(src_dataset, counterpart_pool):
+    """Standard zfs-send-receive fallback counterpart dataset path.
+
+    Used only when no checkagainst row maps *src_dataset* to *counterpart_pool*.
+    """
+    src_pool = src_dataset.split("/", 1)[0]
+    prefix = f"{src_pool}/{counterpart_pool}"
+    if src_dataset == prefix or src_dataset.startswith(prefix + "/"):
+        return src_dataset[len(src_pool) + 1 :]
+    return f"{counterpart_pool}/{src_dataset}"
+
+
+def resolve_offsite_hold_counterparts(config, snapshot, counterpart_pool):
+    """Return unique counterpart dataset paths on *counterpart_pool* for *snapshot*.
+
+    Consults merged ``offsite``-labeled checkagainst rows. Literal rows and
+    ``<offsite>`` expansions matching configured offsite-candidate pools take
+    precedence; when no candidate pools are configured and no literal row
+    matches, ``<offsite>`` falls back to the pool named by the snapshot/hold.
+    Returns an empty list if no checkagainst row maps the pair (callers may
+    then fall back to :func:`fallback_offsite_hold_dataset`).
+    """
+    if "@" not in snapshot or not counterpart_pool:
+        return []
+    src_dataset = snapshot.split("@", 1)[0]
+    src_pool = src_dataset.split("/", 1)[0]
+    if not src_dataset or counterpart_pool == src_pool:
+        return []
+
+    candidates = set(get_offsite_candidate_names(config))
+    primary = []
+    primary_seen = set()
+    fallback_placeholder = []
+    fallback_seen = set()
+
+    for row in merge_checkagainst_entries(config):
+        if str(row.get("label", "")).strip() != "offsite":
+            continue
+        source_root = str(row.get("source_root", "")).strip()
+        dest_root = str(row.get("dest_root", "")).strip()
+        if not source_root or not dest_root:
+            continue
+
+        src_has_tok = "<offsite>" in source_root
+        dst_has_tok = "<offsite>" in dest_root
+        exp_source = source_root.replace("<offsite>", src_pool) if src_has_tok else source_root
+        if not _dataset_at_or_under(src_dataset, exp_source):
+            continue
+
+        exp_dest = dest_root.replace("<offsite>", counterpart_pool) if dst_has_tok else dest_root
+        if exp_dest.split("/", 1)[0] != counterpart_pool:
+            continue
+
+        if src_dataset == exp_source:
+            candidate = exp_dest
+        else:
+            candidate = f"{exp_dest}/{src_dataset[len(exp_source) + 1 :]}"
+
+        src_ok = (not src_has_tok) or (src_pool in candidates)
+        dst_ok = (not dst_has_tok) or (counterpart_pool in candidates)
+        if src_ok and dst_ok:
+            if candidate not in primary_seen:
+                primary_seen.add(candidate)
+                primary.append(candidate)
+        elif not candidates and candidate not in fallback_seen:
+            fallback_seen.add(candidate)
+            fallback_placeholder.append(candidate)
+
+    return primary if primary else fallback_placeholder
 
 
 def add_checkagainst_entry(config, row_dict, source="user"):
@@ -652,6 +745,7 @@ MASS_DELETE_DEFAULTS = {
     "snapshot_has": "",
     "releaseholds": "Y",
     "releaseholds_tags": "offsite-*",
+    "allow_offline_counterpart": "N",
     "ignore_retention_policies": False,
 }
 

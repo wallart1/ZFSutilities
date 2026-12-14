@@ -1,0 +1,799 @@
+#!/usr/bin/bash
+# test-zfsauditholds — Unit tests for bin/zfsauditholds (counterpart resolution,
+# deletion preflight/release/cleanup, and offsite-* hold audit/repair).
+
+# shellcheck source=tests/test-lib.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/test-lib.sh"
+setup_test_env
+
+old_mydir="$mydir"
+
+# Helper: run a bash snippet against a self-contained temp bin dir with the
+# real bin/zfsauditholds and mocked zfs/zpool/zfsconfig/zfslockmanager/rootcheck.
+_run_ah() {
+    local _script="$1"
+    local _tmpdir
+    _tmpdir=$(mktemp -d)
+
+    cat > "$_tmpdir/rootcheck" <<'EOF'
+rootcheck() { return 0; }
+EOF
+    cat > "$_tmpdir/zfslockmanager" <<'EOF'
+zfslock_init() { true; }
+zfslock_acquire() {
+    local ds="$1"
+    if [[ " ${MOCK_LOCKED_DATASETS:-} " == *" ${ds} "* ]]; then
+        zfslock_conflict_info=""
+        return 1
+    fi
+    zfslock_id="lock:${ds}"
+    echo "LOCK:${ds}" >> "${MOCK_EVENT_LOG:-/dev/null}"
+    return 0
+}
+zfslock_wait_or_resolve() {
+    local ds="$1"
+    if [[ " ${MOCK_LOCKED_DATASETS:-} " == *" ${ds} "* ]]; then
+        return 1
+    fi
+    zfslock_id="lock:${ds}"
+    echo "LOCK:${ds}" >> "${MOCK_EVENT_LOG:-/dev/null}"
+    return 0
+}
+zfslock_release() {
+    echo "UNLOCK:${1:-}" >> "${MOCK_EVENT_LOG:-/dev/null}"
+    return 0
+}
+zfslock_conflict_holder() {
+    printf '%s\n' "${MOCK_CONFLICT_HOLDER:-unknown holder}"
+}
+EOF
+    cat > "$_tmpdir/zfsconfig" <<'EOF'
+zfsconfig_get_checkagainst() {
+    printf '%s\n' "${MOCK_CHECKAGAINST:-}"
+}
+zfsconfig_get_offsite_candidates() {
+    printf '%s\n' "${MOCK_CANDIDATES:-}"
+}
+EOF
+
+    local _rc=0
+    _ah_out=$(
+        env mydir="$_tmpdir" \
+            ZFSUTILITIES_BIN_DIR="$_tmpdir" \
+            ZFSUTILITIES_CURRENT_BIN_DIR="$_tmpdir" \
+            ZFSUTILITIES_SYSTEM_LIB_DIR="$_tmpdir" \
+            OLD_MYDIR="$old_mydir" \
+            TMPDIR_TEST="$_tmpdir" \
+            MOCK_EVENT_LOG="$_tmpdir/events.log" \
+            bash -c '
+                set -u
+                source "$OLD_MYDIR/bin/zfsauditholds"
+                '"$_script"'
+            ' 2>&1
+    ) || _rc=$?
+    _ah_rc=$_rc
+    _ah_events=""
+    if [[ -f "$_tmpdir/events.log" ]]; then
+        _ah_events=$(cat "$_tmpdir/events.log")
+    fi
+    rm -rf "$_tmpdir"
+}
+
+# Reusable in-memory zfs/zpool mock definition for bash -c snippets.
+# Uses:
+#   ONLINE_POOLS="poolA poolB"
+#   SNAP_ROWS=("poolA/ds@offsite-1<TAB>111<TAB>1" ...)
+#   declare -A HOLDS_MAP=([snap]="tag1 tag2" ...)
+#   FAIL_RELEASE_SNAP="" / FAIL_HOLD_SNAP=""
+_MOCK_ZFS_FUNCS='
+zpool() {
+    if [[ "$1" == "list" && "$2" == "-Ho" && "$3" == "name" ]]; then
+        if [[ $# -ge 4 ]]; then
+            local want="$4" p
+            for p in ${ONLINE_POOLS:-}; do
+                if [[ "$p" == "$want" ]]; then
+                    echo "$p"
+                    return 0
+                fi
+            done
+            return 1
+        fi
+        local p
+        for p in ${ONLINE_POOLS:-}; do
+            echo "$p"
+        done
+        return 0
+    fi
+    return 1
+}
+
+zfs() {
+    case "$1" in
+        list)
+            # Single-snapshot existence: zfs list -H -t snapshot -o name <snap>
+            if [[ "$*" == *"-t snapshot"* && "$*" == *"-o name "* ]]; then
+                local want="${@: -1}" row s
+                for row in "${SNAP_ROWS[@]}"; do
+                    s="${row%%$'\''\t'\''*}"
+                    if [[ "$s" == "$want" ]]; then
+                        echo "$s"
+                        return 0
+                    fi
+                done
+                return 1
+            fi
+            # Recursive snapshot listing: zfs list -Hrt snapshot -o name,guid[,userrefs] <pool>
+            if [[ "$*" == *"-Hrt snapshot"* ]]; then
+                local pool="${@: -1}" row s g u
+                for row in "${SNAP_ROWS[@]}"; do
+                    IFS=$'\''\t'\'' read -r s g u <<< "$row"
+                    if [[ "${s%%/*}" == "$pool" ]]; then
+                        if [[ "$*" == *"userrefs"* ]]; then
+                            printf "%s\t%s\t%s\n" "$s" "$g" "$u"
+                        else
+                            printf "%s\t%s\n" "$s" "$g"
+                        fi
+                    fi
+                done
+                return 0
+            fi
+            return 1
+            ;;
+        get)
+            # zfs get -Hp -o value guid <snap>
+            local want="${@: -1}" row s g u
+            for row in "${SNAP_ROWS[@]}"; do
+                IFS=$'\''\t'\'' read -r s g u <<< "$row"
+                if [[ "$s" == "$want" ]]; then
+                    echo "$g"
+                    return 0
+                fi
+            done
+            return 1
+            ;;
+        holds)
+            local snap="${@: -1}" t
+            for t in ${HOLDS_MAP[$snap]:-}; do
+                printf "%s\t%s\t2026-12-01T00:00:00\n" "$snap" "$t"
+            done
+            return 0
+            ;;
+        hold)
+            local tag="$2" snap="$3"
+            if [[ "$snap" == "${FAIL_HOLD_SNAP:-}" ]]; then
+                return 1
+            fi
+            local cur="${HOLDS_MAP[$snap]:-}"
+            if [[ " $cur " == *" $tag "* ]]; then
+                return 1
+            fi
+            HOLDS_MAP["$snap"]="${cur:+${cur} }${tag}"
+            echo "HOLD:${tag}:${snap}" >> "${MOCK_EVENT_LOG:-/dev/null}"
+            return 0
+            ;;
+        release)
+            local tag="$2" snap="$3"
+            if [[ "$snap" == "${FAIL_RELEASE_SNAP:-}" ]]; then
+                return 1
+            fi
+            local cur="${HOLDS_MAP[$snap]:-}" next="" t found=0
+            for t in $cur; do
+                if [[ "$t" == "$tag" ]]; then
+                    found=1
+                else
+                    next="${next:+${next} }${t}"
+                fi
+            done
+            if (( ! found )); then
+                return 1
+            fi
+            HOLDS_MAP["$snap"]="$next"
+            echo "RELEASE:${tag}:${snap}" >> "${MOCK_EVENT_LOG:-/dev/null}"
+            return 0
+            ;;
+    esac
+    return 1
+}
+'
+
+# ==========================================================================
+# Section 1: Counterpart mapping (offsite_hold_counterparts)
+# ==========================================================================
+
+test_counterpart_literal_and_reverse() {
+    test_start "offsite_hold_counterparts maps literal forward, reverse, and nested paths"
+    local _ca=$'poolA poolB/poolA offsite\npoolB/poolA poolA offsite'
+    _ca+=$'\npoolA poolB/poolA dailybackup'
+    MOCK_CHECKAGAINST="$_ca" \
+    _run_ah '
+        r1=$(offsite_hold_counterparts "poolA/sub/vm1@offsite-2026-12-01Z-s" "poolB")
+        r2=$(offsite_hold_counterparts "poolB/poolA/sub/vm1@offsite-2026-12-01Z-s" "poolA")
+        r3=$(offsite_hold_counterparts "poolA/sub@offsite-2026-12-01Z-s" "poolA")
+        echo "R1=$r1|R2=$r2|R3=$r3|END"
+    '
+    if [[ "$_ah_out" == *"R1=poolB/poolA/sub/vm1|R2=poolA/sub/vm1|R3=|END"* ]]; then
+        test_pass
+    else
+        test_fail "Unexpected mapping output: $_ah_out"
+    fi
+}
+
+test_counterpart_offsite_placeholder_both_directions() {
+    test_start "offsite_hold_counterparts expands <offsite> in dest_root and source_root"
+    MOCK_CHECKAGAINST=$'hub <offsite>/hub offsite\n<offsite>/hub hub offsite' \
+    MOCK_CANDIDATES=$'ext1\next2' \
+    _run_ah '
+        r1=$(offsite_hold_counterparts "hub/data/a@offsite-2026-12-01Z-s" "ext1")
+        r2=$(offsite_hold_counterparts "ext2/hub/data/a@offsite-2026-12-01Z-s" "hub")
+        echo "R1=$r1|R2=$r2"
+    '
+    if [[ "$_ah_out" == *"R1=ext1/hub/data/a|R2=hub/data/a"* ]]; then
+        test_pass
+    else
+        test_fail "Unexpected placeholder mapping: $_ah_out"
+    fi
+}
+
+# ==========================================================================
+# Section 2: Preflight, offline refusal, override, release, lock cleanup
+# ==========================================================================
+
+test_preflight_online_releases_counterpart_hold() {
+    test_start "preflight + release removes reciprocal hold on online counterpart"
+    MOCK_CHECKAGAINST=$'poolA poolB/poolA offsite\npoolB/poolA poolA offsite' \
+    _run_ah "
+        ONLINE_POOLS='poolA poolB'
+        SNAP_ROWS=(
+            $'poolA/ds@offsite-1\t1001\t1'
+            $'poolB/poolA/ds@offsite-1\t1001\t1'
+        )
+        declare -A HOLDS_MAP=(
+            ['poolA/ds@offsite-1']='offsite-poolB'
+            ['poolB/poolA/ds@offsite-1']='offsite-poolA'
+        )
+        $_MOCK_ZFS_FUNCS
+        offsite_hold_preflight 'poolA/ds@offsite-1' 'offsite-poolB'
+        echo \"PF_RC=\$?\"
+        offsite_hold_release_counterparts
+        echo \"REL_RC=\$?\"
+        echo \"REMAINING=\${HOLDS_MAP[poolB/poolA/ds@offsite-1]:-}|END\"
+    "
+    if [[ "$_ah_rc" -eq 0 && "$_ah_out" == *"PF_RC=0"* && "$_ah_out" == *"REL_RC=0"* \
+        && "$_ah_out" == *"REMAINING=|END"* \
+        && "$_ah_events" == *"RELEASE:offsite-poolA:poolB/poolA/ds@offsite-1"* \
+        && "$_ah_events" == *"LOCK:poolB/poolA/ds"* \
+        && "$_ah_events" == *"UNLOCK:lock:poolB/poolA/ds"* ]]; then
+        test_pass
+    else
+        test_fail "rc=$_ah_rc out=$_ah_out events=$_ah_events"
+    fi
+}
+
+test_preflight_offline_refused_by_default() {
+    test_start "preflight refuses deletion (rc=6) when counterpart pool is offline"
+    MOCK_CHECKAGAINST=$'poolA <offsite>/poolA offsite' \
+    _run_ah "
+        ONLINE_POOLS='poolA'
+        SNAP_ROWS=($'poolA/ds@offsite-1\t1001\t1')
+        declare -A HOLDS_MAP=(['poolA/ds@offsite-1']='offsite-ext1')
+        $_MOCK_ZFS_FUNCS
+        rc=0
+        offsite_hold_preflight 'poolA/ds@offsite-1' 'offsite-ext1' || rc=\$?
+        echo \"PF_RC=\$rc\"
+    "
+    if [[ "$_ah_out" == *"PF_RC=6"* && "$_ah_out" == *"ext1"* && "$_ah_out" == *"offline"* \
+        && -z "$_ah_events" ]]; then
+        test_pass
+    else
+        test_fail "Expected rc=6 refusal without side effects. out=$_ah_out events=$_ah_events"
+    fi
+}
+
+test_preflight_offline_override_allows() {
+    test_start "preflight allows offline counterpart when allow_offline_counterpart=Y"
+    MOCK_CHECKAGAINST=$'poolA <offsite>/poolA offsite' \
+    _run_ah "
+        ONLINE_POOLS='poolA'
+        SNAP_ROWS=($'poolA/ds@offsite-1\t1001\t1')
+        declare -A HOLDS_MAP=(['poolA/ds@offsite-1']='offsite-ext1')
+        $_MOCK_ZFS_FUNCS
+        allow_offline_counterpart='Y'
+        rc=0
+        offsite_hold_preflight 'poolA/ds@offsite-1' 'offsite-ext1' || rc=\$?
+        echo \"PF_RC=\$rc\"
+    "
+    if [[ "$_ah_out" == *"PF_RC=0"* && "$_ah_out" == *"Override active"* \
+        && "$_ah_out" == *"zfsauditholds"* ]]; then
+        test_pass
+    else
+        test_fail "Expected override rc=0 with WARN. out=$_ah_out"
+    fi
+}
+
+test_preflight_mixed_online_and_offline_touches_nothing() {
+    test_start "mixed online + offline holds refuses without locking online counterpart"
+    MOCK_CHECKAGAINST=$'hub src/hub offsite\nhub <offsite>/hub offsite' \
+    _run_ah "
+        ONLINE_POOLS='hub src'
+        SNAP_ROWS=(
+            $'hub/ds@offsite-1\t1001\t2'
+            $'src/hub/ds@offsite-1\t1001\t1'
+        )
+        declare -A HOLDS_MAP=(
+            ['hub/ds@offsite-1']='offsite-src offsite-ext1'
+            ['src/hub/ds@offsite-1']='offsite-hub'
+        )
+        $_MOCK_ZFS_FUNCS
+        rc=0
+        offsite_hold_preflight 'hub/ds@offsite-1' 'offsite-src' 'offsite-ext1' || rc=\$?
+        echo \"PF_RC=\$rc\"
+    "
+    if [[ "$_ah_out" == *"PF_RC=6"* && -z "$_ah_events" ]]; then
+        test_pass
+    else
+        test_fail "Expected rc=6 with zero locks/releases. out=$_ah_out events=$_ah_events"
+    fi
+}
+
+test_preflight_locked_counterpart_refused() {
+    test_start "preflight refuses (rc=6) when online counterpart dataset is locked"
+    MOCK_CHECKAGAINST=$'poolA poolB/poolA offsite' \
+    MOCK_LOCKED_DATASETS='poolB/poolA/ds' \
+    _run_ah "
+        ONLINE_POOLS='poolA poolB'
+        SNAP_ROWS=(
+            $'poolA/ds@offsite-1\t1001\t1'
+            $'poolB/poolA/ds@offsite-1\t1001\t1'
+        )
+        declare -A HOLDS_MAP=(
+            ['poolA/ds@offsite-1']='offsite-poolB'
+            ['poolB/poolA/ds@offsite-1']='offsite-poolA'
+        )
+        $_MOCK_ZFS_FUNCS
+        rc=0
+        offsite_hold_preflight 'poolA/ds@offsite-1' 'offsite-poolB' || rc=\$?
+        echo \"PF_RC=\$rc\"
+    "
+    if [[ "$_ah_out" == *"PF_RC=6"* && "$_ah_out" == *"locked"* ]]; then
+        test_pass
+    else
+        test_fail "Expected locked refusal rc=6. out=$_ah_out"
+    fi
+}
+
+test_cleanup_locks_preserves_counterpart_holds() {
+    test_start "offsite_hold_cleanup_locks releases locks without touching counterpart holds"
+    MOCK_CHECKAGAINST=$'poolA poolB/poolA offsite' \
+    _run_ah "
+        ONLINE_POOLS='poolA poolB'
+        SNAP_ROWS=(
+            $'poolA/ds@offsite-1\t1001\t1'
+            $'poolB/poolA/ds@offsite-1\t1001\t1'
+        )
+        declare -A HOLDS_MAP=(
+            ['poolA/ds@offsite-1']='offsite-poolB'
+            ['poolB/poolA/ds@offsite-1']='offsite-poolA'
+        )
+        $_MOCK_ZFS_FUNCS
+        offsite_hold_preflight 'poolA/ds@offsite-1' 'offsite-poolB'
+        offsite_hold_cleanup_locks
+        echo \"STILL=\${HOLDS_MAP[poolB/poolA/ds@offsite-1]:-}\"
+    "
+    if [[ "$_ah_out" == *"STILL=offsite-poolA"* && "$_ah_events" == *"UNLOCK:lock:poolB/poolA/ds"* \
+        && "$_ah_events" != *"RELEASE:"* ]]; then
+        test_pass
+    else
+        test_fail "Expected hold preserved and lock released. out=$_ah_out events=$_ah_events"
+    fi
+}
+
+# ==========================================================================
+# Section 3: audit_offsite_holds (audit-only, --dry-run, --fix)
+# ==========================================================================
+
+test_audit_clean_state() {
+    test_start "audit returns 0 when online holds match and offline holds are skipped"
+    local _ca=$'poolA poolB/poolA offsite\npoolB/poolA poolA offsite'
+    _ca+=$'\npoolB <offsite>/poolB offsite\n<offsite>/poolB poolB offsite'
+    MOCK_CHECKAGAINST="$_ca" \
+    MOCK_CANDIDATES=$'ext1' \
+    _run_ah "
+        ONLINE_POOLS='poolA poolB'
+        SNAP_ROWS=(
+            $'poolA/ds@offsite-1\t1001\t1'
+            $'poolB/poolA/ds@offsite-1\t1001\t2'
+            $'poolA/ds@dailybackup-1\t2001\t0'
+        )
+        declare -A HOLDS_MAP=(
+            ['poolA/ds@offsite-1']='offsite-poolB'
+            ['poolB/poolA/ds@offsite-1']='offsite-poolA offsite-ext1'
+        )
+        $_MOCK_ZFS_FUNCS
+        audit_offsite_holds
+    "
+    if [[ "$_ah_rc" -eq 0 && "$_ah_out" == *"0 missing, 0 stale"* \
+        && "$_ah_out" == *"skipped offline pool(s): ext1"* ]]; then
+        test_pass
+    else
+        test_fail "Expected clean audit rc=0 with ext1 skipped. rc=$_ah_rc out=$_ah_out"
+    fi
+}
+
+test_audit_detects_missing_and_stale_holds() {
+    test_start "audit detects missing and stale holds (absent, GUID mismatch, self-hold)"
+    MOCK_CHECKAGAINST=$'poolA poolB/poolA offsite\npoolB/poolA poolA offsite' \
+    _run_ah "
+        ONLINE_POOLS='poolA poolB'
+        SNAP_ROWS=(
+            $'poolA/ds@offsite-1\t1001\t0'
+            $'poolB/poolA/ds@offsite-1\t1001\t1'
+            $'poolB/poolA/manifests@offsite-1\t1002\t1'
+            $'poolA/diff@offsite-2\t2001\t1'
+            $'poolB/poolA/diff@offsite-2\t9999\t1'
+            $'poolA/self@offsite-3\t3001\t1'
+        )
+        declare -A HOLDS_MAP=(
+            ['poolA/ds@offsite-1']=''
+            ['poolB/poolA/ds@offsite-1']='offsite-poolA'
+            ['poolB/poolA/manifests@offsite-1']='offsite-poolA'
+            ['poolA/diff@offsite-2']='offsite-poolB'
+            ['poolB/poolA/diff@offsite-2']='offsite-poolA'
+            ['poolA/self@offsite-3']='offsite-poolA'
+        )
+        $_MOCK_ZFS_FUNCS
+        audit_offsite_holds
+    "
+    if [[ "$_ah_rc" -eq 1 \
+        && "$_ah_out" == *"MISSING hold 'offsite-poolB' on poolA/ds@offsite-1"* \
+        && "$_ah_out" == *"STALE hold 'offsite-poolA' on poolB/poolA/manifests@offsite-1"* \
+        && "$_ah_out" == *"STALE hold 'offsite-poolB' on poolA/diff@offsite-2"* \
+        && "$_ah_out" == *"STALE hold 'offsite-poolA' on poolB/poolA/diff@offsite-2"* \
+        && "$_ah_out" == *"STALE hold 'offsite-poolA' on poolA/self@offsite-3"* \
+        && "$_ah_out" == *"1 missing, 4 stale"* \
+        && -z "$_ah_events" ]]; then
+        test_pass
+    else
+        test_fail "Unexpected audit findings. rc=$_ah_rc out=$_ah_out events=$_ah_events"
+    fi
+}
+
+test_audit_fix_yes_repairs_and_becomes_clean() {
+    test_start "audit --fix --yes adds missing, releases stale, leaves offline holds intact"
+    local _ca=$'poolA poolB/poolA offsite\npoolB/poolA poolA offsite'
+    _ca+=$'\npoolB <offsite>/poolB offsite'
+    MOCK_CHECKAGAINST="$_ca" \
+    MOCK_CANDIDATES=$'ext1' \
+    _run_ah "
+        ONLINE_POOLS='poolA poolB'
+        SNAP_ROWS=(
+            $'poolA/ds@offsite-1\t1001\t0'
+            $'poolB/poolA/ds@offsite-1\t1001\t2'
+            $'poolB/poolA/manifests@offsite-1\t1002\t2'
+        )
+        declare -A HOLDS_MAP=(
+            ['poolA/ds@offsite-1']=''
+            ['poolB/poolA/ds@offsite-1']='offsite-poolA offsite-ext1'
+            ['poolB/poolA/manifests@offsite-1']='offsite-poolA offsite-ext1'
+        )
+        $_MOCK_ZFS_FUNCS
+        audit_offsite_holds --fix --yes
+        rc1=\$?
+        echo \"FIX_RC=\$rc1\"
+        echo \"A_HOLDS=\${HOLDS_MAP[poolA/ds@offsite-1]:-}\"
+        echo \"M_HOLDS=\${HOLDS_MAP[poolB/poolA/manifests@offsite-1]:-}\"
+        # Re-audit after fix must be clean
+        SNAP_ROWS=(
+            $'poolA/ds@offsite-1\t1001\t1'
+            $'poolB/poolA/ds@offsite-1\t1001\t2'
+            $'poolB/poolA/manifests@offsite-1\t1002\t1'
+        )
+        audit_offsite_holds
+        echo \"REAUDIT_RC=\$?\"
+    "
+    if [[ "$_ah_out" == *"FIX_RC=0"* \
+        && "$_ah_out" == *"A_HOLDS=offsite-poolB"* \
+        && "$_ah_out" == *"M_HOLDS=offsite-ext1"* \
+        && "$_ah_out" == *"REAUDIT_RC=0"* \
+        && "$_ah_events" == *"HOLD:offsite-poolB:poolA/ds@offsite-1"* \
+        && "$_ah_events" == *"RELEASE:offsite-poolA:poolB/poolA/manifests@offsite-1"* ]]; then
+        test_pass
+    else
+        test_fail "Repair failed. rc=$_ah_rc out=$_ah_out events=$_ah_events"
+    fi
+}
+
+test_audit_fix_dry_run_makes_no_changes() {
+    test_start "audit --fix --dry-run reports findings without modifying holds"
+    MOCK_CHECKAGAINST=$'poolA poolB/poolA offsite' \
+    _run_ah "
+        ONLINE_POOLS='poolA poolB'
+        SNAP_ROWS=(
+            $'poolA/ds@offsite-1\t1001\t0'
+            $'poolB/poolA/ds@offsite-1\t1001\t1'
+        )
+        declare -A HOLDS_MAP=(
+            ['poolA/ds@offsite-1']=''
+            ['poolB/poolA/ds@offsite-1']='offsite-poolA'
+        )
+        $_MOCK_ZFS_FUNCS
+        audit_offsite_holds --fix --dry-run
+    "
+    if [[ "$_ah_rc" -eq 1 && "$_ah_out" == *"Dry run"* && -z "$_ah_events" ]]; then
+        test_pass
+    else
+        test_fail "Expected rc=1 dry-run with no events. rc=$_ah_rc out=$_ah_out events=$_ah_events"
+    fi
+}
+
+test_audit_fix_interactive_decline_and_confirm() {
+    test_start "audit --fix respects interactive ask_yn decline and confirmation"
+    MOCK_CHECKAGAINST=$'poolA poolB/poolA offsite' \
+    _run_ah "
+        ONLINE_POOLS='poolA poolB'
+        SNAP_ROWS=(
+            $'poolA/ds@offsite-1\t1001\t0'
+            $'poolB/poolA/ds@offsite-1\t1001\t1'
+        )
+        declare -A HOLDS_MAP=(
+            ['poolA/ds@offsite-1']=''
+            ['poolB/poolA/ds@offsite-1']='offsite-poolA'
+        )
+        $_MOCK_ZFS_FUNCS
+        ask_yn() { return 1; }
+        rc_no=0
+        audit_offsite_holds --fix || rc_no=\$?
+        echo \"NO_RC=\$rc_no\"
+        ask_yn() { return 0; }
+        rc_yes=0
+        audit_offsite_holds --fix || rc_yes=\$?
+        echo \"YES_RC=\$rc_yes\"
+    "
+    if [[ "$_ah_out" == *"NO_RC=1"* && "$_ah_out" == *"cancelled by user"* \
+        && "$_ah_out" == *"YES_RC=0"* \
+        && "$_ah_events" == *"HOLD:offsite-poolB:poolA/ds@offsite-1"* ]]; then
+        test_pass
+    else
+        test_fail "Unexpected interactive result. out=$_ah_out events=$_ah_events"
+    fi
+}
+
+test_audit_unconfigured_online_pool_guid_proof() {
+    test_start "unconfigured online pool: matching GUID warns & keeps; absent GUID flags stale"
+    MOCK_CHECKAGAINST='' \
+    _run_ah "
+        ONLINE_POOLS='poolA poolC'
+        SNAP_ROWS=(
+            $'poolA/keep@offsite-1\t5001\t1'
+            $'poolC/custom/keep@offsite-1\t5001\t0'
+            $'poolA/gone@offsite-2\t5002\t1'
+        )
+        declare -A HOLDS_MAP=(
+            ['poolA/keep@offsite-1']='offsite-poolC'
+            ['poolA/gone@offsite-2']='offsite-poolC'
+        )
+        $_MOCK_ZFS_FUNCS
+        audit_offsite_holds
+    "
+    if [[ "$_ah_rc" -eq 1 \
+        && "$_ah_out" == *"no Checkagainst entry links them; keeping hold"* \
+        && "$_ah_out" == *"STALE hold 'offsite-poolC' on poolA/gone@offsite-2"* \
+        && "$_ah_out" == *"0 missing, 1 stale; 1 unconfigured-pair warning(s)"* ]]; then
+        test_pass
+    else
+        test_fail "Unexpected unconfigured-pool output. rc=$_ah_rc out=$_ah_out"
+    fi
+}
+
+test_audit_pool_scope_filter() {
+    test_start "audit pool filter scopes findings to requested pool while verifying counterparts"
+    MOCK_CHECKAGAINST=$'poolA poolB/poolA offsite\npoolB/poolA poolA offsite' \
+    _run_ah "
+        ONLINE_POOLS='poolA poolB'
+        SNAP_ROWS=(
+            $'poolA/ds@offsite-1\t1001\t0'
+            $'poolB/poolA/ds@offsite-1\t1001\t0'
+        )
+        declare -A HOLDS_MAP=()
+        $_MOCK_ZFS_FUNCS
+        audit_offsite_holds poolA
+    "
+    if [[ "$_ah_rc" -eq 1 \
+        && "$_ah_out" == *"MISSING hold 'offsite-poolB' on poolA/ds@offsite-1"* \
+        && "$_ah_out" != *"poolB/poolA/ds@offsite-1 ("* \
+        && "$_ah_out" == *"1 missing, 0 stale"* ]]; then
+        test_pass
+    else
+        test_fail "Unexpected scoped output. rc=$_ah_rc out=$_ah_out"
+    fi
+}
+
+test_preflight_checkagainst_verified_allows_offline_and_cleans_online() {
+    test_start "preflight allows offline counterpart if checkagainst verified; cleans online"
+    MOCK_CHECKAGAINST=$'hub src/hub offsite\nhub <offsite>/hub offsite' \
+    MOCK_CANDIDATES=$'ext1' \
+    _run_ah "
+        ONLINE_POOLS='hub src'
+        SNAP_ROWS=(
+            $'hub/ds@offsite-1\t1001\t2'
+            $'src/hub/ds@offsite-1\t1001\t1'
+        )
+        declare -A HOLDS_MAP=(
+            ['hub/ds@offsite-1']='offsite-src offsite-ext1'
+            ['src/hub/ds@offsite-1']='offsite-hub'
+        )
+        $_MOCK_ZFS_FUNCS
+        offsite_hold_checkagainst_verified='Y'
+        offsite_hold_preflight 'hub/ds@offsite-1' 'offsite-src' 'offsite-ext1'
+        echo \"PF_RC=\$?\"
+        offsite_hold_release_counterparts
+        echo \"REL_RC=\$?\"
+    "
+    if [[ "$_ah_out" == *"PF_RC=0"* && "$_ah_out" == *"REL_RC=0"* \
+        && "$_ah_out" == *"checkagainst verified another common snapshot"* \
+        && "$_ah_events" == *"RELEASE:offsite-hub:src/hub/ds@offsite-1"* ]]; then
+        test_pass
+    else
+        test_fail "Expected verified allow + online release. out=$_ah_out events=$_ah_events"
+    fi
+}
+
+test_preflight_locked_counterpart_names_conflict_holder() {
+    test_start "locked counterpart refusal names holder via zfslock_conflict_holder"
+    MOCK_CHECKAGAINST=$'poolA poolB/poolA offsite' \
+    MOCK_LOCKED_DATASETS='poolB/poolA/ds' \
+    MOCK_CONFLICT_HOLDER='nightly-offsite (pid 4321, since 2026-12-13T01:00Z)' \
+    _run_ah "
+        ONLINE_POOLS='poolA poolB'
+        SNAP_ROWS=(
+            $'poolA/ds@offsite-1\t1001\t1'
+            $'poolB/poolA/ds@offsite-1\t1001\t1'
+        )
+        declare -A HOLDS_MAP=(
+            ['poolA/ds@offsite-1']='offsite-poolB'
+            ['poolB/poolA/ds@offsite-1']='offsite-poolA'
+        )
+        $_MOCK_ZFS_FUNCS
+        rc=0
+        offsite_hold_preflight 'poolA/ds@offsite-1' 'offsite-poolB' || rc=\$?
+        echo \"PF_RC=\$rc\"
+    "
+    if [[ "$_ah_out" == *"PF_RC=6"* \
+        && "$_ah_out" == *"locked by nightly-offsite (pid 4321, since 2026-12-13T01:00Z)"* ]]; then
+        test_pass
+    else
+        test_fail "Expected holder attribution in WARN. out=$_ah_out"
+    fi
+}
+
+test_strict_mode_caller_and_glob_hold_tag() {
+    test_start "strict mode (set -euo pipefail) tolerates 1-col holds output and glob tags"
+    MOCK_CHECKAGAINST=$'poolA poolB/poolA offsite\npoolB/poolA poolA offsite' \
+    _run_ah "
+        set -euo pipefail
+        ONLINE_POOLS='poolA poolB'
+        SNAP_ROWS=(
+            $'poolA/ds@offsite-1\t1001\t2'
+            $'poolB/poolA/ds@offsite-1\t1001\t1'
+        )
+        declare -A HOLDS_MAP=(
+            ['poolA/ds@offsite-1']='offsite-poolB keep-*'
+            ['poolB/poolA/ds@offsite-1']='offsite-poolA'
+        )
+        $_MOCK_ZFS_FUNCS
+        _orig_zfs=\$(declare -f zfs)
+        eval \"\${_orig_zfs/zfs ()/_base_zfs ()}\"
+        zfs() {
+            if [[ \"\$1\" == 'holds' ]]; then
+                echo 'malformed-single-column'
+                _base_zfs \"\$@\"
+                return 0
+            fi
+            _base_zfs \"\$@\"
+        }
+        audit_offsite_holds
+        echo \"AUDIT_RC=\$?\"
+        offsite_hold_preflight 'poolA/ds@offsite-1' 'offsite-poolB'
+        offsite_hold_release_counterparts
+        echo \"REL_RC=\$?\"
+    "
+    if [[ "$_ah_rc" -eq 0 && "$_ah_out" == *"AUDIT_RC=0"* && "$_ah_out" == *"REL_RC=0"* ]]; then
+        test_pass
+    else
+        test_fail "Strict mode / glob tag failed. rc=$_ah_rc out=$_ah_out"
+    fi
+}
+
+test_audit_unknown_option_returns_8() {
+    test_start "audit_offsite_holds rejects unknown options with exit code 8"
+    _run_ah 'audit_offsite_holds --no-such-flag'
+    if [[ "$_ah_rc" -eq 8 && "$_ah_out" == *"Unknown option: --no-such-flag"* ]]; then
+        test_pass
+    else
+        test_fail "Expected rc=8 for unknown option. rc=$_ah_rc out=$_ah_out"
+    fi
+}
+
+test_release_counterparts_failure_warns_and_unlocks() {
+    test_start "failed counterpart release returns 1, WARNs with zfsauditholds, and unlocks"
+    MOCK_CHECKAGAINST=$'poolA poolB/poolA offsite' \
+    _run_ah "
+        ONLINE_POOLS='poolA poolB'
+        SNAP_ROWS=(
+            $'poolA/ds@offsite-1\t1001\t1'
+            $'poolB/poolA/ds@offsite-1\t1001\t1'
+        )
+        declare -A HOLDS_MAP=(
+            ['poolA/ds@offsite-1']='offsite-poolB'
+            ['poolB/poolA/ds@offsite-1']='offsite-poolA'
+        )
+        FAIL_RELEASE_SNAP='poolB/poolA/ds@offsite-1'
+        $_MOCK_ZFS_FUNCS
+        offsite_hold_preflight 'poolA/ds@offsite-1' 'offsite-poolB'
+        rc=0
+        offsite_hold_release_counterparts || rc=\$?
+        echo \"REL_RC=\$rc\"
+    "
+    if [[ "$_ah_out" == *"REL_RC=1"* \
+        && "$_ah_out" == *"Failed to release counterpart hold"* \
+        && "$_ah_out" == *"zfsauditholds"* \
+        && "$_ah_events" == *"UNLOCK:lock:poolB/poolA/ds"* ]]; then
+        test_pass
+    else
+        test_fail "Expected rc=1 WARN + unlock. out=$_ah_out events=$_ah_events"
+    fi
+}
+
+test_audit_fix_failure_reports_failed_and_unlocks() {
+    test_start "audit --fix --yes reports failures, returns 1, and releases repair locks"
+    MOCK_CHECKAGAINST=$'poolA poolB/poolA offsite\npoolB/poolA poolA offsite' \
+    _run_ah "
+        ONLINE_POOLS='poolA poolB'
+        SNAP_ROWS=(
+            $'poolA/ds@offsite-1\t1001\t0'
+            $'poolB/poolA/ds@offsite-1\t1001\t1'
+            $'poolB/poolA/gone@offsite-1\t1002\t1'
+        )
+        declare -A HOLDS_MAP=(
+            ['poolA/ds@offsite-1']=''
+            ['poolB/poolA/ds@offsite-1']='offsite-poolA'
+            ['poolB/poolA/gone@offsite-1']='offsite-poolA'
+        )
+        FAIL_HOLD_SNAP='poolA/ds@offsite-1'
+        FAIL_RELEASE_SNAP='poolB/poolA/gone@offsite-1'
+        $_MOCK_ZFS_FUNCS
+        audit_offsite_holds --fix --yes
+    "
+    if [[ "$_ah_rc" -eq 1 \
+        && "$_ah_out" == *"0 applied, 0 released, 2 failed"* \
+        && "$_ah_events" == *"UNLOCK:lock:poolA/ds"* \
+        && "$_ah_events" == *"UNLOCK:lock:poolB/poolA/gone"* ]]; then
+        test_pass
+    else
+        test_fail "Expected rc=1 with 2 failed and locks unlocked. rc=$_ah_rc out=$_ah_out"
+    fi
+}
+
+test_counterpart_literal_and_reverse
+test_counterpart_offsite_placeholder_both_directions
+test_preflight_online_releases_counterpart_hold
+test_preflight_offline_refused_by_default
+test_preflight_offline_override_allows
+test_preflight_mixed_online_and_offline_touches_nothing
+test_preflight_checkagainst_verified_allows_offline_and_cleans_online
+test_preflight_locked_counterpart_refused
+test_preflight_locked_counterpart_names_conflict_holder
+test_cleanup_locks_preserves_counterpart_holds
+test_strict_mode_caller_and_glob_hold_tag
+test_release_counterparts_failure_warns_and_unlocks
+test_audit_clean_state
+test_audit_detects_missing_and_stale_holds
+test_audit_fix_yes_repairs_and_becomes_clean
+test_audit_fix_dry_run_makes_no_changes
+test_audit_fix_interactive_decline_and_confirm
+test_audit_unconfigured_online_pool_guid_proof
+test_audit_pool_scope_filter
+test_audit_unknown_option_returns_8
+test_audit_fix_failure_reports_failed_and_unlocks
+
+test_summary
+teardown_test_env

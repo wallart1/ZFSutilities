@@ -117,9 +117,16 @@ function checkagainst {
     }
     # Log an absent counterpart dataset (its pool is online but the dataset
     # does not exist) once per run at INFO, then at VERB - keyed on the
-    # caller's $PPID like the no-eligible-entry table-dump marker.
+    # caller's $PPID like the no-eligible-entry table-dump marker. A row
+    # flagged expect_absent (a derived manifest-store row: the counterpart
+    # is never expected to exist) logs at VERB only - that absence is by
+    # design, not an event.
     _ca_log_absent() {
-        local _ds="$1"
+        local _ds="$1" _expect="${2:-}"
+        if [[ -n "$_expect" ]]; then
+            log_verb "Counterpart dataset $_ds absent - no chain through this fss row."
+            return
+        fi
         if _ca_first_time caabsentprinted "$_ds"; then
             log_msg "INFO: Counterpart dataset $_ds absent - no chain through this fss row."
         else
@@ -140,8 +147,16 @@ function checkagainst {
     # Log the rc-4 all-counterparts-absent INFO once per dataset per run,
     # then at VERB - same $PPID-keyed marker pattern, so a bulk cleanup of
     # one uncovered dataset's snapshots does not repeat it per snapshot.
+    # When every absent counterpart was absent by design (expect_absent
+    # store rows), the verdict is expected rather than an event and logs at
+    # VERB only.
     _ca_log_all_absent() {
-        local _snap="$1" _counterparts="$2" _ds="${1%%@*}"
+        local _snap="$1" _counterparts="$2" _expect="${3:-}" _ds="${1%%@*}"
+        if [[ -n "$_expect" ]]; then
+            log_verb "All matched counterparts absent for $_snap" \
+                "($_counterparts) - nothing to protect."
+            return
+        fi
         if _ca_first_time caallabsentprinted "$_ds"; then
             log_msg "INFO: All matched counterparts absent for $_snap" \
                 "($_counterparts) - nothing to protect."
@@ -162,6 +177,7 @@ function checkagainst {
         _entry_found \
         _entry_last_remaining \
         _entry_offline_pools \
+        _expect_absent_counterparts="" \
         _fs \
         _has_other \
         _hold_tag \
@@ -171,6 +187,7 @@ function checkagainst {
         _other_snap \
         _pool \
         _pool_online \
+        _row_expect_absent \
         _source_dataset \
         _source_pool \
         checkagainst \
@@ -308,6 +325,10 @@ function checkagainst {
         source_root=$(echo "$fullfs" | awk '{print $1}')
         dest_root=$(echo "$fullfs" | awk '{print $2}')
         label=$(echo "$fullfs" | awk '{print $3}')
+        # Optional 4th field "expect_absent" (printed by zfsconfig for
+        # derived manifest-store rows): the counterpart dataset is never
+        # expected to exist, so its absence logs at VERB, not INFO.
+        _row_expect_absent=$(echo "$fullfs" | awk '{print $4}')
 
         # Check if snapshot belongs to this source root (exact match or child dataset).
         if [[ $snaptocheck == $source_root@* ]] || [[ $snaptocheck == $source_root/* ]]; then
@@ -349,6 +370,7 @@ function checkagainst {
                 _entry_last_remaining=false
                 _entry_offline_pools=""
                 _entry_absent_counterparts=""
+                _entry_expect_absent_counterparts=""
 
                 for dest_root in "${_ca_dest_roots[@]}"; do
                     # Recompute counterpart with the expanded dest_root.
@@ -405,7 +427,18 @@ function checkagainst {
                         # Pool online, dataset missing: no incremental chain
                         # can exist through this counterpart. Record it as
                         # absent - the entry cannot block through this row.
-                        _ca_log_absent "$_candidate_dstocheck"
+                        # An expect_absent row records separately: its
+                        # absence is by design and never logs at INFO.
+                        _ca_log_absent "$_candidate_dstocheck" "$_row_expect_absent"
+                        if [[ -n "$_row_expect_absent" ]]; then
+                            if [[ -z "$_entry_expect_absent_counterparts" ]]; then
+                                _entry_expect_absent_counterparts="$_candidate_dstocheck"
+                            elif [[ "$_entry_expect_absent_counterparts" \
+                                != *"$_candidate_dstocheck"* ]]; then
+                                _entry_expect_absent_counterparts+=", $_candidate_dstocheck"
+                            fi
+                            continue
+                        fi
                         if [[ -z "$_entry_absent_counterparts" ]]; then
                             _entry_absent_counterparts="$_candidate_dstocheck"
                         elif [[ "$_entry_absent_counterparts" != *"$_candidate_dstocheck"* ]]; then
@@ -470,11 +503,22 @@ function checkagainst {
                         offline_pools="$offline_pools, $_entry_offline_pools"
                     fi
                     continue
-                elif [[ -n "$_entry_absent_counterparts" ]]; then
-                    if [[ -z "$_absent_counterparts" ]]; then
-                        _absent_counterparts="$_entry_absent_counterparts"
-                    elif [[ "$_absent_counterparts" != *"$_entry_absent_counterparts"* ]]; then
-                        _absent_counterparts="$_absent_counterparts, $_entry_absent_counterparts"
+                elif [[ -n "$_entry_absent_counterparts" \
+                    || -n "$_entry_expect_absent_counterparts" ]]; then
+                    if [[ -n "$_entry_absent_counterparts" ]]; then
+                        if [[ -z "$_absent_counterparts" ]]; then
+                            _absent_counterparts="$_entry_absent_counterparts"
+                        elif [[ "$_absent_counterparts" != *"$_entry_absent_counterparts"* ]]; then
+                            _absent_counterparts+=", $_entry_absent_counterparts"
+                        fi
+                    fi
+                    if [[ -n "$_entry_expect_absent_counterparts" ]]; then
+                        if [[ -z "$_expect_absent_counterparts" ]]; then
+                            _expect_absent_counterparts="$_entry_expect_absent_counterparts"
+                        elif [[ "$_expect_absent_counterparts" \
+                            != *"$_entry_expect_absent_counterparts"* ]]; then
+                            _expect_absent_counterparts+=", $_entry_expect_absent_counterparts"
+                        fi
                     fi
                     continue
                 fi
@@ -507,11 +551,17 @@ function checkagainst {
             _ca_unlock
             return 6
         fi
-        if [[ $matched_fss_entry = true && -n "$_absent_counterparts" ]]; then
+        if [[ $matched_fss_entry = true \
+            && ( -n "$_absent_counterparts" || -n "$_expect_absent_counterparts" ) ]]; then
             # Every matched row's counterpart dataset is absent (missing on
             # an online pool): no incremental chain exists through any of
-            # them, so nothing protects this snapshot.
-            _ca_log_all_absent "$snaptocheck" "$_absent_counterparts"
+            # them, so nothing protects this snapshot. When every absence is
+            # by design (expect_absent rows), the verdict logs at VERB.
+            if [[ -n "$_absent_counterparts" ]]; then
+                _ca_log_all_absent "$snaptocheck" "$_absent_counterparts"
+            else
+                _ca_log_all_absent "$snaptocheck" "$_expect_absent_counterparts" Y
+            fi
             _ca_unlock
             return 4
         fi

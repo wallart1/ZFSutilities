@@ -249,6 +249,42 @@ test_get_checkagainst_backward_compatible_flat_list() {
     assert_equals "tank/a backup/a offsite" "$result"
 }
 
+test_get_checkagainst_emits_expect_absent() {
+    test_start "expect_absent emits as 4th field and survives user shadowing"
+    write_config '{
+  "checkagainst": {
+    "backup_derived_active": true,
+    "offsite_derived_active": true,
+    "backup_derived": [
+      {"source_root": "tank/a", "dest_root": "backup/a", "label": "dailybackup"},
+      {
+        "source_root": "backup/tank/zfsutilities-manifests",
+        "dest_root": "tank/zfsutilities-manifests",
+        "label": "dailybackup",
+        "expect_absent": true
+      }
+    ],
+    "offsite_derived": [],
+    "user_entries": [
+      {
+        "source_root": "backup/tank/zfsutilities-manifests",
+        "dest_root": "tank/zfsutilities-manifests",
+        "label": "dailybackup",
+        "comment": ""
+      }
+    ]
+  }
+}'
+    local result
+    result=$(zfsconfig_get_checkagainst)
+    assert_contains "$result" \
+        "backup/tank/zfsutilities-manifests tank/zfsutilities-manifests dailybackup expect_absent"
+    assert_contains "$result" "tank/a backup/a dailybackup"
+    if grep -q "tank/a backup/a dailybackup expect_absent" <<< "$result"; then
+        test_fail "Normal row unexpectedly carried expect_absent: $result"
+    fi
+}
+
 # ------------------------------------------------------------------------------
 # zfsconfig_get_retention
 # ------------------------------------------------------------------------------
@@ -407,6 +443,7 @@ test_get_checkagainst_defaults_counterpart_to_dash
 test_get_checkagainst_merges_nested_sections
 test_get_checkagainst_active_flags_disable_sections
 test_get_checkagainst_backward_compatible_flat_list
+test_get_checkagainst_emits_expect_absent
 test_get_retention_pool_entry
 test_get_retention_falls_back_to_default
 test_get_retention_offsite_candidate_uses_offsite_policy

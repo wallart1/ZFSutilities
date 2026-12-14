@@ -66,6 +66,11 @@ _RETENTION_MASS_DELETE_TOOLTIPS = {
         "user-added holds are left in place and block deletion. "
         "Applies to both normal prune and ignore-retention prune."
     ),
+    "allow_offline_counterpart": (
+        "Y = override refusal in ignore-retention mode when deleting a snapshot "
+        "whose offsite-* hold counterpart pool is offline (normal prune relies "
+        "on Checkagainst receipts and allows deletion). Default N."
+    ),
 }
 
 # Human-readable bucket labels
@@ -466,6 +471,7 @@ def create_retention_page(app, ctx):
     danger_grid.set_margin_bottom(5)
     danger_frame.add(danger_grid)
 
+    yn_mass_delete = {"releaseholds", "allow_offline_counterpart"}
     row = 0
     for key in MASS_DELETE_VARIABLES:
         add_var_row(
@@ -474,24 +480,28 @@ def create_retention_page(app, ctx):
             key,
             variables,
             app._ret_mass_delete_widgets,
-            yn_vars={"releaseholds"},
+            yn_vars=yn_mass_delete,
             tooltip=_RETENTION_MASS_DELETE_TOOLTIPS.get(key),
         )
         row += 1
-    for key in ("snapshot_has", "releaseholds"):
+    for key in ("snapshot_has", "releaseholds", "allow_offline_counterpart"):
         add_var_row(
             danger_grid,
             row,
             key,
             variables,
             app._ret_mass_delete_widgets,
-            yn_vars={"releaseholds"},
+            yn_vars=yn_mass_delete,
             tooltip=_RETENTION_MASS_DELETE_TOOLTIPS.get(key),
         )
         row += 1
 
     # Connect change handlers so dirty detection updates live.
-    for key in list(MASS_DELETE_VARIABLES) + ["snapshot_has", "releaseholds"]:
+    for key in list(MASS_DELETE_VARIABLES) + [
+        "snapshot_has",
+        "releaseholds",
+        "allow_offline_counterpart",
+    ]:
         widget = app._ret_mass_delete_widgets[key]
         widget.connect("changed", lambda *_a: _update_ret_status(app))
 
@@ -665,11 +675,11 @@ def _store_to_buckets(app):
 def _sync_mass_delete_filter_sensitivity(app, ignore_active):
     """Grey out mass-delete filters that do not apply in the current mode.
 
-    The includes/excludes/startwith/endwith/snapshot_has filters are only
-    consulted when Ignore retention policies is checked, so they are
-    desensitized in normal prune mode to make that explicit. Values are
-    preserved across toggles; only editability changes. releaseholds applies
-    in both modes, so it stays sensitive.
+    The includes/excludes/startwith/endwith/snapshot_has filters and
+    allow_offline_counterpart are only consulted when Ignore retention
+    policies is checked, so they are desensitized in normal prune mode to
+    make that explicit. Values are preserved across toggles; only editability
+    changes. releaseholds applies in both modes, so it stays sensitive.
     """
     widgets = getattr(app, "_ret_mass_delete_widgets", None)
     if not isinstance(widgets, dict):
@@ -677,6 +687,8 @@ def _sync_mass_delete_filter_sensitivity(app, ignore_active):
     for key in list(MASS_DELETE_VARIABLES) + ["snapshot_has"]:
         widgets[key].set_sensitive(ignore_active)
     widgets["releaseholds"].set_sensitive(True)
+    if "allow_offline_counterpart" in widgets:
+        widgets["allow_offline_counterpart"].set_sensitive(ignore_active)
 
 
 def _mass_delete_is_dirty(app):
@@ -694,9 +706,16 @@ def _mass_delete_is_dirty(app):
     ignore_active = ignore_check.get_active() if ignore_check is not None else False
     if ignore_active != orig.get("ignore_retention_policies", False):
         return True
-    # releaseholds is configurable in both ignore and normal prune modes.
+    # releaseholds applies in both prune modes; allow_offline_counterpart is
+    # also persisted across mode toggles so changes are never silently dropped.
     release_val = "Y" if widgets["releaseholds"].get_active() == 0 else "N"
-    return release_val != orig.get("releaseholds", "N")
+    if release_val != orig.get("releaseholds", "N"):
+        return True
+    if "allow_offline_counterpart" in widgets:
+        allow_off = "Y" if widgets["allow_offline_counterpart"].get_active() == 0 else "N"
+        if allow_off != orig.get("allow_offline_counterpart", "N"):
+            return True
+    return False
 
 
 def _is_dirty(app):
@@ -900,6 +919,10 @@ def _on_ret_save(btn, app, ctx):
             mass_delete_data[key] = widgets[key].get_text().strip()
         mass_delete_data["snapshot_has"] = widgets["snapshot_has"].get_text().strip()
         mass_delete_data["releaseholds"] = "Y" if widgets["releaseholds"].get_active() == 0 else "N"
+        if "allow_offline_counterpart" in widgets:
+            mass_delete_data["allow_offline_counterpart"] = (
+                "Y" if widgets["allow_offline_counterpart"].get_active() == 0 else "N"
+            )
         ignore_check = getattr(app, "_ret_ignore_retention_check", None)
         mass_delete_data["ignore_retention_policies"] = (
             ignore_check.get_active() if ignore_check is not None else False
@@ -941,6 +964,10 @@ def _on_ret_revert(btn, app, ctx):
             widgets[key].set_text(orig.get(key, ""))
         widgets["snapshot_has"].set_text(orig.get("snapshot_has", ""))
         widgets["releaseholds"].set_active(0 if orig.get("releaseholds", "N") == "Y" else 1)
+        if "allow_offline_counterpart" in widgets:
+            widgets["allow_offline_counterpart"].set_active(
+                0 if orig.get("allow_offline_counterpart", "N") == "Y" else 1
+            )
         ignore_check = getattr(app, "_ret_ignore_retention_check", None)
         if ignore_check is not None:
             ignore_check.set_active(orig.get("ignore_retention_policies", False))

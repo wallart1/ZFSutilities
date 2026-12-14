@@ -97,3 +97,39 @@
 
 - Where: `tests/integrated/journeys/j22-function-survey.journey`, Stage I `while IFS=$'\t' read -r id kind _name _page profile`. Observed 2026-12-13 in `run-20261213-154233-j22-function-survey`: CLI rows in `survey-items.tsv` carry an empty `page` column (`id\tcli\tname\t\tprofile`), and bash treats tab as IFS whitespace and collapses consecutive tabs, shifting `profile` into `_page` and leaving `profile` empty for every CLI item.
 - Fix direction: parse `survey-items.tsv` lines without IFS whitespace collapsing (for example, `awk` or a non-whitespace delimiter / sentinel `-` for empty `page` in `sample.py`) and add a regression test in `tests/test-itf-survey-journey` proving CLI items receive their archived profile.
+
+---
+
+## bin/zfs-migrate-dataset: the file-copy path releases its temporary source mounts silently
+
+- Where: `bin/zfs-migrate-dataset` — `migrate_dataset_release_source_mount` and the EXIT-trap it arms (`zfs unmount ... 2>/dev/null || true`), plus the same silent form at the other file-copy release sites in the script.
+- Cause: the Migrate file-copy path mounts an unmounted source dataset to read its snapshot through `.zfs/snapshot/<snap>`, then unmounts it afterwards — but a refused unmount (for example a busy mountpoint) is swallowed with no message, so the source stays mounted with nothing telling the operator why. Discovered 2026-12-13 while tracing reported leftover temporary mounts after backups (that report turned out to be stale node state, not this code).
+- Why it matters: the same cleanup-contract violation fixed for the property-manifest stores in `lib/property-manifest-lib.sh` (`propmanifest_finish` now WARNs with the error text and names the lock holder). A silent leak here would present exactly the same way — a mount left behind with no log line.
+- Fix direction: mirror the manifest store's close — capture the unmount error, treat `not currently mounted` as success, WARN `Left ... mounted — unmount failed (...)` otherwise (the wording family of `lib/iscsi-lib.sh` `_state_ds_unmount`). Not fixed with the manifest change: this is the Migrate flow, outside that task's change set.
+
+---
+
+## checkagainst print-once markers: a recycled PPID can silence a later run's INFO line
+
+- Where: `bin/zfscheckagainst` — the `_ca_marker` print-once family (`/tmp/caabsentprinted.$PPID`, `/tmp/caallabsentprinted.$PPID`, `/tmp/canoentryprinted.$PPID`), swept by the `zfsdelsnap`/`zfsretain` exit traps. Discovered 2026-12-13 while investigating the absent-counterpart INFO lines.
+- Cause: the markers are keyed on the caller's `$PPID` and swept when the caller exits, but a sweep can miss (interrupted run, a path that does not fire the trap). When the kernel later recycles that PID as another run's parent, the new run inherits the stale marker keys, and a message that should print at INFO prints at VERB instead. Observed on stewie: the 2026-12-13 06:00 profile run logged the absent-counterpart pair for `fivebays/NVME1/zfsutilities-manifests` but not for `fivebays/threeamigos/zfsutilities-manifests` in the same run, with both counterparts equally absent.
+- Impact: cosmetic. Verdicts and deletions are unaffected; only a log line's level is demoted. (With `expect_absent` shipped, the store rows log at VERB by design, which shrinks the surface further.)
+- Fix direction: make the marker key unique per run (for example `$PPID` plus the runner's start time or a run-id file descriptor) instead of the bare PID, so a recycled PID cannot inherit another run's keys.
+
+---
+
+## test_proxmox_enroll: five offer-dialog tests fail when invoked outside the harness as non-root (real lock write refused)
+
+- Where: `tests/python/test_proxmox_enroll.py` — the five `TestOfferDialog` tests that drive `offer_proxmox_enrollment` through to the runner step (`test_yes_enrolls_with_entry_storage_id`, `test_yes_uses_derived_storage_id_by_default`, `test_two_node_uses_iscsi_prefixed_id`, `test_invalid_entry_falls_back_to_derived_id`, `test_enrollment_failure_logs_warn_and_calls_on_done`). Discovered 2026-12-13 during the Disks-page button-gating work; the failures are untouched by that change.
+- Cause: the tests reach `zlm.acquire("newpool", "w", …)`, which writes a real lock file under `/run/lock/zfsutilities/.locks/`. That directory is root-owned, so a non-root run makes the acquire raise `RuntimeError: … Permission denied`, the offer returns False, and `assertTrue(result)` fails. Verified on the dev host with the HEAD versions of `python/proxmox_enroll.py` and `python/disks_page.py`: the same five tests fail identically, so the issue predates the button-gating change and is environmental, not a code regression.
+- Scope (corrected after the 2026-12-13 full run): the project's own runner is GREEN — the pytest conftest (`tests/python/conftest.py`, lock-dir isolation) redirects `ZFSLOCK_DIR`/`ZFSUTILITIES_LOCK_DIR` to a per-process temporary directory before these tests run. The failures appear only when the suite is invoked directly (`python3 -m unittest test_proxmox_enroll`), which bypasses conftest. The full-suite gate of 2026-12-13 passed with 0 failures including these five.
+- Impact: narrow — a developer or agent running the suite outside the harness sees five failures unrelated to any code change. Noise that can invite a false bug hunt.
+- Fix direction: make the suite safe without conftest — patch `zlm` in these tests the way other suites stub their dependencies, or skip when the real lock root is not writable.
+
+---
+
+## pyright: four `reportOptionalMemberAccess` errors in GTK page modules
+
+- Where: `python/offsite_page.py:142` (`viewport.set_vscroll_policy`), `python/retention_page.py:214` (`viewport.set_vscroll_policy`), and `python/retention_actions.py:92,101` (`entry.set_activates_default` / `entry.get_text` after `combo.get_child()`). Discovered 2026-12-13 while running `pyright -p python/pyrightconfig.json` on modified Python files.
+- Cause: `Gtk.ScrolledWindow.get_child()` and `Gtk.ComboBoxText.get_child()` are typed as returning `Widget | None`, and the existing call sites check `hasattr(viewport, ...)` or use `entry` directly without a `is not None` narrowing check.
+- Fix direction: guard `viewport is not None` before calling `viewport.set_vscroll_policy(...)` and assert/narrow `entry is not None` in `on_retention_add_policy`.

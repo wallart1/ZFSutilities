@@ -21,6 +21,10 @@ from datasets_page import (
     update_ds_button_sensitivity,
     update_mounted_states,
 )
+from feature_config import (
+    fallback_offsite_hold_dataset,
+    resolve_offsite_hold_counterparts,
+)
 from gi.repository import GLib, Gtk
 from gui_helpers import (
     add_scrolled_text_view,
@@ -380,11 +384,111 @@ def _delete_datasets(app, datasets):
     runner.start(on_complete=_on_delete_complete)
 
 
+def _confirm_offline_counterpart_override(parent, offline_holds):
+    """Warn that offsite counterpart pool(s) are offline; Cancel is default.
+
+    Returns True only if the user explicitly chooses to override the refusal.
+    """
+    pools = sorted({pool for _snap, _tag, pool, _recip in offline_holds})
+    detail_lines = [
+        "The following snapshot(s) carry offsite-* holds whose counterpart pool is offline:",
+        *[f"  {snap} ({tag} -> pool '{pool}' offline)" for snap, tag, pool, _ in offline_holds],
+        "",
+        (
+            "Deleting while the counterpart is offline leaves a stale hold on the offline pool. "
+            "Deletion is refused by default."
+        ),
+        "",
+        (
+            "Bring the counterpart pool(s) online first, or override to delete anyway and run "
+            "Audit Holds (zfsauditholds) once the pool(s) return online."
+        ),
+    ]
+    dialog = Gtk.MessageDialog(
+        transient_for=parent,
+        modal=True,
+        message_type=Gtk.MessageType.WARNING,
+        buttons=Gtk.ButtonsType.NONE,
+        text=f"Offsite counterpart pool(s) offline: {', '.join(pools)}",
+    )
+    dialog.format_secondary_text("\n".join(detail_lines))
+    dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+    dialog.add_button("Delete Anyway (Override)", Gtk.ResponseType.YES)
+    dialog.set_default_response(Gtk.ResponseType.CANCEL)
+    response = run_dialog(dialog)
+    dialog.destroy()
+    return response == Gtk.ResponseType.YES
+
+
+def _plan_offsite_counterpart_releases(app, repo, snap_names, selected_holds):
+    """Classify offsite-* holds being released on snapshots slated for deletion.
+
+    Returns ``(offline_holds, online_counterparts)`` where:
+    - *offline_holds* is a list of ``(full_snap, tag, counterpart_pool, recip_tag)``
+      for holds whose counterpart pool is currently offline.
+    - *online_counterparts* is a dict mapping ``full_snap`` to a list of
+      ``(counterpart_snap, recip_tag)`` holds present on online counterparts.
+    """
+    snap_set = set(snap_names)
+    offsite_holds = []
+    for h in selected_holds:
+        full = f"{h['dataset']}@{h['snapshot']}"
+        tag = h["tag"]
+        if full not in snap_set or not tag.startswith("offsite-"):
+            continue
+        target_pool = tag[len("offsite-") :]
+        src_pool = h["dataset"].split("/", 1)[0]
+        if not target_pool or target_pool == src_pool:
+            continue
+        offsite_holds.append((full, h["dataset"], h["snapshot"], tag, target_pool, src_pool))
+
+    if not offsite_holds:
+        return [], {}
+
+    try:
+        online_pools = {row.name for row in repo.list_pools()}
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        online_pools = set()
+
+    config = getattr(getattr(app, "ctx", None), "config", None) or {}
+    offline_holds = []
+    online_counterparts = {}
+    seen_targets = set()
+
+    for full, src_dataset, snap_only, tag, target_pool, src_pool in offsite_holds:
+        recip_tag = f"offsite-{src_pool}"
+        if target_pool not in online_pools:
+            offline_holds.append((full, tag, target_pool, recip_tag))
+            continue
+
+        mapped = resolve_offsite_hold_counterparts(config, full, target_pool)
+        if not mapped:
+            mapped = [fallback_offsite_hold_dataset(src_dataset, target_pool)]
+
+        for ds in mapped:
+            csnap = f"{ds}@{snap_only}"
+            key = (full, csnap, recip_tag)
+            if key in seen_targets:
+                continue
+            try:
+                cholds = repo.list_holds(csnap)
+            except (subprocess.CalledProcessError, FileNotFoundError):
+                continue
+            if any(ch.tag == recip_tag for ch in cholds):
+                seen_targets.add(key)
+                online_counterparts.setdefault(full, []).append((csnap, recip_tag))
+
+    return offline_holds, online_counterparts
+
+
 def _delete_snapshots(app, snaps, selected_holds=None):
     """Delete selected snapshots, releasing any selected holds first.
 
     If *selected_holds* is provided and a selected snapshot still has holds
     that were not selected, the operation is aborted with a clear warning.
+    When an ``offsite-*`` hold is being released, any offline counterpart pool
+    refuses deletion unless explicitly overridden, and online counterpart
+    reciprocal holds are released once destruction succeeds.
     Hold-only selections should be handled by :func:`_release_holds`.
     """
     repo = _repo(app)
@@ -423,12 +527,37 @@ def _delete_snapshots(app, snaps, selected_holds=None):
         return
 
     snap_names = [f"{s['dataset']}@{s['name']}" for s in snaps]
+    offline_holds, online_counterparts = _plan_offsite_counterpart_releases(
+        app, repo, snap_names, selected_holds
+    )
+
+    if offline_holds:
+        pools_str = ", ".join(sorted({pool for _s, _t, pool, _r in offline_holds}))
+        if not _confirm_offline_counterpart_override(app, offline_holds):
+            log_msg(
+                f"WARN: Snapshot deletion refused — offsite counterpart pool(s) offline: "
+                f"{pools_str}. Bring the pool(s) online first or override to delete anyway."
+            )
+            return
+        log_msg(
+            f"WARN: Override accepted — deleting snapshot(s) while offsite counterpart pool(s) "
+            f"{pools_str} are offline. Run Audit Holds (zfsauditholds) once online."
+        )
+
+    all_counterpart_releases = [
+        (csnap, recip_tag) for pairs in online_counterparts.values() for csnap, recip_tag in pairs
+    ]
+
     lines = ["Snapshots to delete:"]
     lines.extend(f"  {name}" for name in snap_names)
     if selected_holds:
         lines.append("")
         lines.append("Holds to release:")
         lines.extend(f"  {h['tag']} on {h['dataset']}@{h['snapshot']}" for h in selected_holds)
+    if all_counterpart_releases:
+        lines.append("")
+        lines.append("Counterpart holds to release:")
+        lines.extend(f"  {tag} on {csnap}" for csnap, tag in all_counterpart_releases)
     display = "\n".join(lines)
     if not _confirm_yes_no(
         app,
@@ -438,7 +567,10 @@ def _delete_snapshots(app, snaps, selected_holds=None):
     ):
         return
 
-    parents = _unique_parent_datasets(snaps + selected_holds)
+    counterpart_parents = [
+        {"dataset": csnap.split("@", 1)[0]} for csnap, _tag in all_counterpart_releases
+    ]
+    parents = _unique_parent_datasets(snaps + selected_holds + counterpart_parents)
     try:
         with zlm.locks("w", parents):
             for h in selected_holds:
@@ -452,6 +584,14 @@ def _delete_snapshots(app, snaps, selected_holds=None):
             for full in snap_names:
                 if repo.destroy(full):
                     log_msg(f"INFO: Deleted: {full}")
+                    for csnap, recip_tag in online_counterparts.get(full, ()):
+                        if repo.release(recip_tag, csnap):
+                            log_msg(f"INFO: Released counterpart hold '{recip_tag}' on {csnap}")
+                        else:
+                            log_msg(
+                                f"WARN: Error releasing counterpart hold '{recip_tag}' on {csnap}; "
+                                "run Audit Holds (zfsauditholds) to reconcile"
+                            )
                 else:
                     log_msg(f"WARN: Error deleting {full}")
                     diagnose_dataset_busy(full, repo=repo)

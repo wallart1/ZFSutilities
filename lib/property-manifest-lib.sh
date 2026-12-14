@@ -393,14 +393,16 @@ function propmanifest_capture {
 # another job mounted as it found it, and uses it — so only the lock that
 # protects every read and write through the mount protects the unmount.
 # A lock that cannot be had leaves the mount and the library's record in
-# place (the EXIT trap asks again); "nowait" is that trap's own form: a
-# dying process asks for the lock once and never waits for it. With no
-# lock manager loaded nothing uses the store through this discipline, and
-# the unmount is direct.
+# place (the EXIT trap asks again) and WARNs — a mount left behind with no
+# message reads as a cleanup bug; "nowait" is that trap's own form: a
+# dying process asks for the lock once and never waits for it. An unmount
+# that fails WARNs the same way; "not currently mounted" is the goal state
+# already reached. With no lock manager loaded nothing uses the store
+# through this discipline, and the unmount is direct.
 # Usage: propmanifest_finish [nowait]
 # shellcheck disable=SC2120  # the EXIT trap passes "nowait" through append_exit_trap
 function propmanifest_finish {
-    local mds="$_propmanifest_mounted" lock_id=""
+    local mds="$_propmanifest_mounted" lock_id="" uerr="" uerr_file=""
     [[ -n "$mds" ]] || return 0
     if declare -f zfslock_wait_or_resolve >/dev/null 2>&1 \
             && declare -f zfslock_release >/dev/null 2>&1; then
@@ -412,10 +414,30 @@ function propmanifest_finish {
             zfslock_wait_or_resolve "$mds" "w" \
                 "property manifest store unmount" || lock_rc=$?
         fi
-        [[ $lock_rc -eq 0 ]] || return 0
+        if [[ $lock_rc -ne 0 ]]; then
+            if declare -f zfslock_conflict_holder >/dev/null 2>&1; then
+                log_msg "WARN: Left ${mds} mounted — could not lock it to" \
+                    "unmount (locked by $(zfslock_conflict_holder))"
+            else
+                log_msg "WARN: Left ${mds} mounted — could not lock it to unmount"
+            fi
+            return 0
+        fi
         lock_id="$zfslock_id"
     fi
-    zfs unmount "$mds" 2>/dev/null || true
+    # stderr goes to a file, not a command substitution: the unmount must
+    # run in this shell — a stateful test double of zfs could not record
+    # its effects from inside one — and the error text is still captured.
+    uerr_file=$(mktemp "${TMPDIR:-/tmp}/propmanifest_unmount_err.XXXXXX")
+    if ! zfs unmount "$mds" 2>"$uerr_file"; then
+        uerr=$(<"$uerr_file")
+        if [[ "$uerr" != *"not currently mounted"* ]]; then
+            log_msg "WARN: Left ${mds} mounted — unmount failed (${uerr%%$'\n'*})"
+        fi
+    else
+        log_verb "Unmounted ${mds} (temporary mount from this run)"
+    fi
+    rm -f -- "$uerr_file"
     _propmanifest_mounted=""
     [[ -n "$lock_id" ]] && zfslock_release "$lock_id"
     return 0

@@ -118,21 +118,21 @@ class TestDisksGrowthButtons(unittest.TestCase):
             "Add Data Vdev…",
             "list-add",
             "_disks_add_vdev_btn",
-            "Add a data vdev built from the selected disks to an existing pool.",
+            "Add a data vdev of new disks to the selected pool.",
             "on_disks_add_vdev",
         ),
         (
             "Expand Vdev…",
             "drive-multidisk",
             "_disks_attach_btn",
-            "Attach the selected disk to an existing single-disk or mirror vdev to expand it.",
+            "Attach a new disk to a vdev of the selected pool to expand it.",
             "on_disks_attach_device",
         ),
         (
             "Replace…",
             "edit-find-replace",
             "_disks_replace_btn",
-            "Replace a disk in an existing vdev with the selected disk.",
+            "Replace a member of the selected pool with a new disk.",
             "on_disks_replace_device",
         ),
         (
@@ -146,7 +146,7 @@ class TestDisksGrowthButtons(unittest.TestCase):
             "Add Infra Vdev…",
             "drive-harddisk",
             "_disks_add_infra_vdev_btn",
-            "Add a cache/log/special/spare vdev built from the selected disks.",
+            "Add a cache/log/special/spare vdev to the selected pool.",
             "on_disks_add_infra_vdev",
         ),
         (
@@ -823,3 +823,20 @@ class TestDirtyPredicates(unittest.TestCase):
     def test_pools_predicate_follows_pools_dirty(self):
         self.assertTrue(action_dispatch._pools_dirty_predicate(SimpleNamespace(pools_dirty=True)))
         self.assertFalse(action_dispatch._pools_dirty_predicate(SimpleNamespace(pools_dirty=False)))
+
+
+class TestOffsiteAuditHoldsAction(unittest.TestCase):
+    """Offsite page exposes and wires the Audit Holds button."""
+
+    def test_audit_holds_button_present_and_wired(self):
+        labels = [row[0] for row in action_dispatch.PAGE_SPECS["offsite"]["buttons"]]
+        self.assertIn("Audit Holds", labels)
+        handler = action_dispatch.ACTION_HANDLERS["offsite"]["Audit Holds"]
+        app = MagicMock()
+        app._dry_run_active = True
+        app.offsite_runner.running = False
+        app.ctx = SimpleNamespace(parent_dir="/bin", config={})
+        handler(app)
+        app.offsite_runner.set_steps.assert_called_once()
+        steps = app.offsite_runner.set_steps.call_args[0][0]
+        self.assertIn("audit_offsite_holds --dry-run", steps[0].command[2])

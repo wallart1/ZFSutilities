@@ -9,7 +9,8 @@
 # Functions:
 #   zfsconfig_get_pools              # Print one pool name per line
 #   zfsconfig_get_offsite_candidates # Print offsite-candidate pool names, one per line
-#   zfsconfig_get_checkagainst       # Print entries: "<dataset> <quals> <counterpart> <label>"
+#   zfsconfig_get_checkagainst       # Print entries: "<source_root> <dest_root> <label>
+#                                    # [expect_absent]"
 #   zfsconfig_get_retention <pool>   # Emit bash-sourceable bktname[]/bktretain[]/minage[]
 #                                    # for <pool>. Resolution order: the pool's own entry,
 #                                    # then the special '<offsite>' entry when <pool> is an
@@ -168,7 +169,12 @@ for e in feature_config.merge_checkagainst_entries(cfg):
     label = str(e.get("label", "")).strip()
     if not source_root or not dest_root or not label:
         continue
-    print(source_root, dest_root, label)
+    # Optional 4th field: the counterpart is never expected to exist (a
+    # derived manifest-store row), so checkagainst logs its absence at VERB.
+    if e.get("expect_absent"):
+        print(source_root, dest_root, label, "expect_absent")
+    else:
+        print(source_root, dest_root, label)
 PYEOF
         )
         export _ZFSCONFIG_CA_CACHE

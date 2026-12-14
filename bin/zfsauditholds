@@ -1,0 +1,972 @@
+#!/usr/bin/bash
+#
+# zfsauditholds — Audit and synchronize offsite-* ZFS snapshot holds.
+#
+# This file is both a standalone command and a sourceable helper module.
+#
+# Standalone usage:
+#   zfsauditholds [--fix] [--yes] [--dry-run] [-h|--help] [pool ...]
+#
+# Global variables read:
+#   $dryrun                              'Y' reports without changes (default 'N').
+#   $autoproceed                         'Y' skips confirmation prompt (default 'N').
+#   $allow_offline_counterpart           'Y' overrides offline-counterpart refusal
+#                                        when checkagainst was bypassed (default 'N').
+#   $offsite_hold_checkagainst_verified  'Y' when zfscheckagainst already verified
+#                                        another common snapshot (default 'N').
+#
+# When sourced, it provides:
+#   offsite_hold_counterparts <snap> <counterpart_pool>
+#   offsite_hold_reset
+#   offsite_hold_preflight <snap> <tags...>
+#   offsite_hold_preflight_append <snap> <tags...>
+#   offsite_hold_release_counterparts
+#   offsite_hold_cleanup_locks
+#   audit_offsite_holds [--fix] [--yes] [--dry-run] [pool ...]
+#
+# Exit codes (standalone / audit_offsite_holds):
+#   0  All audited offsite-* holds are consistent (or all findings repaired).
+#   1  Missing or stale holds were found (audit-only), or repair had failures
+#      / was declined.
+#   8  Fatal usage or runtime error.
+
+_local_bashinit=$(dirname "$(realpath "${BASH_SOURCE[0]}")")/bashinit
+if [[ -f "$_local_bashinit" ]]; then
+    source "$_local_bashinit"
+else
+    source ~/bashinit
+fi
+bashinit
+unset _local_bashinit
+
+# Pending post-destroy counterpart hold releases populated by
+# offsite_hold_preflight / offsite_hold_preflight_append.
+# Declared with -g so sourcing from inside a function (source_helper) works.
+declare -ga _offsite_hold_pending_snaps=()
+declare -ga _offsite_hold_pending_tags=()
+declare -ga _offsite_hold_pending_locks=()
+declare -gA _offsite_hold_locked_datasets=()
+
+# ---------------------------------------------------------------------------
+# Internal helpers
+# ---------------------------------------------------------------------------
+
+# Compute counterpart dataset path from dest_root, source_dataset, source_root.
+# Matches _compute_checkagainst_counterpart in bin/zfscheckagainst.
+_offsite_hold_compute_counterpart() {
+    local _dst="$1" _src="$2" _root="$3"
+    if [[ "$_src" == "$_root" ]]; then
+        printf '%s\n' "$_dst"
+    else
+        printf '%s/%s\n' "$_dst" "${_src#"${_root}/"}"
+    fi
+}
+
+# Print checkagainst rows (source_root dest_root label [expect_absent]),
+# loading from zfsconfig_get_checkagainst with fallback to legacy
+# zfscheckagainst.conf (matching bin/zfscheckagainst).
+_offsite_hold_load_checkagainst_rows() {
+    if ! declare -f zfsconfig_get_checkagainst >/dev/null 2>&1; then
+        if find_zfsutility_script zfsconfig >/dev/null 2>&1; then
+            source_helper zfsconfig
+        fi
+    fi
+
+    local _line _any=0
+    if declare -f zfsconfig_get_checkagainst >/dev/null 2>&1; then
+        while IFS= read -r _line; do
+            [[ -z "${_line//[[:space:]]/}" ]] && continue
+            printf '%s\n' "$_line"
+            _any=1
+        done < <(zfsconfig_get_checkagainst 2>/dev/null || true)
+    fi
+
+    if (( _any == 0 )); then
+        local _conf="${mydir:-}/../share/config/zfscheckagainst.conf"
+        if [[ -f "$_conf" ]]; then
+            while IFS= read -r _line; do
+                [[ "${_line//[[:space:]]/}" == '#'* ]] && continue
+                [[ -z "${_line//[[:space:]]/}" ]] && continue
+                local _fields
+                _fields=$(echo "$_line" | awk '{print NF}')
+                if [[ "$_fields" -eq 4 ]]; then
+                    local _dataset _quals _prepend _lbl _stripped
+                    _dataset=$(echo "$_line" | awk '{print $1}')
+                    _quals=$(echo "$_line" | awk '{print $2}')
+                    _prepend=$(echo "$_line" | awk '{print $3}')
+                    _lbl=$(echo "$_line" | awk '{print $4}')
+                    [[ "$_prepend" == '-' ]] && _prepend=''
+                    _stripped=$(echo "$_dataset" | cut -d'/' -f$((_quals + 1))-)
+                    if [[ -n "$_prepend" && -n "$_stripped" ]]; then
+                        _line="$_dataset ${_prepend}/${_stripped} $_lbl"
+                    elif [[ -n "$_prepend" ]]; then
+                        _line="$_dataset $_prepend $_lbl"
+                    else
+                        _line="$_dataset $_stripped $_lbl"
+                    fi
+                fi
+                printf '%s\n' "$_line"
+            done < "$_conf"
+        fi
+    fi
+}
+
+# Print offsite-candidate pool names, one per line (best effort).
+_offsite_hold_load_candidates() {
+    if ! declare -f zfsconfig_get_offsite_candidates >/dev/null 2>&1; then
+        if find_zfsutility_script zfsconfig >/dev/null 2>&1; then
+            source_helper zfsconfig
+        fi
+    fi
+    if declare -f zfsconfig_get_offsite_candidates >/dev/null 2>&1; then
+        zfsconfig_get_offsite_candidates 2>/dev/null || true
+    fi
+}
+
+# True when $1 looks like a numeric ZFS GUID.
+_offsite_hold_is_numeric_guid() {
+    [[ -n "${1:-}" && "$1" =~ ^[0-9]+$ && "$1" != "0" ]]
+}
+
+# Return 0 when snapshots $1 and $2 have compatible GUIDs (identical numeric
+# GUIDs, or GUIDs unavailable from the backend / mock). Return 1 on explicit
+# mismatch between two numeric GUIDs.
+_offsite_hold_guids_compatible() {
+    local _g1="$1" _g2="$2"
+    if _offsite_hold_is_numeric_guid "$_g1" && _offsite_hold_is_numeric_guid "$_g2"; then
+        [[ "$_g1" == "$_g2" ]]
+        return $?
+    fi
+    return 0
+}
+
+# Log lock holder details from $zfslock_conflict_info (non-blocking refusal).
+_offsite_hold_log_lock_busy() {
+    local _ds="$1" _holder="unknown holder"
+    if declare -f zfslock_conflict_holder >/dev/null 2>&1; then
+        _holder=$(zfslock_conflict_holder)
+    fi
+    log_msg "WARN: Cannot update counterpart hold on $_ds — locked by ${_holder}."
+}
+
+# Standard zfs-send-receive path fallback when no checkagainst row maps
+# <src_ds> to <target_pool>.
+_offsite_hold_fallback_dataset() {
+    local _src_ds="$1" _target_pool="$2"
+    local _src_pool="${_src_ds%%/*}"
+    if [[ "$_src_ds" == "${_src_pool}/${_target_pool}" \
+        || "$_src_ds" == "${_src_pool}/${_target_pool}/"* ]]; then
+        printf '%s\n' "${_src_ds#"${_src_pool}/"}"
+    else
+        printf '%s/%s\n' "$_target_pool" "$_src_ds"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Counterpart resolution (shared by deletion and audit)
+# ---------------------------------------------------------------------------
+
+# offsite_hold_counterparts <snapshot> <counterpart_pool>
+#   Print unique counterpart dataset path(s) on <counterpart_pool> derived
+#   from offsite checkagainst rows for <snapshot>. Literal rows and <offsite>
+#   expansions matching configured offsite-candidate pools take precedence;
+#   when no candidate pools are configured and no literal row matches,
+#   <offsite> falls back to the pool named by the snapshot/hold.
+offsite_hold_counterparts() {
+    local _snap="$1" _target_pool="$2"
+    local _src_ds="${_snap%%@*}"
+    local _src_pool="${_src_ds%%/*}"
+
+    [[ -n "$_src_ds" && -n "$_target_pool" && "$_target_pool" != "$_src_pool" ]] || return 0
+
+    local -A _cand_set=()
+    local _cp _has_cands=0
+    while IFS= read -r _cp; do
+        [[ -z "$_cp" ]] && continue
+        _cand_set["$_cp"]=1
+        _has_cands=1
+    done < <(_offsite_hold_load_candidates)
+
+    local -A _pri_seen=() _fb_seen=()
+    local -a _pri_out=() _fb_out=()
+    local _line _sr _dr _lbl _exp_sr _exp_dr _cand _sr_tok _dr_tok _sr_ok _dr_ok
+    while IFS= read -r _line; do
+        [[ -z "${_line//[[:space:]]/}" ]] && continue
+        read -r _sr _dr _lbl _ <<< "$_line"
+        [[ "$_lbl" == "offsite" ]] || continue
+
+        _sr_tok=0
+        if [[ "$_sr" == *'<offsite>'* ]]; then
+            _sr_tok=1
+            _exp_sr="${_sr//<offsite>/$_src_pool}"
+        else
+            _exp_sr="$_sr"
+        fi
+
+        if [[ "$_src_ds" != "$_exp_sr" && "$_src_ds" != "$_exp_sr/"* ]]; then
+            continue
+        fi
+
+        _dr_tok=0
+        if [[ "$_dr" == *'<offsite>'* ]]; then
+            _dr_tok=1
+            _exp_dr="${_dr//<offsite>/$_target_pool}"
+        else
+            _exp_dr="$_dr"
+        fi
+
+        [[ "${_exp_dr%%/*}" == "$_target_pool" ]] || continue
+
+        _cand=$(_offsite_hold_compute_counterpart "$_exp_dr" "$_src_ds" "$_exp_sr")
+        _sr_ok=1
+        if (( _sr_tok )) && [[ -z "${_cand_set[$_src_pool]+x}" ]]; then
+            _sr_ok=0
+        fi
+        _dr_ok=1
+        if (( _dr_tok )) && [[ -z "${_cand_set[$_target_pool]+x}" ]]; then
+            _dr_ok=0
+        fi
+
+        if (( _sr_ok && _dr_ok )); then
+            if [[ -z "${_pri_seen[$_cand]+x}" ]]; then
+                _pri_seen["$_cand"]=1
+                _pri_out+=("$_cand")
+            fi
+        elif (( ! _has_cands )); then
+            if [[ -z "${_fb_seen[$_cand]+x}" ]]; then
+                _fb_seen["$_cand"]=1
+                _fb_out+=("$_cand")
+            fi
+        fi
+    done < <(_offsite_hold_load_checkagainst_rows)
+
+    if [[ ${#_pri_out[@]} -gt 0 ]]; then
+        printf '%s\n' "${_pri_out[@]}"
+    elif [[ ${#_fb_out[@]} -gt 0 ]]; then
+        printf '%s\n' "${_fb_out[@]}"
+    fi
+}
+
+# Find counterpart snapshot(s) on online pool $2 for snapshot $1 carrying hold
+# tag $3 ("offsite-<src_pool>"). Prints matching full snapshot names, one per
+# line. Uses checkagainst rows first, then fallback path / GUID scan.
+_offsite_hold_find_counterpart_snaps_with_hold() {
+    local _snap="$1" _target_pool="$2" _recip_tag="$3"
+    local _src_ds="${_snap%%@*}"
+    local _snapname="${_snap#*@}"
+    local -a _mapped_ds=()
+    local -A _seen=()
+    local _ds _csnap _src_guid=""
+
+    mapfile -t _mapped_ds < <(offsite_hold_counterparts "$_snap" "$_target_pool")
+
+    if [[ ${#_mapped_ds[@]} -gt 0 ]]; then
+        for _ds in "${_mapped_ds[@]}"; do
+            [[ -z "$_ds" ]] && continue
+            _csnap="${_ds}@${_snapname}"
+            if zfs list -H -t snapshot -o name "$_csnap" >/dev/null 2>&1; then
+                if zfs holds -H "$_csnap" 2>/dev/null \
+                    | awk -v t="$_recip_tag" '$2 == t { found = 1 } END { exit !found }'; then
+                    if [[ -z "${_seen[$_csnap]+x}" ]]; then
+                        _seen["$_csnap"]=1
+                        printf '%s\n' "$_csnap"
+                    fi
+                fi
+            fi
+        done
+        return 0
+    fi
+
+    # Fallback when no checkagainst row maps this pair: try standard path
+    # transform first, then GUID scan across the online target pool.
+    local _fb_ds
+    _fb_ds=$(_offsite_hold_fallback_dataset "$_src_ds" "$_target_pool")
+    _csnap="${_fb_ds}@${_snapname}"
+    if zfs list -H -t snapshot -o name "$_csnap" >/dev/null 2>&1; then
+        if zfs holds -H "$_csnap" 2>/dev/null \
+            | awk -v t="$_recip_tag" '$2 == t { found = 1 } END { exit !found }'; then
+            printf '%s\n' "$_csnap"
+            return 0
+        fi
+    fi
+
+    _src_guid=$(zfs get -Hp -o value guid "$_snap" 2>/dev/null || true)
+    if _offsite_hold_is_numeric_guid "$_src_guid"; then
+        local _cand_name _cand_guid
+        while IFS=$'\t' read -r _cand_name _cand_guid; do
+            [[ -z "$_cand_name" ]] && continue
+            [[ "$_cand_guid" == "$_src_guid" ]] || continue
+            if zfs holds -H "$_cand_name" 2>/dev/null \
+                | awk -v t="$_recip_tag" '$2 == t { found = 1 } END { exit !found }'; then
+                if [[ -z "${_seen[$_cand_name]+x}" ]]; then
+                    _seen["$_cand_name"]=1
+                    printf '%s\n' "$_cand_name"
+                fi
+            fi
+        done < <(zfs list -Hrt snapshot -o name,guid "$_target_pool" 2>/dev/null || true)
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Deletion pre-flight & post-destroy counterpart hold cleanup
+# ---------------------------------------------------------------------------
+
+# Reset pending counterpart hold release state (does NOT release locks;
+# call offsite_hold_cleanup_locks if locks may be held).
+offsite_hold_reset() {
+    _offsite_hold_pending_snaps=()
+    _offsite_hold_pending_tags=()
+    _offsite_hold_pending_locks=()
+    _offsite_hold_locked_datasets=()
+}
+
+# Release any counterpart locks acquired during preflight without releasing
+# counterpart holds (used when deletion is aborted or zfs destroy fails).
+offsite_hold_cleanup_locks() {
+    local _lid
+    for _lid in "${_offsite_hold_pending_locks[@]}"; do
+        [[ -n "$_lid" ]] && zfslock_release "$_lid" 2>/dev/null || true
+    done
+    offsite_hold_reset
+}
+
+# offsite_hold_preflight_append <snapshot> <tag1> [<tag2> ...]
+#   Inspect offsite-* tags slated for release on <snapshot>:
+#   - When counterpart pool Q is offline:
+#       * If $offsite_hold_checkagainst_verified == 'Y' (zfscheckagainst ran
+#         and verified another common snapshot / receipt keeps the chain
+#         intact): allow deletion and log INFO that Q's reciprocal hold will
+#         be reconciled by zfsauditholds once Q returns online.
+#       * Otherwise (checkagainst was bypassed — e.g. nocheckagainst,
+#         delallsnaps, mass delete, rollback): refuse (rc=6) unless
+#         $allow_offline_counterpart == 'Y'.
+#   - For online counterparts, locate reciprocal offsite-<local_pool> holds
+#     and acquire non-blocking 'w' locks on their datasets; refuse (rc=6) if
+#     any counterpart dataset is locked.
+#   Appends verified targets/locks to the pending release queues.
+offsite_hold_preflight_append() {
+    local _snap="$1"
+    shift
+    local _src_ds="${_snap%%@*}"
+    local _src_pool="${_src_ds%%/*}"
+    local _recip_tag="offsite-${_src_pool}"
+    local _allow_offline="${allow_offline_counterpart:-N}"
+    local _ca_verified="${offsite_hold_checkagainst_verified:-N}"
+    local _tag _target_pool _csnap _cds
+    local -a _offline_pools=() _offline_tags=() _pf_online_pools=()
+    local -A _seen_pool=()
+
+    for _tag in "$@"; do
+        [[ "$_tag" == offsite-* ]] || continue
+        _target_pool="${_tag#offsite-}"
+        [[ -n "$_target_pool" && "$_target_pool" != "$_src_pool" ]] || continue
+        if [[ -n "${_seen_pool[$_target_pool]+x}" ]]; then
+            continue
+        fi
+        _seen_pool["$_target_pool"]=1
+
+        if zpool list -Ho name "$_target_pool" >/dev/null 2>&1; then
+            _pf_online_pools+=("$_target_pool")
+        else
+            _offline_pools+=("$_target_pool")
+            _offline_tags+=("$_tag")
+        fi
+    done
+
+    if [[ ${#_offline_pools[@]} -gt 0 ]]; then
+        if [[ "$_ca_verified" == "Y" ]]; then
+            log_msg "INFO: Counterpart pool(s) ${_offline_pools[*]} offline while deleting" \
+                "$_snap (checkagainst verified another common snapshot); reciprocal hold" \
+                "'${_recip_tag}' remains on ${_offline_pools[*]} until zfsauditholds runs" \
+                "after import."
+        elif [[ "$_allow_offline" != "Y" ]]; then
+            log_msg "WARN: Deletion of $_snap refused — counterpart pool(s)" \
+                "${_offline_pools[*]} for hold(s) ${_offline_tags[*]} are offline." \
+                "Bring the pool(s) online so reciprocal hold '${_recip_tag}' can be" \
+                "removed, or set allow_offline_counterpart='Y' to override."
+            return 6
+        else
+            log_msg "WARN: Override active (allow_offline_counterpart=Y): deleting $_snap" \
+                "while counterpart pool(s) ${_offline_pools[*]} are offline." \
+                "Reciprocal hold '${_recip_tag}' could not be removed; run zfsauditholds" \
+                "once the pool(s) return online."
+        fi
+    fi
+
+    if [[ ${#_pf_online_pools[@]} -eq 0 ]]; then
+        return 0
+    fi
+
+    if ! declare -f zfslock_acquire >/dev/null 2>&1; then
+        source_helper zfslockmanager
+    fi
+    zfslock_init
+
+    for _target_pool in "${_pf_online_pools[@]}"; do
+        while IFS= read -r _csnap; do
+            [[ -z "$_csnap" ]] && continue
+            _cds="${_csnap%%@*}"
+            if [[ -z "${_offsite_hold_locked_datasets[$_cds]+x}" ]]; then
+                if ! zfslock_acquire "$_cds" "w" "counterpart hold release for $_snap"; then
+                    _offsite_hold_log_lock_busy "$_cds"
+                    log_msg "WARN: Deletion of $_snap blocked — counterpart dataset" \
+                        "$_cds is locked."
+                    return 6
+                fi
+                _offsite_hold_pending_locks+=("${zfslock_id:-}")
+                _offsite_hold_locked_datasets["$_cds"]=1
+            fi
+            _offsite_hold_pending_snaps+=("$_csnap")
+            _offsite_hold_pending_tags+=("$_recip_tag")
+        done < <(
+            _offsite_hold_find_counterpart_snaps_with_hold "$_snap" "$_target_pool" "$_recip_tag"
+        )
+    done
+
+    return 0
+}
+
+# offsite_hold_preflight <snapshot> <tag1> [<tag2> ...]
+#   Single-snapshot preflight: resets pending queues, validates all offsite-*
+#   tags on <snapshot>, and cleans up acquired locks on refusal.
+offsite_hold_preflight() {
+    offsite_hold_reset
+    local _rc=0
+    offsite_hold_preflight_append "$@" || _rc=$?
+    if (( _rc != 0 )); then
+        offsite_hold_cleanup_locks
+        return "$_rc"
+    fi
+    return 0
+}
+
+# Release every queued reciprocal counterpart hold after local snapshot
+# destruction succeeds, then release all counterpart locks.
+offsite_hold_release_counterparts() {
+    local _idx _csnap _ctag _failures=0
+    for (( _idx = 0; _idx < ${#_offsite_hold_pending_snaps[@]}; _idx++ )); do
+        _csnap="${_offsite_hold_pending_snaps[$_idx]}"
+        _ctag="${_offsite_hold_pending_tags[$_idx]}"
+        if zfs release "$_ctag" "$_csnap" 2>/dev/null; then
+            log_msg "INFO: Released counterpart hold '$_ctag' on $_csnap."
+        else
+            log_msg "WARN: Failed to release counterpart hold '$_ctag' on $_csnap;" \
+                "run zfsauditholds to reconcile."
+            ((++_failures))
+        fi
+    done
+    offsite_hold_cleanup_locks
+    (( _failures == 0 ))
+}
+
+# ---------------------------------------------------------------------------
+# Audit & repair engine
+# ---------------------------------------------------------------------------
+
+_zfsauditholds_usage() {
+    cat <<'EOF'
+Usage: zfsauditholds [--fix] [--yes] [--dry-run] [-h|--help] [pool ...]
+
+Audit offsite-* ZFS snapshot holds across online pools to verify that:
+  1. Holds are present whenever both sides of an offsite relationship are
+     online and carry the same @offsite-* snapshot.
+  2. Holds are not present when the counterpart pool is online and truly
+     does not carry the counterpart snapshot.
+
+Holds whose counterpart pool is currently offline are never removed and are
+reported in the summary as skipped.
+
+Options:
+  --fix        Apply missing holds and release stale holds (prompts for
+               confirmation when interactive unless --yes is given).
+  -y, --yes    Skip the confirmation prompt with --fix.
+  --dry-run    Report findings without making changes (overrides --fix).
+  -h, --help   Show this help message.
+
+Exit codes:
+  0  Clean (or all findings repaired)
+  1  Missing or stale holds found (audit-only), declined, or repair failed
+  8  Fatal usage or runtime error
+EOF
+}
+
+# audit_offsite_holds [--fix] [--yes] [--dry-run] [pool ...]
+audit_offsite_holds() {
+    local _fix="N" _yes="N" _dryrun="${dryrun:-N}"
+    local -a _filter_pools=()
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --fix)
+                _fix="Y"
+                shift
+                ;;
+            -y|--yes)
+                _yes="Y"
+                shift
+                ;;
+            --dry-run)
+                _dryrun="Y"
+                shift
+                ;;
+            -h|--help)
+                _zfsauditholds_usage
+                return 0
+                ;;
+            -*)
+                log_msg "FATAL: Unknown option: $1"
+                _zfsauditholds_usage >&2
+                return 8
+                ;;
+            *)
+                _filter_pools+=("$1")
+                shift
+                ;;
+        esac
+    done
+
+    if [[ "$_dryrun" == "Y" ]]; then
+        _fix="N"
+    fi
+    if [[ "${autoproceed:-N}" == "Y" ]]; then
+        _yes="Y"
+    fi
+
+    if [[ "$_fix" == "Y" ]]; then
+        source_helper rootcheck
+        rootcheck
+    fi
+
+    # 1. Discover all online pools.
+    local -A _online_pools=()
+    local -a _all_online_list=()
+    local _p
+    while IFS= read -r _p; do
+        [[ -z "$_p" ]] && continue
+        _online_pools["$_p"]=1
+        _all_online_list+=("$_p")
+    done < <(zpool list -Ho name 2>/dev/null || true)
+
+    if [[ ${#_all_online_list[@]} -eq 0 ]]; then
+        log_msg "WARN: No online ZFS pools found."
+        return 0
+    fi
+
+    # Scope pools to audit (either requested pools or all online pools).
+    local -A _scope_pools=()
+    local -a _audit_pools=()
+    local -A _skipped_offline=()
+    if [[ ${#_filter_pools[@]} -gt 0 ]]; then
+        for _p in "${_filter_pools[@]}"; do
+            if [[ -n "${_online_pools[$_p]+x}" ]]; then
+                if [[ -z "${_scope_pools[$_p]+x}" ]]; then
+                    _scope_pools["$_p"]=1
+                    _audit_pools+=("$_p")
+                fi
+            else
+                log_msg "WARN: Requested pool '$_p' is offline or does not exist — skipping."
+                _skipped_offline["$_p"]=1
+            fi
+        done
+        if [[ ${#_audit_pools[@]} -eq 0 ]]; then
+            log_msg "WARN: None of the requested pools are online."
+            return 0
+        fi
+    else
+        for _p in "${_all_online_list[@]}"; do
+            _scope_pools["$_p"]=1
+            _audit_pools+=("$_p")
+        done
+    fi
+
+    # 2. Load checkagainst offsite rows and offsite candidate pools.
+    # Prime zfsconfig caches in the parent shell so subshells inside
+    # process substitutions do not re-invoke python3 per snapshot.
+    if ! declare -f zfsconfig_get_checkagainst >/dev/null 2>&1; then
+        if find_zfsutility_script zfsconfig >/dev/null 2>&1; then
+            source_helper zfsconfig
+        fi
+    fi
+    if declare -f zfsconfig_get_checkagainst >/dev/null 2>&1; then
+        zfsconfig_get_checkagainst >/dev/null 2>&1 || true
+    fi
+    if declare -f zfsconfig_get_offsite_candidates >/dev/null 2>&1; then
+        zfsconfig_get_offsite_candidates >/dev/null 2>&1 || true
+    fi
+
+    local -a _raw_offsite_rows=()
+    local _line _sr _dr _lbl
+    while IFS= read -r _line; do
+        [[ -z "${_line//[[:space:]]/}" ]] && continue
+        read -r _sr _dr _lbl _ <<< "$_line"
+        [[ "$_lbl" == "offsite" ]] || continue
+        _raw_offsite_rows+=("${_sr} ${_dr}")
+    done < <(_offsite_hold_load_checkagainst_rows)
+
+    local -a _candidate_pools=()
+    local -A _candidate_seen=()
+    while IFS= read -r _p; do
+        [[ -z "$_p" ]] && continue
+        if [[ -z "${_candidate_seen[$_p]+x}" ]]; then
+            _candidate_seen["$_p"]=1
+            _candidate_pools+=("$_p")
+        fi
+    done < <(_offsite_hold_load_candidates)
+
+    # Expand <offsite> placeholders in both source_root and dest_root.
+    local -a _exp_src_roots=() _exp_dst_roots=()
+    local -A _pair_seen=()
+    local _row _sp _dp _esr _edr
+    local -a _sr_list=() _dr_list=()
+    for _row in "${_raw_offsite_rows[@]}"; do
+        read -r _sr _dr <<< "$_row"
+        _sr_list=()
+        if [[ "$_sr" == *'<offsite>'* ]]; then
+            for _p in "${_candidate_pools[@]}"; do
+                _sr_list+=("${_sr//<offsite>/$_p}")
+            done
+        else
+            _sr_list=("$_sr")
+        fi
+
+        for _esr in "${_sr_list[@]}"; do
+            _sp="${_esr%%/*}"
+            _dr_list=()
+            if [[ "$_dr" == *'<offsite>'* ]]; then
+                for _p in "${_candidate_pools[@]}"; do
+                    _dr_list+=("${_dr//<offsite>/$_p}")
+                done
+            else
+                _dr_list=("$_dr")
+            fi
+
+            for _edr in "${_dr_list[@]}"; do
+                _dp="${_edr%%/*}"
+                [[ "$_sp" == "$_dp" ]] && continue
+                if [[ -z "${_pair_seen[${_esr}|${_edr}]+x}" ]]; then
+                    _pair_seen["${_esr}|${_edr}"]=1
+                    _exp_src_roots+=("$_esr")
+                    _exp_dst_roots+=("$_edr")
+                fi
+            done
+        done
+    done
+
+    # 3. Single-pass inventory of snapshots, GUIDs, and userrefs across ALL
+    #    online pools (needed for cross-pool counterpart verification).
+    local -A _snap_exists=()
+    local -A _snap_guid=()
+    local -A _snap_userrefs=()
+    local -A _pool_guids=()
+    local -a _all_snaps=()
+    local _sname _sguid _surefs _spool
+    for _p in "${_all_online_list[@]}"; do
+        while IFS=$' \t' read -r _sname _sguid _surefs; do
+            [[ -z "$_sname" ]] && continue
+            _snap_exists["$_sname"]=1
+            _snap_guid["$_sname"]="${_sguid:-}"
+            _snap_userrefs["$_sname"]="${_surefs:-}"
+            _all_snaps+=("$_sname")
+            if _offsite_hold_is_numeric_guid "${_sguid:-}"; then
+                _pool_guids["${_p}:${_sguid}"]="$_sname"
+            fi
+        done < <(zfs list -Hrt snapshot -o name,guid,userrefs "$_p" 2>/dev/null || true)
+    done
+
+    # Helper: read and cache holds for one snapshot (space-separated tags).
+    local -A _snap_holds_cache=()
+    _audit_get_holds() {
+        local _s="$1"
+        if [[ -z "${_snap_holds_cache[$_s]+x}" ]]; then
+            local _hline _htag _tags=""
+            while IFS= read -r _hline; do
+                [[ -z "$_hline" ]] && continue
+                _htag=$(echo "$_hline" | awk '{print $2}')
+                [[ -n "$_htag" ]] || continue
+                _tags="${_tags:+${_tags} }${_htag}"
+            done < <(zfs holds -H "$_s" 2>/dev/null || true)
+            _snap_holds_cache["$_s"]="$_tags"
+        fi
+    }
+
+    _audit_snap_has_hold() {
+        local _s="$1" _want="$2" _t
+        local -a _stags=()
+        _audit_get_holds "$_s"
+        IFS=' ' read -ra _stags <<< "${_snap_holds_cache[$_s]:-}"
+        for _t in "${_stags[@]}"; do
+            [[ "$_t" == "$_want" ]] && return 0
+        done
+        return 1
+    }
+
+    # Findings queues.
+    local -a _missing_snaps=() _missing_tags=() _missing_reasons=()
+    local -a _stale_snaps=() _stale_tags=() _stale_reasons=()
+    local -A _missing_seen=() _stale_seen=()
+    local _unconfigured_warnings=0
+
+    # 4. Check 1 — Missing holds: every directed offsite row whose source pool
+    #    is in scope and whose destination pool is online.
+    local _idx _src_ds _snapname _csnap _want_tag _sg _dg
+    for (( _idx = 0; _idx < ${#_exp_src_roots[@]}; _idx++ )); do
+        _esr="${_exp_src_roots[$_idx]}"
+        _edr="${_exp_dst_roots[$_idx]}"
+        _sp="${_esr%%/*}"
+        _dp="${_edr%%/*}"
+
+        # Track offline counterparts referenced by in-scope rows.
+        if [[ -n "${_scope_pools[$_sp]+x}" && -z "${_online_pools[$_dp]+x}" ]]; then
+            _skipped_offline["$_dp"]=1
+            continue
+        fi
+        # Only audit missing holds on in-scope online source pools whose
+        # destination pool is also online.
+        [[ -n "${_scope_pools[$_sp]+x}" && -n "${_online_pools[$_dp]+x}" ]] || continue
+
+        _want_tag="offsite-${_dp}"
+        for _sname in "${_all_snaps[@]}"; do
+            _src_ds="${_sname%%@*}"
+            _snapname="${_sname#*@}"
+            [[ "$_snapname" == offsite-* ]] || continue
+            [[ "$_src_ds" == "$_esr" || "$_src_ds" == "$_esr/"* ]] || continue
+
+            _csnap="$(_offsite_hold_compute_counterpart "$_edr" "$_src_ds" "$_esr")@${_snapname}"
+            [[ -n "${_snap_exists[$_csnap]+x}" ]] || continue
+
+            _sg="${_snap_guid[$_sname]:-}"
+            _dg="${_snap_guid[$_csnap]:-}"
+            if ! _offsite_hold_guids_compatible "$_sg" "$_dg"; then
+                continue
+            fi
+
+            if ! _audit_snap_has_hold "$_sname" "$_want_tag"; then
+                if [[ -z "${_missing_seen[${_sname}|${_want_tag}]+x}" ]]; then
+                    _missing_seen["${_sname}|${_want_tag}"]=1
+                    _missing_snaps+=("$_sname")
+                    _missing_tags+=("$_want_tag")
+                    _missing_reasons+=("counterpart ${_csnap} exists on online pool ${_dp}")
+                fi
+            fi
+        done
+    done
+
+    # 5. Check 2 — Stale holds: every snapshot on an in-scope online pool that
+    #    carries any offsite-* hold.
+    local _htag _target_pool _ds _found_valid _mapped_count
+    local -a _mapped_ds=()
+    for _sname in "${_all_snaps[@]}"; do
+        _spool="${_sname%%/*}"
+        [[ -n "${_scope_pools[$_spool]+x}" ]] || continue
+
+        # Skip snapshots known to carry zero holds (userrefs == 0).
+        _surefs="${_snap_userrefs[$_sname]:-}"
+        if [[ "$_surefs" == "0" ]]; then
+            continue
+        fi
+
+        _audit_get_holds "$_sname"
+        [[ -n "${_snap_holds_cache[$_sname]:-}" ]] || continue
+
+        _src_ds="${_sname%%@*}"
+        _snapname="${_sname#*@}"
+        _sg="${_snap_guid[$_sname]:-}"
+
+        local -a _snap_htags=()
+        IFS=' ' read -ra _snap_htags <<< "${_snap_holds_cache[$_sname]}"
+        for _htag in "${_snap_htags[@]}"; do
+            [[ "$_htag" == offsite-* ]] || continue
+            _target_pool="${_htag#offsite-}"
+
+            if [[ -z "$_target_pool" || "$_target_pool" == "$_spool" ]]; then
+                if [[ -z "${_stale_seen[${_sname}|${_htag}]+x}" ]]; then
+                    _stale_seen["${_sname}|${_htag}"]=1
+                    _stale_snaps+=("$_sname")
+                    _stale_tags+=("$_htag")
+                    _stale_reasons+=("self-referencing or malformed offsite hold on pool ${_spool}")
+                fi
+                continue
+            fi
+
+            # Counterpart pool offline — cannot prove absence; leave untouched.
+            if [[ -z "${_online_pools[$_target_pool]+x}" ]]; then
+                _skipped_offline["$_target_pool"]=1
+                continue
+            fi
+
+            # Counterpart pool is ONLINE: verify counterpart snapshot presence.
+            _mapped_ds=()
+            mapfile -t _mapped_ds < <(offsite_hold_counterparts "$_sname" "$_target_pool")
+            _mapped_count=0
+            _found_valid=0
+            local _expected_list=""
+            for _ds in "${_mapped_ds[@]}"; do
+                [[ -z "$_ds" ]] && continue
+                ((++_mapped_count))
+                _csnap="${_ds}@${_snapname}"
+                _expected_list="${_expected_list:+${_expected_list}, }${_csnap}"
+                if [[ -n "${_snap_exists[$_csnap]+x}" ]]; then
+                    _dg="${_snap_guid[$_csnap]:-}"
+                    if _offsite_hold_guids_compatible "$_sg" "$_dg"; then
+                        _found_valid=1
+                        break
+                    fi
+                fi
+            done
+
+            if (( _mapped_count > 0 )); then
+                if (( _found_valid == 0 )); then
+                    if [[ -z "${_stale_seen[${_sname}|${_htag}]+x}" ]]; then
+                        _stale_seen["${_sname}|${_htag}"]=1
+                        _stale_snaps+=("$_sname")
+                        _stale_tags+=("$_htag")
+                        local _reason="counterpart ${_expected_list} not present on"
+                        _reason+=" online pool ${_target_pool}"
+                        _stale_reasons+=("$_reason")
+                    fi
+                fi
+            else
+                # No checkagainst row maps this dataset to online pool _target_pool.
+                # Verify by GUID across the online pool (or fallback path if GUID
+                # is unavailable).
+                local _match_snap=""
+                if _offsite_hold_is_numeric_guid "$_sg"; then
+                    _match_snap="${_pool_guids[${_target_pool}:${_sg}]:-}"
+                else
+                    local _fb_ds
+                    _fb_ds=$(_offsite_hold_fallback_dataset "$_src_ds" "$_target_pool")
+                    if [[ -n "${_snap_exists[${_fb_ds}@${_snapname}]+x}" ]]; then
+                        _match_snap="${_fb_ds}@${_snapname}"
+                    fi
+                fi
+
+                if [[ -n "$_match_snap" ]]; then
+                    log_msg "WARN: Hold '${_htag}' on ${_sname} has matching snapshot" \
+                        "${_match_snap} on ${_target_pool}, but no Checkagainst entry" \
+                        "links them; keeping hold."
+                    ((++_unconfigured_warnings))
+                else
+                    if [[ -z "${_stale_seen[${_sname}|${_htag}]+x}" ]]; then
+                        _stale_seen["${_sname}|${_htag}"]=1
+                        _stale_snaps+=("$_sname")
+                        _stale_tags+=("$_htag")
+                        local _reason="no matching counterpart snapshot found on"
+                        _reason+=" online pool ${_target_pool}"
+                        _stale_reasons+=("$_reason")
+                    fi
+                fi
+            fi
+        done
+    done
+
+    # 6. Report findings.
+    local _n_missing=${#_missing_snaps[@]}
+    local _n_stale=${#_stale_snaps[@]}
+    local -a _offline_sorted=()
+    if [[ ${#_skipped_offline[@]} -gt 0 ]]; then
+        mapfile -t _offline_sorted < <(printf '%s\n' "${!_skipped_offline[@]}" | sort)
+    fi
+
+    for (( _idx = 0; _idx < _n_missing; _idx++ )); do
+        log_msg "WARN: MISSING hold '${_missing_tags[$_idx]}' on ${_missing_snaps[$_idx]}" \
+            "(${_missing_reasons[$_idx]})."
+    done
+    for (( _idx = 0; _idx < _n_stale; _idx++ )); do
+        log_msg "WARN: STALE hold '${_stale_tags[$_idx]}' on ${_stale_snaps[$_idx]}" \
+            "(${_stale_reasons[$_idx]})."
+    done
+
+    local _offline_note=""
+    if [[ ${#_offline_sorted[@]} -gt 0 ]]; then
+        _offline_note="; skipped offline pool(s): ${_offline_sorted[*]}"
+    fi
+    local _unconf_note=""
+    if (( _unconfigured_warnings > 0 )); then
+        _unconf_note="; ${_unconfigured_warnings} unconfigured-pair warning(s)"
+    fi
+
+    log_msg "INFO: Offsite hold audit complete across pool(s) ${_audit_pools[*]}:" \
+        "${_n_missing} missing, ${_n_stale} stale${_unconf_note}${_offline_note}."
+
+    if (( _n_missing == 0 && _n_stale == 0 )); then
+        return 0
+    fi
+
+    if [[ "$_dryrun" == "Y" ]]; then
+        log_msg "INFO: Dry run — no holds were modified."
+        return 1
+    fi
+
+    if [[ "$_fix" != "Y" ]]; then
+        log_msg "INFO: Re-run with --fix to apply missing holds and release stale holds."
+        return 1
+    fi
+
+    # 7. Confirm and apply repairs under per-dataset write locks.
+    if [[ "$_yes" != "Y" ]]; then
+        local _prompt="Apply ${_n_missing} missing hold(s) and release ${_n_stale} stale hold(s)?"
+        if ! ask_yn "$_prompt"; then
+            log_msg "INFO: Offsite hold repair cancelled by user."
+            return 1
+        fi
+    fi
+
+    source_helper zfslockmanager
+    zfslock_init
+
+    local _added=0 _released=0 _failed=0 _ds_to_lock _repair_lock
+
+    for (( _idx = 0; _idx < _n_missing; _idx++ )); do
+        _sname="${_missing_snaps[$_idx]}"
+        _htag="${_missing_tags[$_idx]}"
+        _ds_to_lock="${_sname%%@*}"
+        if ! zfslock_wait_or_resolve "$_ds_to_lock" "w" "zfsauditholds add $_htag"; then
+            log_msg "WARN: Could not acquire write lock on ${_ds_to_lock};" \
+                "skipping hold '${_htag}' on ${_sname}."
+            ((++_failed))
+            continue
+        fi
+        _repair_lock="${zfslock_id:-}"
+        if zfs hold "$_htag" "$_sname" 2>/dev/null; then
+            log_msg "INFO: Applied missing hold '${_htag}' on ${_sname}."
+            ((++_added))
+        elif zfs holds -H "$_sname" 2>/dev/null \
+            | awk -v t="$_htag" '$2 == t { found = 1 } END { exit !found }'; then
+            log_verb "Hold '${_htag}' already present on ${_sname}."
+            ((++_added))
+        else
+            log_msg "WARN: Failed to apply hold '${_htag}' on ${_sname}."
+            ((++_failed))
+        fi
+        [[ -n "$_repair_lock" ]] && zfslock_release "$_repair_lock" 2>/dev/null || true
+    done
+
+    for (( _idx = 0; _idx < _n_stale; _idx++ )); do
+        _sname="${_stale_snaps[$_idx]}"
+        _htag="${_stale_tags[$_idx]}"
+        _ds_to_lock="${_sname%%@*}"
+        if ! zfslock_wait_or_resolve "$_ds_to_lock" "w" "zfsauditholds release $_htag"; then
+            log_msg "WARN: Could not acquire write lock on ${_ds_to_lock};" \
+                "skipping release of '${_htag}' on ${_sname}."
+            ((++_failed))
+            continue
+        fi
+        _repair_lock="${zfslock_id:-}"
+        if zfs release "$_htag" "$_sname" 2>/dev/null; then
+            log_msg "INFO: Released stale hold '${_htag}' on ${_sname}."
+            ((++_released))
+        else
+            log_msg "WARN: Failed to release stale hold '${_htag}' on ${_sname}."
+            ((++_failed))
+        fi
+        [[ -n "$_repair_lock" ]] && zfslock_release "$_repair_lock" 2>/dev/null || true
+    done
+
+    log_msg "INFO: Offsite hold repair finished: ${_added} applied," \
+        "${_released} released, ${_failed} failed."
+    (( _failed == 0 ))
+}
+
+if calledbybash; then
+    audit_offsite_holds "$@"
+fi

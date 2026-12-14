@@ -76,6 +76,7 @@ from offsite_page import (
     collect_offsite_config,
     load_offsite_config,
     offsite_set_all_active,
+    on_offsite_audit_holds,
     on_offsite_cancel,
     on_offsite_revert,
     on_offsite_run,
@@ -251,6 +252,15 @@ PAGE_SPECS = {
                 None,
                 "Load a saved profile's Offsite settings into the page.",
             ),
+            (
+                "Audit Holds",
+                "system-search",
+                "_offsite_audit_holds_btn",
+                (
+                    "Audit offsite-* holds across online pools for missing or stale holds "
+                    "(Dry Run reports without changes; live mode offers to repair)."
+                ),
+            ),
         ],
         "dirty_check": check_offsite_dirty,
         "dirty_attr": "_offsite_tracker",
@@ -330,22 +340,19 @@ PAGE_SPECS = {
                 "Add Data Vdev…",
                 "list-add",
                 "_disks_add_vdev_btn",
-                "Add a data vdev built from the selected disks to an existing pool.",
+                "Add a data vdev of new disks to the selected pool.",
             ),
             (
                 "Expand Vdev…",
                 "drive-multidisk",
                 "_disks_attach_btn",
-                (
-                    "Attach the selected disk to an existing single-disk or mirror vdev to "
-                    "expand it."
-                ),
+                "Attach a new disk to a vdev of the selected pool to expand it.",
             ),
             (
                 "Replace…",
                 "edit-find-replace",
                 "_disks_replace_btn",
-                "Replace a disk in an existing vdev with the selected disk.",
+                "Replace a member of the selected pool with a new disk.",
             ),
             (
                 "Detach…",
@@ -357,7 +364,7 @@ PAGE_SPECS = {
                 "Add Infra Vdev…",
                 "drive-harddisk",
                 "_disks_add_infra_vdev_btn",
-                "Add a cache/log/special/spare vdev built from the selected disks.",
+                "Add a cache/log/special/spare vdev to the selected pool.",
             ),
             (
                 "Migrate…",
@@ -860,6 +867,7 @@ ACTION_HANDLERS = {
         "Recall Profile": lambda app: show_recall_profile_dialog(
             app, "offsite", lambda p: load_offsite_config(app, p["config"])
         ),
+        "Audit Holds": _ctx_handler(on_offsite_audit_holds),
     },
     "restore": {
         "Run Restore": _ctx_handler(on_restore_run),
