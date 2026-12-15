@@ -27,4 +27,4 @@ mkdocs-material
 # The linter, pinned exactly: ruff's format rules move between minor
 # versions, and CI must judge a change by the same rules as the machine
 # that wrote it. A newer ruff is a reviewed change here.
-ruff==0.17.7
+ruff==0.17.6
