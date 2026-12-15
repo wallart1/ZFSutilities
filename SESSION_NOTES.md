@@ -62,6 +62,17 @@ are kept here. Pruned history remains recoverable from git.
   PREEXISTING.md keeps two entries: the tweety LVM filter, whose apply and
   reboot are the operator's, and the runner image the CI test jobs follow
   (an owner decision).
+- 2026-12-14 → **0.146.0** (fb9bbdd; the pub2 and pub3 lanes were merged
+  into pub on 2026-12-13, and the pub wrap-up is 1f58b16). Pushed
+  `5b0cee8..fb9bbdd`, tagged v0.146.0 (annotated), released with the
+  changelog entry as body and the compare link from v0.145.3. Same pass:
+  the three lane working files were folded in and cleared; their
+  undocumented gotchas moved into the gotcha list below and their open
+  threads into "Active / parked threads". results/: superseded j31 and j24
+  run dirs removed (newest per journey kept, plus the j22 and preflight
+  references). repair-plans/, FINDINGS.md and REQUIREMENTS.md carried
+  nothing published to prune. The ITF base VMs were refreshed with apt, and
+  the Unresolved register was rewritten in the user's plan dir.
 
 ## Persistent gotchas (not documented in docs/)
 
@@ -398,6 +409,40 @@ are kept here. Pruned history remains recoverable from git.
   bootstrap caps each captured section at one megabyte, so the next CI run
   shows the real failure.
 
+- **Bash exit-trap suites reset `_EXIT_TRAP_HANDLERS`.** A suite that
+  sources an engine with exit traps must put `_EXIT_TRAP_HANDLERS` back in
+  its reset; otherwise the leak fires at suite exit after the mock world
+  is gone. `test-zfs-migrate-dataset` did this in 0.146.0.
+- **Error text of a command that must run in the calling shell goes to a
+  temporary file, never a command substitution** (`zfs destroy` under a
+  wrapped `zfs`). The substitution runs the command in a subshell and its
+  side effects vanish.
+- **Shipped-from-subshell runs need a detached watcher.** A run started
+  from a command substitution or background subshell can lose its exit
+  trap on hangup (measured on bash 5.2.21: 5 of 20 runs). The
+  `node_ssh_bash_s` helper in `lib/node-lib.sh` handles this.
+- **Peer-copy fallback ships five files and runs from a temp directory.**
+  A peer with no deployed copy cannot run a script sent to `bash -s`:
+  `BASH_SOURCE[0]` is unbound under `set -u`.
+- **Stale loop-device matching was fixed.** Loop devices are matched by
+  device id (`ZfsRepository.loop_attached_backing_ids()`), not by listed
+  name; `losetup` on util-linux 2.40 and later lists the resolved `/dev/zdN`.
+- **`create_dialog()` returns the dialog alone.** Unpacking it as a pair
+  raised `ValueError` on a real GTK; the tests hid it with a mocked pair.
+  A private Xvfb probe found it.
+- **`profile_dialogs` cannot import `rewrite_handoff` directly** (circular
+  through `dataset_migrate_dialogs` and `datasets_page`); the Datasets-page
+  handler passes it in as `fallback`.
+- **Stale `temp/zfsutilities` on stewie** is a mount that predates the
+  feature and keeps temporary mounts from ever unmounting. Operator's
+  manual unmount ends it; nothing in the code will.
+- **`~/bashinit` on the dev host** points at the lane whose gate ran last.
+  CI's own repoint: `ln -sfn "$PWD/bin/bashinit" "$HOME/bashinit"`.
+- **`run_lock`:** full runs take a machine-wide lock
+  (`/tmp/zfsutilities-run-tests.lock`); children start with fd 9 closed,
+  or a leftover process keeps the lock after the harness exits. Direct
+  `pytest tests/python -n N` runs and the deprecated `tests/run-python-tests`
+  shim are not fenced.
 
 ## Active / parked threads
 
@@ -533,3 +578,24 @@ are kept here. Pruned history remains recoverable from git.
   `profile_runner`'s step reader is pub's cancel-aware one with pub2's
   launcher relay inside it. `zfshold` decides whether a snapshot is held
   by pub3's counterpart check, under pub's slow-hold resolution.
+- **0.146.0 is published (2026-12-14), not yet verified on the nodes.**
+  The owner's deploy order applies. Node-only proofs still open: the GUI
+  volume-snapshot Mount and Unmount, the Migrate hand-off from Rewrite
+  Data, the Disks action bar, and the stock-button labels.
+- **Interrupt over a real ssh connection** between the two nodes is not
+  proven; the suites stand in for ssh. The installer-flow decisions are in
+  the 0.146.0 changelog.
+- **j24 shipped-copy leg** on real guests waits for the owner's cue
+  (`ITF_J24_HIDE_PEER_COPY=1`).
+- **Owner decision, tests/AGENTS.md (user-owned, not edited):** proposed
+  run-lock sentence: "Full runs take a machine-wide run lock; a second full
+  run from any lane waits with heartbeats (`ZFSUTILITIES_RUNLOCK_WAIT=0`
+  refuses)."
+- **Watch for one-off flakes** (file if they recur): `test-zfshold` mock
+  state directory lost in a parallel run (cause not established); the
+  realized Disks dialog check's dataset-list sizing ("75px of rows in
+  35px"); the alignment cairo leg; dryrun Test 32.
+- **Changelog wording:** the blocksize-ladder spike entry names a past
+  spike and was left as written.
+- **Dependabot #15 and #17** were reimplemented in 0.146.0; they should
+  self-close on main. Confirm.

@@ -189,7 +189,9 @@ def confirm_handoff(app, pool: str, names: list[str], reasons: list[str], option
     else:
         route, holding, _plan = options[0]
         content.pack_start(
-            _wrapped_label(f"The copy is built: {_lower_first(_route_text(route, holding, pool))}."),
+            _wrapped_label(
+                f"The copy is built: {_lower_first(_route_text(route, holding, pool))}."
+            ),
             False,
             False,
             0,

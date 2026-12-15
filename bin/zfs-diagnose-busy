@@ -181,7 +181,8 @@ busy_loop_of_dev() {
 # Example: "/dev/loop3p1[/subvol]" -> matches /dev/loop3, emits its TARGET
 #          "/dev/loop30p1" -> does not match /dev/loop3
 busy_loop_mounts() {
-    local dev_re="^${1//./\\.}(p[0-9]+)?(\\[.*\\])?$"
+    # Bracket expressions, not backslash escapes: awk -v reads \[ as a plain [ (gawk warns)
+    local dev_re="^${1//./[.]}(p[0-9]+)?([[].*[]])?$"
     findmnt -rn -o SOURCE,TARGET 2>/dev/null \
         | awk -v re="$dev_re" '$1 ~ re { sub(/^[^[:space:]]+[[:space:]]+/, ""); print }' \
         || true
