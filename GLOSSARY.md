@@ -151,16 +151,16 @@ like the Debian and Ubuntu profiles do.
 
 Continuous Integration: the GitHub Actions pipelines that automatically
 build and test every push. For this project, CI runs the lint checks and
-the test suites on GitHub's `ubuntu-latest` runner as the unprivileged
-`runner` user. CI differs from the development desktop in ways that
-matter: it installs a newer pytest, and it lacks the desktop's root-owned
-leftover files — so some failures appear only on CI ("CI-only failures"),
-and CI flakes can resist being reproduced locally (the 2026-10-31
-dashboard TTL-cache flake was fixed green without a local failure ever
-being produced). A "CI run" is one execution of the pipeline. Rerunning a
-failed job is normal triage, but the run recorded at a release tag is
-never redone or moved — "the tag run stays red by rule," because tags are
-history.
+the test suites on GitHub's pinned `ubuntu-24.04` runner image, as the
+unprivileged `runner` user. CI differs from the development desktop in
+ways that matter: it installs a newer pytest, and it lacks the desktop's
+root-owned leftover files — so some failures appear only on CI ("CI-only
+failures"), and CI flakes can resist being reproduced locally (the
+2026-10-31 dashboard TTL-cache flake was fixed green without a local
+failure ever being produced). A "CI run" is one execution of the pipeline.
+Rerunning a failed job is normal triage, but the run recorded at a release
+tag is never redone or moved — "the tag run stays red by rule," because
+tags are history.
 
 ## clock walk
 

@@ -218,4 +218,34 @@ PREEXISTING.md, not here.
     policies.
   - Not run: the GUI on a production node; an interrupt over a real ssh
     connection between the two nodes.
+- 2026-12-14, later: the owner chose to pin the `test` and `soak` jobs of
+  `.github/workflows/tests.yml` to `ubuntu-24.04`, with `lint`.
+  - All three `runs-on` pins move together when the dev container moves.
+    The rule stands in `developer-guide/testing.md` ("CI and dev
+    container") and in a comment above the workflow's `jobs:`.
+  - The entry left `PREEXISTING.md`.
+  - Not run: the workflow itself. Its first proof is the next CI run
+    after a push.
+- 2026-12-14, later: the installer flows' raw `ssh … bash -s` entry is
+  resolved, in two parts.
+  - `upgrade-zfsutilities`: the three remote steps stay as they are, and
+    the docs say an interrupt does not stop them and why that is safe.
+  - `uninstall-zfsutilities --all-nodes`: the peer's run now starts
+    detached (`setsid`, output in a file, exit code in a status file under
+    `/var/tmp/zfsu-uninstall-*`) and the script follows the log. Reason,
+    measured: an attached run dies of SIGPIPE (rc 141) at its next message
+    once the reader goes away, which leaves the peer half uninstalled.
+  - Found on the way: the old fallback for a peer with no deployed copy
+    could never start. Sent to `bash -s` on stdin, the script stops at its
+    first line under `set -u` (`BASH_SOURCE[0]` is unbound). It ships a
+    five-file copy now (script, `bashinit`, `rootcheck`, `paths.sh`, the
+    launcher library) and runs it from a temp directory on the peer.
+  - Tests stand in for the peer by running the remote commands on the test
+    host with its `/var/tmp` mapped to a test directory, so the real start,
+    look and status commands run. Waits are a FIFO and `tail --pid`, never a
+    sleep. The detached run in a test is a child process: it needs the
+    mocked `rootcheck` exported and a `systemctl` stub on `PATH`, or the real
+    `systemctl` is reached.
+  - Not run: the journey stage. `j24` takes `ITF_J24_HIDE_PEER_COPY=1` to
+    run the shipped-copy leg on real guests; it waits for the user's cue.
 - Changelog entries are for the publication pass.

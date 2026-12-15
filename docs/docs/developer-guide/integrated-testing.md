@@ -1272,6 +1272,14 @@ Many of the journeys model the production two-node layout (storage node
     + every ZFSutilities wire is gone on both hosts 
     + while the *site* survives byte-for-byte
       
+  * The peer leg runs detached on the peer and is followed to its end.
+    The journey checks the three messages that say so and that no peer
+    run directory is left under `/var/tmp`. With `ITF_J24_HIDE_PEER_COPY=1`
+    the peer's deployed uninstaller is set aside first, so the leg for a
+    peer with no deployed copy runs for real: the storage host ships its
+    copy of the script and its helper files, and the peer runs them from a
+    temp directory.
+      
   * The reinstall runs from the repository checkout which the uninstaller 
     never touches, over the live LIO tree. 
 

@@ -513,6 +513,13 @@ runs the same uninstall command on it via SSH. If the peer is unreachable, the
 local uninstall continues and a warning is printed so you can rerun with
 `--all-nodes` later.
 
+The peer's uninstall runs detached, and the script follows its log. If you
+interrupt the script, or the connection drops, the peer's uninstall still runs
+to its end; its log and status file are in `/var/tmp/zfsu-uninstall-*/` on the
+peer, and the message names them. A peer that has no deployed uninstaller gets a
+copy of the script to run from that directory. A finished run removes the
+directory; a failed one keeps it.
+
 ### Non-interactive and dry-run use
 
 - `--yes` / `-y` — skip all confirmation prompts

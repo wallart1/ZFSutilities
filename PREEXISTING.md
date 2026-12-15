@@ -2,37 +2,6 @@
 
 ---
 
-## CI: the test and soak jobs follow a runner image that changes on its own
-
-- Where: `.github/workflows/tests.yml`, jobs `test` and `soak`
-  (`runs-on: ubuntu-latest`). The `lint` job is pinned to `ubuntu-24.04`.
-  Seen 2026-12-09, in the CI runs of the 0.145.3 release.
-- Cause: `ubuntu-latest` now resolves to the ubuntu-26.04 image (runner
-  image 20261129.15). It carries Python 3.14 and a newer coreutils than
-  Ubuntu 24.04, which the dev container builds and which the development
-  host matches. Two tests of `tests/python/test_process_control.py`
-  behaved differently there: `tail -f /dev/zero` wrote its input out
-  instead of keeping it in memory, and a `tail -f` that follows standard
-  input at its end did not stay alive. Both tests were made independent
-  of that difference on 2026-12-09.
-- What is fine today: the suite runs on either system.
-- Why it matters: a run can turn red or green with no change in the
-  repository, and a failure that appears only on the newer image cannot
-  be reproduced on the development host or in the dev container.
-- Decision for the owner: pin both jobs to `ubuntu-24.04`, as `lint` is,
-  so that CI judges every change on the system the change was written on,
-  and move the three pins together when the dev container moves. Or keep
-  following the newest image on purpose; then say so in a comment and in
-  `developer-guide/testing.md`, and add an Ubuntu 26.04 leg to the dev
-  container.
-- 2026-12-13: checked `.github/workflows/tests.yml`; `test` and `soak`
-  remain on `ubuntu-latest`. Still awaiting the owner's decision.
-- 2026-12-14: checked again; unchanged (`test` and `soak` on
-  `ubuntu-latest`, `lint` on `ubuntu-24.04`). Still awaiting the owner's
-  decision.
-
----
-
 ## tweety: the host's LVM scan sees the volume groups inside the ITF base VMs (duplicate `VG name` warnings)
 
 - Where: the compute node tweety (site state, not the repository). `update-grub` prints `WARNING: VG name pve is used by VGs …` and `WARNING: VG name itfvg is used by VGs …` after every kernel install. Seen 2026-12-06.
@@ -48,13 +17,5 @@
 - Acceptable to leave in place: nothing fails today, and the warnings alone are not a reason to edit a boot-critical file by hand.
 - 2026-12-13: re-verified read-only on tweety — `/etc/lvm/lvm.conf` still carries only the `zd*`/`rbd*` `global_filter` (unchanged since 2026-01-13), the host has been up since 2026-11-26, and it runs 0.145.3. Still awaiting the operator's apply and reboot.
 - 2026-12-14: re-verified read-only on tweety — `/etc/lvm/lvm.conf` is unchanged since 2026-01-13 (so it still carries only the `zd*`/`rbd*` filter), the host has been up since 2026-11-26, and it runs 0.145.3. Still awaiting the operator's apply and reboot.
+- 2026-12-14: the owner will have the steps repeated at the end of the month, in the monthly stand-alone backup and full system maintenance — the dry run and the apply of the `lvm-filter` task, the reboot, then a read-only check of the node.
 
----
-
-## The installer flows still ship raw `ssh … bash -s` payloads
-
-- Where: `bin/uninstall-zfsutilities`, the fallback that runs the local copy of the uninstaller on a peer that has no deployed copy (`ssh -o ConnectTimeout=5 "root@$peer" "bash -s$remote_flags" < "$0"`); and the three pre-deployment legs `bin/upgrade-zfsutilities` runs on a remote host over its own connection master (`remote_ssh "$host" bash -s -- __scan`, `__baseline` and `__salvage`).
-- Seen 2026-12-14, while routing the worker payloads of the VM-disk and iSCSI scripts through `node_ssh_bash_s` (`lib/node-lib.sh`). That closed the rest of the class the earlier entry described: those payloads now carry a run tag, and an interrupt of the script stops them on the node.
-- Why these were left as they are: none of them is a worker. The uninstaller is a sequence of its own stages, and each upgrade leg is bookkeeping that runs right before a deployment is allowed to start (a scan manifest, a baseline manifest, a copy of locally modified files); a leg that fails aborts the upgrade. Each is short, and each is better finished than stopped half-written.
-- Decision for the owner: leave them as they are (then remove this entry), or have an interrupt stop them too. Stopping them means an interrupted upgrade can also lose the half-written manifest or salvage it stopped.
-- 2026-12-14: awaiting the owner's decision.

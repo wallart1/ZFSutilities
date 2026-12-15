@@ -113,6 +113,10 @@ load_uninstall_config() {
     legacy_iscsi_encrypted_conf="${ZFSUTILITIES_LEGACY_ISCSI_ENCRYPTED_CONF:-$_d_legacy_iscsi}"
     pve_iscsi_plugin="${ZFSUTILITIES_PVE_ISCSI_PLUGIN:-/usr/share/perl5/PVE/Storage/ISCSIPlugin.pm}"
     cache_warm_log_glob="${ZFSUTILITIES_CACHE_WARM_LOG_GLOB:-/var/log/zfs-cache-warm*.log}"
+    # Following a peer's detached uninstall (uninstall_run_on_peer): how long
+    # to follow it (seconds) and the pause between two looks at its log.
+    peer_wait="${ZFSU_UNINSTALL_PEER_WAIT:-1800}"
+    peer_poll="${ZFSU_UNINSTALL_PEER_POLL:-2}"
 }
 
 # ------------------------------------------------------------------
@@ -122,6 +126,8 @@ do_purge="false"
 do_all_nodes="false"
 do_yes="false"
 do_dry_run="false"
+# Staging directory of the copy shipped to a peer (uninstall_stage_bundle).
+peer_bundle_stage=""
 
 # ------------------------------------------------------------------
 # Helpers
@@ -627,6 +633,192 @@ uninstall_purge() {
     fi
 }
 
+# Print $1 single-quoted for a remote shell of any kind (bash, dash).
+_uninstall_sq() {
+    local s="${1//\'/\'\\\'\'}"
+    printf "'%s'" "$s"
+}
+
+# Gather, into a staging directory, the files an uninstall needs to run on a
+# host that has no deployed copy of this script: the script, bashinit and
+# rootcheck (the script sources them from its own directory), paths.sh (which
+# bashinit loads from the sibling lib/) and the launcher library (it removes
+# the desktop shortcuts). The staging directory is named in peer_bundle_stage
+# and removed when the script ends. It has to be made BEFORE the local
+# uninstall removes the version this script runs from: afterwards the files
+# are gone from disk, and a copy staged then finds nothing to ship.
+# Usage: uninstall_stage_bundle
+uninstall_stage_bundle() {
+    local stage name src
+    stage=$(mktemp -d "${TMPDIR:-/tmp}/zfsu-uninstall-bundle.XXXXXX") || {
+        log_msg "FATAL: Cannot stage the copy of the uninstaller for the peer"
+        return 1
+    }
+    if declare -f append_exit_trap >/dev/null 2>&1; then
+        append_exit_trap "rm -rf -- '$stage'"
+    fi
+    mkdir -p "$stage/bin" "$stage/lib"
+    for name in uninstall-zfsutilities bashinit rootcheck; do
+        src="$mydir/$name"
+        if [[ ! -f "$src" ]]; then
+            log_msg "FATAL: Missing $src; cannot copy the uninstaller to the peer"
+            rm -rf -- "$stage"
+            return 1
+        fi
+        install -m 0755 "$src" "$stage/bin/$name"
+    done
+    for name in paths.sh desktop-launcher-lib.sh; do
+        # The shipped layout keeps libraries in ../lib; the flat layout keeps
+        # them beside the script.
+        src="$mydir/../lib/$name"
+        [[ -f "$src" ]] || src="$mydir/lib/$name"
+        if [[ ! -f "$src" ]]; then
+            log_msg "FATAL: Missing $name; cannot copy the uninstaller to the peer"
+            rm -rf -- "$stage"
+            return 1
+        fi
+        install -m 0644 "$src" "$stage/lib/$name"
+    done
+    peer_bundle_stage="$stage"
+}
+
+# Copy the staged files (uninstall_stage_bundle; staged now when the caller
+# did not) into <dest> on <peer> over ssh.
+# Usage: uninstall_ship_bundle <peer> <dest>
+uninstall_ship_bundle() {
+    local peer="$1" dest="$2" rc=0 q_dest unpack_cmd
+    if [[ -z "${peer_bundle_stage:-}" || ! -d "$peer_bundle_stage" ]]; then
+        uninstall_stage_bundle || return 1
+    fi
+    q_dest=$(_uninstall_sq "$dest")
+    unpack_cmd="mkdir -m 700 -p $q_dest && tar -xf - -C $q_dest"
+    tar -C "$peer_bundle_stage" -cf - bin lib \
+        | ssh -o ConnectTimeout=5 "root@$peer" "$unpack_cmd" \
+        || {
+            log_msg "FATAL: Could not copy the uninstaller to $peer"
+            rc=1
+        }
+    return "$rc"
+}
+
+# Print the remote command that starts a run in <run_dir> in the background:
+# make the directory, then launch <command words...> in a session of its own
+# with every descriptor closed, so the ssh that carries this command returns
+# at once. The wrapper always writes the status file, also when the command
+# could not start; the file appears whole (renamed into place).
+# Usage: _uninstall_start_cmd <run_dir> <word>...
+_uninstall_start_cmd() {
+    local run_dir="$1" word cmd wrapper
+    shift
+    # shellcheck disable=SC2016  # the remote shell expands the wrapper's variables
+    wrapper='rc=0; "$@" > run.log 2>&1 < /dev/null || rc=$?;'
+    wrapper+=' echo "$rc" > status.tmp; mv -f status.tmp status'
+    cmd="mkdir -m 700 -p $(_uninstall_sq "$run_dir") && cd $(_uninstall_sq "$run_dir")"
+    cmd+=" && { setsid bash -c $(_uninstall_sq "$wrapper") _"
+    for word in "$@"; do
+        cmd+=" $(_uninstall_sq "$word")"
+    done
+    printf '%s' "$cmd > /dev/null 2>&1 < /dev/null & }"
+}
+
+# Print the remote command that reads a run's progress: a first line with the
+# status ("-" while the run goes, else its exit code) and the log's size in
+# bytes, then the log's bytes after <offset>. The status is read before the
+# size, so a finished run is read to its last line. POSIX shell only.
+# Usage: _uninstall_poll_cmd <run_dir> <offset>
+_uninstall_poll_cmd() {
+    local q_status q_log offset="$2"
+    q_status=$(_uninstall_sq "$1/status")
+    q_log=$(_uninstall_sq "$1/run.log")
+    # shellcheck disable=SC2016  # the remote shell expands these variables
+    printf 's=-; [ -f %s ] && s=$(cat %s); sz=$(wc -c < %s 2>/dev/null); sz=${sz:-0}; ' \
+        "$q_status" "$q_status" "$q_log"
+    # shellcheck disable=SC2016  # the remote shell expands these variables
+    printf 'echo "$s $sz"; [ "$sz" -gt %s ] && tail -c +%s %s | head -c $((sz - %s)); true' \
+        "$offset" "$((offset + 1))" "$q_log" "$offset"
+}
+
+# Run the uninstall on <peer> detached from this ssh session, then follow
+# its log until it ends. The remote run is a session of its own with its
+# output in a file, so ending this script (Ctrl-C, a closed terminal, a lost
+# connection) leaves it running to the end. A run tied to the connection
+# would die at its next message, once the connection's output pipe closed,
+# and leave the peer half uninstalled. The peer's own deployed copy runs when
+# it has one; otherwise a copy of this script and its helper files is
+# shipped (uninstall_ship_bundle). The peer's run takes --yes: the choices
+# were confirmed here. A run that failed keeps its directory (log, status
+# file, shipped copy) on the peer. Returns 1 when the run failed, or when it
+# could not be followed to its end: a lost connection, or the wait
+# (peer_wait) ran out.
+# Usage: uninstall_run_on_peer <peer> <deployed script path>
+uninstall_run_on_peer() {
+    local peer="$1" remote_script="$2"
+    local run_dir out body status="-" size=0 offset=0 fails=0 deadline
+    local -a remote_cmd=()
+    run_dir="/var/tmp/zfsu-uninstall-$(date +%Y%m%d-%H%M%S)-$$"
+
+    if run_on_peer "$peer" "[[ -x '$remote_script' ]]" >/dev/null 2>&1; then
+        remote_cmd=("$remote_script")
+    else
+        log_msg "INFO:   Peer has no deployed uninstall script; copying this one to it..."
+        uninstall_ship_bundle "$peer" "$run_dir/bundle" || return 1
+        remote_cmd=(bash "$run_dir/bundle/bin/uninstall-zfsutilities")
+    fi
+    remote_cmd+=(--yes)
+    [[ "$do_purge" == "true" ]] && remote_cmd+=(--purge)
+
+    local start_cmd
+    start_cmd=$(_uninstall_start_cmd "$run_dir" "${remote_cmd[@]}")
+    if ! ssh -o ConnectTimeout=5 "root@$peer" "$start_cmd"; then
+        log_msg "FATAL: Could not start the uninstall on $peer"
+        return 1
+    fi
+    log_msg "INFO:   Peer $peer uninstall runs detached; log $run_dir/run.log"
+
+    # Follow: one short ssh per look, the log's new bytes shown as they come.
+    deadline=$((SECONDS + peer_wait))
+    while true; do
+        status=""
+        if out=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "root@$peer" \
+                "$(_uninstall_poll_cmd "$run_dir" "$offset")" 2>/dev/null); then
+            read -r status size <<< "${out%%$'\n'*}" || true
+            # Regex: ^[0-9]+$
+            # Purpose: Accept only a whole number, for the size and the exit code.
+            # Example: "0" and "141" match; "-" and "" do not.
+            if [[ "$size" =~ ^[0-9]+$ && ( "$status" == "-" || "$status" =~ ^[0-9]+$ ) ]]; then
+                fails=0
+                body=""
+                [[ "$out" == *$'\n'* ]] && body="${out#*$'\n'}"
+                [[ -n "$body" ]] && printf '%s\n' "$body" >&2
+                offset="$size"
+                [[ "$status" == "-" ]] || break
+            else
+                fails=$((fails + 1))
+            fi
+        else
+            fails=$((fails + 1))
+        fi
+        if (( fails >= 3 )); then
+            log_msg "WARN: Lost contact with $peer; its uninstall continues" \
+                "(log $run_dir/run.log)"
+            return 1
+        fi
+        if (( SECONDS >= deadline )); then
+            log_msg "WARN: Peer $peer uninstall still running; log $run_dir/run.log"
+            return 1
+        fi
+        sleep "$peer_poll"
+    done
+
+    if (( status != 0 )); then
+        log_msg "WARN: Peer $peer uninstall failed (rc $status); log $run_dir/run.log"
+        return 1
+    fi
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "root@$peer" "rm -rf $(_uninstall_sq "$run_dir")" \
+        >/dev/null 2>&1 || log_msg "VERB: Left $run_dir on $peer"
+    log_msg "INFO:   Peer $peer uninstall complete."
+}
+
 uninstall_peer() {
     local peer
     peer=$(peer_host)
@@ -637,26 +829,20 @@ uninstall_peer() {
     log_msg "INFO:"
     log_msg "INFO: === Running uninstall on peer node: $peer ==="
 
-    local remote_flags=""
-    [[ "$do_purge" == "true" ]] && remote_flags+=" --purge"
-    [[ "$do_yes" == "true" ]] && remote_flags+=" --yes"
-    [[ "$do_dry_run" == "true" ]] && remote_flags+=" --dry-run"
-
     local remote_script
     remote_script="/usr/local/lib/zfsutilities/current/bin/uninstall-zfsutilities"
 
-    # If the peer still has a deployed version, use its copy of the script.
-    # Otherwise fall back to running the local copy via stdin.
-    if run_on_peer "$peer" "[[ -x '$remote_script' ]]" >/dev/null 2>&1; then
+    # A dry run only says what would be run; nothing is started or shipped.
+    if [[ "$do_dry_run" == "true" ]]; then
+        local remote_flags=""
+        [[ "$do_purge" == "true" ]] && remote_flags+=" --purge"
+        [[ "$do_yes" == "true" ]] && remote_flags+=" --yes"
+        remote_flags+=" --dry-run"
         run_on_peer "$peer" "$remote_script$remote_flags"
-    else
-        if [[ "$do_dry_run" == "true" ]]; then
-            log_msg "INFO:   [DRY-RUN] would run local uninstall-zfsutilities on $peer via ssh"
-        else
-            log_msg "INFO:   Peer has no deployed uninstall script; running local copy via ssh..."
-            ssh -o ConnectTimeout=5 "root@$peer" "bash -s$remote_flags" < "$0"
-        fi
+        return 0
     fi
+
+    uninstall_run_on_peer "$peer" "$remote_script"
 }
 
 # ------------------------------------------------------------------
@@ -683,6 +869,13 @@ main() {
     if [[ "$do_yes" != "true" ]]; then
         present_interactive_dialog
         confirm_uninstall
+    fi
+
+    # The peer may need a copy of this script, and the local uninstall removes
+    # the files it would be made from. Stage it first, before anything is
+    # removed here; a missing file stops the run while nothing has changed.
+    if [[ "$do_all_nodes" == "true" && "$do_dry_run" != "true" && -n "$(peer_host)" ]]; then
+        uninstall_stage_bundle || return 1
     fi
 
     uninstall_software

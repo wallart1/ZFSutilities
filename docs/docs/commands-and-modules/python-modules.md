@@ -2796,7 +2796,7 @@ root, directly-executed script. A retention of 0 keeps every session log.
 
 | Function                      | Purpose                                                                  |
 | ----------------------------- | ------------------------------------------------------------------------ |
-| `run_log_maintenance(config)` | Prune session logs past `log_retention_days`, then converge the drop-ins |
+| `run_log_maintenance(config)` | Prune session logs past `log_retention_days`, then converge the drop-ins; the drop-ins are converged only on a host with a deployed version (a directory under the version base), so a fresh install does not get cron and logrotate files before it runs |
 | `main()`                      | CLI entry point used by `bashinit`; logs a `WARN` and returns 1 on error |
 
 **Called modules / imported helpers:**

@@ -2806,7 +2806,16 @@ Each listed version is removed via `uninstall-version -y`; per-version messages 
 | `INFO: Note: The Proxmox iSCSI rescan-rate patch on ... will NOT be reversed automatically.` | The installer's ISCSIPlugin.pm patch persists (a sed command to reverse it is printed) | Run the printed command to reverse the patch |
 | `Proceed with uninstall? [y/N]` | Final confirmation | y uninstalls; N/Enter cancels |
 | `WARN:   switch-version --uninstall returned non-zero; continuing` | Unwiring the active version failed | Removal continues; some wiring may remain |
-| `INFO:   Peer has no deployed uninstall script; running local copy via ssh...` | The peer lacks the script; the local copy is piped over SSH | Informational |
+| `INFO:   Peer has no deployed uninstall script; copying this one to it...` | The peer lacks the script; this script and its helper files (`bashinit`, `rootcheck`, `paths.sh`, the launcher library) are copied to a temp directory on the peer | Informational |
+| `INFO:   Peer ... uninstall runs detached; log /var/tmp/zfsu-uninstall-.../run.log` | The peer's uninstall started in a session of its own; this script follows the log. Ending this script does not stop it | Informational; the status file in the same directory holds the exit code when it ends |
+| `INFO:   Peer ... uninstall complete.` | The peer's run ended with status 0; its directory was removed | Informational |
+| `VERB: Left /var/tmp/zfsu-uninstall-... on ...` | The peer's run ended with status 0, but its directory could not be removed over ssh | Remove the directory on the peer when convenient |
+| `WARN: Peer ... uninstall failed (rc N); log ...` | The peer's run ended with a nonzero status; its directory (log, status file, shipped copy) is kept | Read the log on the peer, fix the cause, and rerun with `--all-nodes` |
+| `WARN: Peer ... uninstall still running; log ...` | The wait (`ZFSU_UNINSTALL_PEER_WAIT`, 1800 seconds) ran out before the run ended | Nothing was stopped; read the log on the peer later. Its status file appears when it ends |
+| `WARN: Lost contact with ...; its uninstall continues (log ...)` | Three looks at the peer's log in a row failed (the connection is gone) | Nothing was stopped; read the log on the peer later |
+| `FATAL: Could not start the uninstall on ...` | The ssh that starts the peer's run failed (unreachable, or no `setsid`) | Check the connection and rerun with `--all-nodes` |
+| `FATAL: Could not copy the uninstaller to ...` / `FATAL: Cannot stage the copy of the uninstaller for the peer` | Copying this script to a peer with no deployed uninstaller failed (ssh or tar), or the local temp directory for the copy could not be made | Check the connection and the local temp directory, then rerun |
+| `FATAL: Missing ...; cannot copy the uninstaller to the peer` | A file of the copy (the script, `bashinit`, `rootcheck`, `paths.sh` or the launcher library) is not beside this script. The copy is made before anything is removed here, so nothing has changed | Restore the installation, or run the uninstaller from a complete tree |
 | `INFO: === DRY RUN — no changes will be made ===` / `INFO: This was a dry run; no changes were made.` | `--dry-run` mode | Actions are printed only |
 
 ### [upgrade-zfsutilities](../commands-and-modules/commands.md#upgrade-zfsutilities)

@@ -80,6 +80,11 @@ def resolve_local_bin(name, script_dir=None):
     return find_script(name, script_dir=script_dir)
 
 
+def deployed_versions_exist():
+    """Return ``True`` if this host has a versioned deployment directory."""
+    return os.path.isdir(os.path.join(_DEPLOYMENT_BASE, "versions"))
+
+
 def is_deployed_layout(script_dir=None):
     """Return ``True`` if *script_dir* lives inside a versioned deployment."""
     if script_dir is None:

@@ -214,6 +214,10 @@ class TestConfirmHandoff(unittest.TestCase):
         combo.append_text.assert_not_called()
         self.assertTrue(any("The copy is built: in this pool" in l.created_text for l in labels))
 
+    def test_lower_first_keeps_the_rest_of_the_text_case(self):
+        self.assertEqual(self.rh._lower_first("In this pool (Tank)"), "in this pool (Tank)")
+        self.assertEqual(self.rh._lower_first(""), "")
+
 
 class TestHandoff(unittest.TestCase):
     def setUp(self):

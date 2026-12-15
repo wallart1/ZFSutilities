@@ -944,6 +944,28 @@ mode, `--all-nodes` runs the same uninstall on the peer host.
 sudo uninstall-zfsutilities [OPTIONS]
 ```
 
+**The peer's run.** With `--all-nodes`, the uninstall on the peer starts
+detached and this script follows its log:
+
+- The peer's run is a session of its own with its output in a file under
+  `/var/tmp/zfsu-uninstall-<time>-<pid>/`, together with a status file that
+  holds its exit code. Ending this script (Ctrl-C, a closed terminal, a lost
+  connection) leaves the peer's run to finish. A run tied to the connection
+  would stop at its next message, once the connection's output pipe closed,
+  and leave the peer half uninstalled.
+- It runs the peer's own deployed `uninstall-zfsutilities` when there is one.
+  Otherwise this script ships itself, with `bashinit`, `rootcheck`,
+  `paths.sh` and the desktop launcher library, to a temp directory on the
+  peer and runs from there. The copy is gathered before the local uninstall
+  removes anything, because the local uninstall removes the version this
+  script runs from; a missing file stops the run while nothing has changed.
+- The peer's run takes `--yes`, because the choices were confirmed here.
+  `--dry-run` only names the command it would run and starts nothing.
+- A finished run removes its directory. A failed run keeps it, and the
+  message names the log. A run that could not be followed to its end (three
+  lost looks in a row, or the wait ran out) is not stopped: the message
+  names its log, and its status file appears when it ends.
+
 **Arguments:**
 
 | Argument       | Description                                                                   |
@@ -975,6 +997,8 @@ All default paths can be overridden via `ZFSUTILITIES_*` environment variables
 | `ZFSUTILITIES_LOG_DIR`           | `/var/log/zfsutilities`          | Log directory                        |
 | `ZFSUTILITIES_CRON_FILE`         | `/etc/cron.d/zfsutilities`       | Cron drop-in                         |
 | `ZFSUTILITIES_SYSTEMD_DIR`       | `/etc/systemd/system`            | systemd unit directory               |
+| `ZFSU_UNINSTALL_PEER_WAIT`       | `1800`                           | Seconds to follow the peer's run     |
+| `ZFSU_UNINSTALL_PEER_POLL`       | `2`                              | Seconds between two looks at its log |
 
 **Called modules:**
 
@@ -998,7 +1022,7 @@ All default paths can be overridden via `ZFSUTILITIES_*` environment variables
 | Code | Meaning                                              |
 | ---- | ---------------------------------------------------- |
 | `0`  | Uninstall completed or cancelled                     |
-| `1`  | Fatal error (missing bashinit, invalid option, etc.) |
+| `1`  | Fatal error (missing bashinit, invalid option, etc.); also a peer run that failed or could not be followed to its end |
 
 ---
 
@@ -1102,6 +1126,15 @@ sudo upgrade-zfsutilities
 6. Scan each target — locally in-process, remotely by piping `upgrade-lib.sh` to `ssh … bash -s` — classifying modified/added/removed files against the manifest or the release tarball of that host's active version.
 7. Report every change with unified diffs before touching anything; on approval, archive modified and added files on their host.
 8. Run `deploy-version <version>` from the staged tree (copies to all targets through the same ssh masters) and stop. Print the activation command for every host; activate nothing.
+
+**Interrupting a run.** The three steps that run on a remote host before any
+deployment (the scan, the baseline manifest, the copy of locally modified
+files) are short, and an interrupt of the upgrade does not stop them on the
+host. None of them leaves a result that matters when it is cut short. The
+scan changes nothing. The baseline manifest is written under a temporary name
+and renamed at the end. The copy of modified files only adds files under
+`salvaged-changes/<version>/<timestamp>/`, with the originals untouched, and
+the next upgrade copies them again under a new timestamp.
 
 **Return codes:**
 

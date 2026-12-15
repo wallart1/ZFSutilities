@@ -35,6 +35,14 @@
 # nothing.  On the compute host it must also print the PVE-patch
 # never-reversed note (the patch file only exists there).
 #
+# The peer leg of the real purge runs detached on the peer (the log is
+# followed over ssh, and the run goes on if the follower ends).  By default
+# the peer runs its own deployed uninstaller.  ITF_J24_HIDE_PEER_COPY=1 sets
+# that copy aside first, so the leg for a peer with no deployed uninstaller
+# runs for real: the storage host ships its copy of the script and its
+# helper files to the peer, which runs them from a temp directory.  Either
+# way the journey checks that the peer's run directory is gone afterwards.
+#
 # Guest state required: storage template + compute template (j05's).
 # Site config required: j05's two-node keys (ITF_COMPUTE_BASE,
 # ITF_COMPUTE_TEMPLATE_NAME, ITF_ISCSI_*_IP).
@@ -297,6 +305,22 @@ EOF
     # Stage U: the real purge — both hosts, live LUNs watching
     # ------------------------------------------------------------------
 
+    # Optional: the peer has no deployed uninstaller, so the real purge
+    # ships a copy of the script to it (see the header).
+    local hide_peer_copy="${ITF_J24_HIDE_PEER_COPY:-0}"
+    local peer_copy="$vb/current/bin/uninstall-zfsutilities"
+    if [[ "$hide_peer_copy" == "1" ]]; then
+        if itf_guest_exec "$c_ip" "mv $peer_copy $peer_copy.itf-aside" \
+                > "$ITF_RUN_DIR/guest-hide-peer-copy.log" 2>&1; then
+            itf_step pass "peer's deployed uninstaller set aside" \
+                "$c_hostname has no $peer_copy; the purge must ship a copy"
+        else
+            itf_step fail "peer's deployed uninstaller set aside" \
+                "see guest-hide-peer-copy.log"
+            return 1
+        fi
+    fi
+
     local un_log="$ITF_RUN_DIR/guest-uninstall.log"
     itf_step_start "uninstall run" "--purge --all-nodes (both hosts over ssh)"
     itf_guest_exec "$s_ip" \
@@ -305,16 +329,29 @@ EOF
     local un_rc=$?
     itf_artifact "uninstall-transcript" "$un_log"
     local un_missing
+    local -a un_markers=("Running uninstall on peer node: $c_hostname"
+        "Peer $c_hostname uninstall runs detached; log /var/tmp/zfsu-uninstall-"
+        "Peer $c_hostname uninstall complete.")
+    if [[ "$hide_peer_copy" == "1" ]]; then
+        un_markers+=("Peer has no deployed uninstall script; copying this one to it")
+    fi
     # The not-touched promise is printed by the interactive confirmation
     # only — a --yes run skips that screen by design (Stage D asserts the
     # sentence where the product states it; the survival asserts below
     # prove it where it matters).
-    un_missing="$(itf_missing_markers "$un_log" \
-        "Running uninstall on peer node: $c_hostname" \
-        || true)"
+    un_missing="$(itf_missing_markers "$un_log" "${un_markers[@]}" || true)"
+    # The finished peer run removes its own directory (log, status file,
+    # the shipped copy); a leftover means the run was not followed to its end.
+    local peer_dir_left
+    peer_dir_left="$(itf_guest_exec "$c_ip" \
+        'ls -d /var/tmp/zfsu-uninstall-* 2>/dev/null || true' 2>/dev/null || true)"
+    if [[ -n "$peer_dir_left" ]]; then
+        un_missing+=" [peer run directory left: $peer_dir_left]"
+    fi
     if [[ $un_rc -eq 0 && -z "$un_missing" ]]; then
         itf_step pass "purge uninstall completes on both hosts" \
-            "rc=0; the peer leg ran on $c_hostname (see guest-uninstall.log)"
+            "rc=0; the peer leg ran detached on $c_hostname and was followed" \
+            "to its end (see guest-uninstall.log)"
     else
         itf_step fail "purge uninstall completes on both hosts" \
             "rc=$un_rc missing:$un_missing — see guest-uninstall.log"

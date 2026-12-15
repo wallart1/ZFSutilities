@@ -110,9 +110,15 @@ def route_options(
 
 
 def _route_text(route: str, holding: str, pool: str) -> str:
+    """Describe where the copy goes; the pool names keep their case."""
     if route == ROUTE_IN_PLACE:
         return f"In this pool ({pool}), beside the original"
     return f"On holding pool {holding}; the original's space is reused"
+
+
+def _lower_first(text: str) -> str:
+    """Lower-case only the first letter, so names such as pool names keep their case."""
+    return text[:1].lower() + text[1:]
 
 
 def confirm_handoff(app, pool: str, names: list[str], reasons: list[str], options: list):
@@ -183,7 +189,7 @@ def confirm_handoff(app, pool: str, names: list[str], reasons: list[str], option
     else:
         route, holding, _plan = options[0]
         content.pack_start(
-            _wrapped_label(f"The copy is built: {_route_text(route, holding, pool).lower()}."),
+            _wrapped_label(f"The copy is built: {_lower_first(_route_text(route, holding, pool))}."),
             False,
             False,
             0,

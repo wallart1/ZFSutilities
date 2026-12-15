@@ -50,6 +50,19 @@ could not be confirmed. [node-lib.sh](modules.md#node-libsh) describes the
 mechanism and [its messages](../messages/index.md#node-libsh) are listed
 apart.
 
+The installer flows differ on purpose, because stopping them half way is the
+worse outcome:
+
+- **`uninstall-zfsutilities --all-nodes`** starts the peer's uninstall
+  detached and follows its log. An interrupt of the script ends only the
+  following; the peer's run goes on to its end.
+  [Its page](commands.md#uninstall-zfsutilities) describes the run directory,
+  the status file and the copy it ships to a peer with no deployed uninstaller.
+- **`upgrade-zfsutilities`** runs three short steps on a remote host before it
+  deploys (the scan, the baseline manifest, the copy of locally modified
+  files). An interrupt of the upgrade does not stop them, and a cut-off step
+  leaves nothing the next upgrade does not redo.
+
 ## Dashboard iSCSI Issues (two-node GUI)
 
 In two-node mode the Dashboard shows an **iSCSI Issues** box that compares the

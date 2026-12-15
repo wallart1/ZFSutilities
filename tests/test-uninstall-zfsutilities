@@ -135,18 +135,163 @@ systemctl() {
     return 0
 }
 
-# Record ssh invocations.
+# Record ssh invocations. By default nothing runs and ssh returns _ssh_rc.
+# With _ssh_real=1 the stand-in is a peer: the remote command runs on this
+# host through bash (stdin passed on, so a tar stream reaches the real tar),
+# with the peer's /var/tmp mapped to the directory _peer_root, so a run that
+# starts detached, writes its log and status file, and is read back by the
+# real follower is the real thing. The knobs:
+#   _peer_probe_rc  answer to the probe for a deployed copy (1 = none)
+#   _peer_poll_rc   answer to a look at the run (255 = the connection is gone)
+#   _peer_gate      FIFO the run waits on; written once, by the first look
+#                   that shows the run's first line, so the run goes on
+#                   while the follower is between two looks
+#   _peer_stop_on   when set, the first look that shows the run's first
+#                   line ends the follower (pid in _follower_pid) with TERM
 _ssh_calls=()
 _ssh_rc=0
+_ssh_real=0
+_ssh_log=""
+_peer_root=""
+_peer_probe_rc=1
+_peer_poll_rc=0
+_peer_gate=""
+_peer_stop_on=""
+_follower_pid=""
 ssh() {
     _ssh_calls+=("$*")
-    return "$_ssh_rc"
+    (( _ssh_real )) || return "$_ssh_rc"
+    local cmd out rc
+    while [[ "${1:-}" == "-o" ]]; do shift 2; done
+    shift   # root@<peer>
+    cmd="${*//\/var\/tmp\//$_peer_root/}"
+    [[ -n "$_ssh_log" ]] && printf '%s\n' "$cmd" >> "$_ssh_log"
+    case "$cmd" in
+        '[[ -x '*)
+            return "$_peer_probe_rc"
+            ;;
+        's=-; '*)
+            (( _peer_poll_rc == 0 )) || return "$_peer_poll_rc"
+            out=$(bash -c "$cmd")
+            rc=$?
+            printf '%s\n' "$out"
+            if [[ "$out" == *"first line"* ]]; then
+                if [[ -n "$_peer_gate" && ! -e "$_peer_gate.released" ]]; then
+                    : > "$_peer_gate.released"
+                    timeout 10 bash -c 'printf "go\n" > "$0"' "$_peer_gate"
+                fi
+                if [[ -n "$_peer_stop_on" ]]; then
+                    kill -TERM "$_follower_pid"
+                fi
+            fi
+            return "$rc"
+            ;;
+    esac
+    bash -c "$cmd"
 }
 
 _clear_mocks() {
     _systemctl_calls=()
     _ssh_calls=()
+    _ssh_real=0
+    _ssh_log=""
+    _peer_probe_rc=1
+    _peer_poll_rc=0
+    _peer_gate=""
+    _peer_stop_on=""
     unset _systemctl_log
+}
+
+# A peer for the detached-run tests: its /var/tmp is a directory of the
+# test, the follower looks without pausing, and the knobs are loaded.
+_setup_peer_env() {
+    local _varname="$1" _t
+    _setup_uninstall_env _t
+    _clear_mocks
+    _ssh_real=1
+    _peer_root="$_t/peer-root"
+    mkdir -p "$_peer_root"
+    _ssh_log="$_t/ssh-commands.log"
+    : > "$_ssh_log"
+    export ZFSU_UNINSTALL_PEER_POLL=0 ZFSU_UNINSTALL_PEER_WAIT=60
+    load_uninstall_config
+    do_purge="false"
+    do_dry_run="false"
+    do_yes="true"
+    peer_bundle_stage=""
+    clear_test_log_file
+    printf -v "$_varname" '%s' "$_t"
+}
+
+_teardown_peer_env() {
+    _ssh_real=0
+    unset ZFSU_UNINSTALL_PEER_POLL ZFSU_UNINSTALL_PEER_WAIT
+    [[ -n "$peer_bundle_stage" ]] && rm -rf -- "$peer_bundle_stage"
+    peer_bundle_stage=""
+    _teardown_uninstall_env "$1"
+}
+
+# The detached run is a child process of the test. It needs the mocked
+# rootcheck as an exported function, a systemctl that does nothing (the
+# test's own is a shell function the child cannot see; the real one must
+# never be reached from a test), and no session log of its own.
+_saved_path=""
+_saved_log_inherit=""
+_peer_child_sandbox_on() {
+    local stubs="$1/stubs"
+    mkdir -p "$stubs"
+    printf '#!/usr/bin/env bash\nexit 0\n' > "$stubs/systemctl"
+    chmod +x "$stubs/systemctl"
+    _saved_path="$PATH"
+    _saved_log_inherit="${ZFSUTILITIES_LOG_INHERIT-__unset__}"
+    PATH="$stubs:$PATH"
+    export -f rootcheck
+    export ZFSUTILITIES_LOG_INHERIT=Y
+}
+
+_peer_child_sandbox_off() {
+    PATH="$_saved_path"
+    export -nf rootcheck
+    if [[ "$_saved_log_inherit" == "__unset__" ]]; then
+        unset ZFSUTILITIES_LOG_INHERIT
+    else
+        export ZFSUTILITIES_LOG_INHERIT="$_saved_log_inherit"
+    fi
+}
+
+# Directories the peer's runs made under its /var/tmp.
+_peer_run_dirs() {
+    local d
+    for d in "$_peer_root"/zfsu-uninstall-*; do
+        [[ -d "$d" ]] && printf '%s\n' "$d"
+    done
+    return 0
+}
+
+# Make a stand-in for the peer's uninstaller in <dir>: it records its
+# arguments and its parent (the run's wrapper), prints a first line, waits
+# on the FIFO <dir>/gate when <gated> is given, prints a last line and
+# exits with <rc>.
+_make_fake_remote() {
+    local dir="$1" rc="$2" gated="${3:-}"
+    mkdir -p "$dir"
+    printf '%s\n' "$rc" > "$dir/rc"
+    if [[ -n "$gated" ]]; then
+        mkfifo "$dir/gate"
+    fi
+    cat > "$dir/fake-remote" <<'EOF'
+#!/usr/bin/env bash
+dir=$(dirname "$0")
+printf '%s\n' "$*" > "$dir/fake-remote.args"
+echo "$PPID" > "$dir/wrapper.pid"
+echo "fake: first line"
+if [[ -p "$dir/gate" ]]; then
+    read -r _ < "$dir/gate"
+fi
+echo "fake: last line"
+exit "$(cat "$dir/rc")"
+EOF
+    chmod +x "$dir/fake-remote"
 }
 
 # ------------------------------------------------------------------
@@ -793,8 +938,29 @@ EOF
     }
     chown() { true; }
 
+    # The peer has no deployed copy, so a copy of this script is shipped and
+    # runs there (here: from the test's own /var/tmp) with every path of the
+    # sandbox. The follower reads its log and status file back.
+    _ssh_real=1
+    _peer_root="$tmpdir/peer-root"
+    mkdir -p "$_peer_root"
+    _peer_probe_rc=1
+    peer_bundle_stage=""
+    _ssh_log="$tmpdir/ssh-commands.log"
+    : > "$_ssh_log"
+    export ZFSU_UNINSTALL_PEER_POLL=0 ZFSU_UNINSTALL_PEER_WAIT=60
+    # As deployed, the script runs from the version the local uninstall
+    # removes before the peer leg: its files are gone from disk by then.
+    local saved_mydir="$mydir" run_from
+    run_from="$tmpdir/usr/local/lib/zfsutilities/versions/1.0.0"
+    _make_script_tree "$run_from"
+    mydir="$run_from/bin"
+    _peer_child_sandbox_on "$tmpdir"
     main --yes --all-nodes >/dev/null 2>&1
     local rc=$?
+    _peer_child_sandbox_off
+    mydir="$saved_mydir"
+    unset ZFSU_UNINSTALL_PEER_POLL ZFSU_UNINSTALL_PEER_WAIT
     unset -f hostname getent chown 2>/dev/null || true
     unset SUDO_USER HOME ZFSUTILITIES_NODE_CONF
 
@@ -815,13 +981,437 @@ EOF
         failed=1
         echo "    did not invoke uninstall on peer host"
     fi
+    if [[ -n "$(_peer_run_dirs)" ]]; then
+        failed=1
+        echo "    the finished peer run's directory was not removed"
+    fi
+    if [[ -e "$run_from/bin/uninstall-zfsutilities" ]]; then
+        failed=1
+        echo "    the local uninstall did not remove the version the script ran from"
+    fi
+    if ! grep -q 'bundle/bin/uninstall-zfsutilities' "$_ssh_log" 2>/dev/null; then
+        failed=1
+        echo "    the peer did not run a shipped copy"
+    fi
 
-    _teardown_uninstall_env "$tmpdir"
+    _teardown_peer_env "$tmpdir"
 
     if [[ $failed -eq 0 ]]; then
         test_pass
     else
         test_fail "--all-nodes did not run on peer"
+    fi
+}
+
+# Copy the script and its helper files into <dir>/bin and <dir>/lib, the
+# layout of a deployed version.
+_make_script_tree() {
+    local dir="$1" repo
+    repo="$(cd "$(dirname "$UNINSTALL_SCRIPT")/.." && pwd)"
+    mkdir -p "$dir/bin" "$dir/lib"
+    cp "$repo/bin/uninstall-zfsutilities" "$repo/bin/bashinit" "$repo/bin/rootcheck" "$dir/bin/"
+    cp "$repo/lib/paths.sh" "$repo/lib/desktop-launcher-lib.sh" "$dir/lib/"
+    printf '#!/usr/bin/bash\nexit 0\n' > "$dir/bin/switch-version"
+    chmod +x "$dir/bin/switch-version"
+}
+
+# True when a message reached the log or the follower's stderr file <$2>.
+_peer_said() {
+    grep -qF -- "$1" "$2" "$(get_test_log_file)" 2>/dev/null
+}
+
+# Release a run that waits on its gate and wait, bounded, until its wrapper
+# (the run's own parent process) has gone: by then the status file is there.
+_peer_release_and_wait() {
+    local dir="$1"
+    timeout 10 bash -c 'printf "go\n" > "$0"' "$dir/gate"
+    timeout -k 5 45 tail --pid="$(cat "$dir/wrapper.pid")" -f /dev/null >/dev/null 2>&1
+}
+
+test_peer_run_is_detached_and_followed_once() {
+    test_start "peer run: detached, --yes and --purge passed, log shown once, directory removed"
+    local tmpdir errf rc=0 failed=0
+    _setup_peer_env tmpdir
+    errf="$tmpdir/follower.err"
+    _make_fake_remote "$tmpdir/fake" 0 gated
+    _peer_probe_rc=0
+    _peer_gate="$tmpdir/fake/gate"
+    do_purge="true"
+
+    uninstall_run_on_peer compute "$tmpdir/fake/fake-remote" 2> "$errf" || rc=$?
+
+    if (( rc != 0 )); then
+        failed=1
+        echo "    expected rc=0, got $rc"
+    fi
+    if [[ "$(cat "$tmpdir/fake/fake-remote.args" 2>/dev/null)" != "--yes --purge" ]]; then
+        failed=1
+        echo "    the peer's uninstaller got: $(cat "$tmpdir/fake/fake-remote.args" 2>/dev/null)"
+    fi
+    if ! grep -q 'setsid' "$_ssh_log"; then
+        failed=1
+        echo "    the run was not started in a session of its own"
+    fi
+    if [[ "$(grep -c 'fake: first line' "$errf")" != 1 \
+            || "$(grep -c 'fake: last line' "$errf")" != 1 ]]; then
+        failed=1
+        echo "    the run's log lines were not shown exactly once:"
+        sed 's/^/      /' "$errf"
+    fi
+    _peer_said "uninstall runs detached; log /var/tmp/zfsu-uninstall-" "$errf" \
+        || { failed=1; echo "    no message naming the peer's log"; }
+    _peer_said "Peer compute uninstall complete." "$errf" \
+        || { failed=1; echo "    no completion message"; }
+    if [[ -n "$(_peer_run_dirs)" ]]; then
+        failed=1
+        echo "    the finished run's directory was not removed"
+    fi
+
+    _teardown_peer_env "$tmpdir"
+    if (( failed == 0 )); then
+        test_pass
+    else
+        test_fail "the peer run was not detached and followed"
+    fi
+}
+
+test_peer_run_failure_keeps_its_directory() {
+    test_start "peer run: a failed run returns 1, names its log and keeps its directory"
+    local tmpdir errf rc=0 failed=0 rd
+    _setup_peer_env tmpdir
+    errf="$tmpdir/follower.err"
+    _make_fake_remote "$tmpdir/fake" 3
+    _peer_probe_rc=0
+
+    uninstall_run_on_peer compute "$tmpdir/fake/fake-remote" 2> "$errf" || rc=$?
+
+    if (( rc != 1 )); then
+        failed=1
+        echo "    expected rc=1, got $rc"
+    fi
+    _peer_said "Peer compute uninstall failed (rc 3); log /var/tmp/zfsu-uninstall-" "$errf" \
+        || { failed=1; echo "    no failure message naming rc and log"; }
+    rd=$(_peer_run_dirs)
+    if [[ "$(cat "$rd/status" 2>/dev/null)" != "3" || ! -s "$rd/run.log" ]]; then
+        failed=1
+        echo "    the failed run's status file or log is missing"
+    fi
+
+    _teardown_peer_env "$tmpdir"
+    if (( failed == 0 )); then
+        test_pass
+    else
+        test_fail "a failed peer run was not reported"
+    fi
+}
+
+test_peer_run_that_cannot_start_leaves_a_status() {
+    test_start "peer run: a command that cannot start still ends in a status file"
+    local tmpdir errf rc=0 failed=0 rd
+    _setup_peer_env tmpdir
+    errf="$tmpdir/follower.err"
+    _peer_probe_rc=0
+
+    uninstall_run_on_peer compute "$tmpdir/no-such-uninstaller" 2> "$errf" || rc=$?
+
+    if (( rc != 1 )); then
+        failed=1
+        echo "    expected rc=1, got $rc"
+    fi
+    rd=$(_peer_run_dirs)
+    if [[ "$(cat "$rd/status" 2>/dev/null)" != "127" ]]; then
+        failed=1
+        echo "    expected status 127, got: $(cat "$rd/status" 2>/dev/null)"
+    fi
+    _peer_said "uninstall failed (rc 127)" "$errf" \
+        || { failed=1; echo "    the failure was not reported"; }
+
+    _teardown_peer_env "$tmpdir"
+    if (( failed == 0 )); then
+        test_pass
+    else
+        test_fail "a command that cannot start was not reported"
+    fi
+}
+
+test_peer_run_lost_contact_leaves_the_run_going() {
+    test_start "peer run: three lost looks end the follow; the run goes on"
+    local tmpdir errf rc=0 failed=0 rd
+    _setup_peer_env tmpdir
+    errf="$tmpdir/follower.err"
+    _make_fake_remote "$tmpdir/fake" 0 gated
+    _peer_probe_rc=0
+    _peer_poll_rc=255
+
+    uninstall_run_on_peer compute "$tmpdir/fake/fake-remote" 2> "$errf" || rc=$?
+
+    if (( rc != 1 )); then
+        failed=1
+        echo "    expected rc=1, got $rc"
+    fi
+    _peer_said "Lost contact with compute; its uninstall continues" "$errf" \
+        || { failed=1; echo "    no lost-contact message"; }
+    rd=$(_peer_run_dirs)
+    if [[ -e "$rd/status" ]]; then
+        failed=1
+        echo "    the run was not still going"
+    fi
+    _peer_release_and_wait "$tmpdir/fake"
+    if [[ "$(cat "$rd/status" 2>/dev/null)" != "0" ]]; then
+        failed=1
+        echo "    the run did not finish after the follow ended"
+    fi
+
+    _teardown_peer_env "$tmpdir"
+    if (( failed == 0 )); then
+        test_pass
+    else
+        test_fail "a lost connection stopped the peer run"
+    fi
+}
+
+test_peer_run_wait_runs_out_leaves_the_run_going() {
+    test_start "peer run: when the wait runs out the follow ends; the run goes on"
+    local tmpdir errf rc=0 failed=0 rd
+    _setup_peer_env tmpdir
+    errf="$tmpdir/follower.err"
+    _make_fake_remote "$tmpdir/fake" 0 gated
+    _peer_probe_rc=0
+    peer_wait=0
+
+    uninstall_run_on_peer compute "$tmpdir/fake/fake-remote" 2> "$errf" || rc=$?
+
+    if (( rc != 1 )); then
+        failed=1
+        echo "    expected rc=1, got $rc"
+    fi
+    _peer_said "Peer compute uninstall still running; log /var/tmp/zfsu-uninstall-" "$errf" \
+        || { failed=1; echo "    no still-running message"; }
+    rd=$(_peer_run_dirs)
+    _peer_release_and_wait "$tmpdir/fake"
+    if [[ "$(cat "$rd/status" 2>/dev/null)" != "0" ]]; then
+        failed=1
+        echo "    the run did not finish after the follow ended"
+    fi
+
+    _teardown_peer_env "$tmpdir"
+    if (( failed == 0 )); then
+        test_pass
+    else
+        test_fail "running out of wait stopped the peer run"
+    fi
+}
+
+test_peer_run_survives_the_follower_being_stopped() {
+    test_start "peer run: stopping the follower (TERM) leaves the run to finish"
+    local tmpdir rc=0 failed=0 rd bg
+    _setup_peer_env tmpdir
+    _make_fake_remote "$tmpdir/fake" 0 gated
+    _peer_probe_rc=0
+    _peer_stop_on=1
+
+    ( _follower_pid=$BASHPID; uninstall_run_on_peer compute "$tmpdir/fake/fake-remote" ) \
+        >/dev/null 2>&1 &
+    bg=$!
+    wait "$bg" || rc=$?
+
+    if (( rc != 143 )); then
+        failed=1
+        echo "    expected the follower to end by TERM (143), got $rc"
+    fi
+    rd=$(_peer_run_dirs)
+    if [[ -e "$rd/status" ]]; then
+        failed=1
+        echo "    the run had already ended when the follower was stopped"
+    fi
+    _peer_release_and_wait "$tmpdir/fake"
+    if [[ "$(cat "$rd/status" 2>/dev/null)" != "0" ]] \
+            || ! grep -q 'fake: last line' "$rd/run.log"; then
+        failed=1
+        echo "    the run did not finish after the follower was stopped"
+    fi
+
+    _teardown_peer_env "$tmpdir"
+    if (( failed == 0 )); then
+        test_pass
+    else
+        test_fail "stopping the follower stopped the peer run"
+    fi
+}
+
+test_peer_without_deployed_copy_runs_a_shipped_copy() {
+    test_start "peer run: no deployed copy, a shipped copy runs (the old bash -s shape cannot)"
+    local tmpdir errf rc=0 failed=0 out ctl_rc=0
+    _setup_peer_env tmpdir
+    errf="$tmpdir/follower.err"
+    _make_fake_version "$tmpdir/usr/local/lib/zfsutilities" "1.0.0"
+    _peer_probe_rc=1
+
+    # Red control: the old shape sent this script to `bash -s` on stdin. It
+    # stops at its first line, under set -u, before it does anything.
+    out=$(bash -s < "$UNINSTALL_SCRIPT" 2>&1) || ctl_rc=$?
+    if (( ctl_rc == 0 )) || [[ "$out" != *"unbound variable"* ]]; then
+        failed=1
+        echo "    the old shape did not fail as it did: rc=$ctl_rc $out"
+    fi
+
+    _peer_child_sandbox_on "$tmpdir"
+    uninstall_run_on_peer compute /usr/local/lib/zfsutilities/current/bin/uninstall-zfsutilities \
+        2> "$errf" || rc=$?
+    _peer_child_sandbox_off
+
+    if (( rc != 0 )); then
+        failed=1
+        echo "    expected rc=0, got $rc"
+        sed 's/^/      /' "$errf" | tail -8
+    fi
+    if ! grep -q 'tar -xf -' "$_ssh_log" \
+            || ! grep -q '/bundle/bin/uninstall-zfsutilities' "$_ssh_log"; then
+        failed=1
+        echo "    the copy was not shipped and started from the peer's temp directory"
+    fi
+    if [[ -d "$tmpdir/usr/local/lib/zfsutilities" ]]; then
+        failed=1
+        echo "    the shipped copy did not remove the deployed version"
+    fi
+    _peer_said "ZFSutilities uninstall complete" "$errf" \
+        || { failed=1; echo "    the peer's own log was not shown"; }
+
+    _teardown_peer_env "$tmpdir"
+    if (( failed == 0 )); then
+        test_pass
+    else
+        test_fail "a peer without a deployed copy did not run a shipped one"
+    fi
+}
+
+test_ship_bundle_refuses_without_the_files() {
+    test_start "shipping the copy refuses when a file of it is missing, before any ssh"
+    local tmpdir rc=0 failed=0 saved_mydir="$mydir" errf
+    _setup_peer_env tmpdir
+    errf="$tmpdir/ship.err"
+    mkdir -p "$tmpdir/empty"
+    mydir="$tmpdir/empty"
+
+    uninstall_ship_bundle compute /var/tmp/zfsu-uninstall-x/bundle 2> "$errf" || rc=$?
+    mydir="$saved_mydir"
+
+    if (( rc != 1 )); then
+        failed=1
+        echo "    expected rc=1, got $rc"
+    fi
+    _peer_said "cannot copy the uninstaller to the peer" "$errf" \
+        || { failed=1; echo "    no message naming the missing file and the peer"; }
+    if [[ -s "$_ssh_log" ]]; then
+        failed=1
+        echo "    ssh was used: $(cat "$_ssh_log")"
+    fi
+    if compgen -G "${TMPDIR:-/tmp}/zfsu-uninstall-bundle.*" > /dev/null; then
+        failed=1
+        echo "    the staging directory was left behind"
+    fi
+
+    _teardown_peer_env "$tmpdir"
+    if (( failed == 0 )); then
+        test_pass
+    else
+        test_fail "a missing file did not stop the copy"
+    fi
+}
+
+test_peer_commands_run_under_a_posix_shell() {
+    test_start "peer commands: quoting round-trips; start and look run under sh"
+    local tmpdir failed=0 out dir start_cmd q sq_out
+    _setup_peer_env tmpdir
+    dir="$tmpdir/peer-root/zfsu-uninstall-posix"
+
+    # Quoting: a word with quotes, spaces and a dollar sign comes back whole.
+    q="it's a \$x \"y\""
+    sq_out=$(sh -c "printf '%s' $(_uninstall_sq "$q")")
+    if [[ "$sq_out" != "$q" ]]; then
+        failed=1
+        echo "    quoting changed the word: [$sq_out]"
+    fi
+
+    # Look: the first line is the status and the size, the rest the new bytes.
+    mkdir -p "$dir"
+    printf 'abcdef' > "$dir/run.log"
+    out=$(sh -c "$(_uninstall_poll_cmd "$dir" 2)")
+    if [[ "$out" != "- 6"$'\n'"cdef" ]]; then
+        failed=1
+        echo "    look without a status: [$out]"
+    fi
+    printf '0\n' > "$dir/status"
+    out=$(sh -c "$(_uninstall_poll_cmd "$dir" 6)")
+    if [[ "$out" != "0 6" ]]; then
+        failed=1
+        echo "    look at a finished run with nothing new: [$out]"
+    fi
+    rm -f "$dir/status" "$dir/run.log"
+
+    # Start: runs from a POSIX shell, returns at once, ends in a status file.
+    _make_fake_remote "$tmpdir/fake" 0 gated
+    start_cmd=$(_uninstall_start_cmd "$dir" "$tmpdir/fake/fake-remote" --yes)
+    sh -c "$start_cmd" || { failed=1; echo "    the start command failed under sh"; }
+    _peer_release_and_wait "$tmpdir/fake"
+    if [[ "$(cat "$dir/status" 2>/dev/null)" != "0" ]]; then
+        failed=1
+        echo "    no status file after the run: $(ls "$dir")"
+    fi
+
+    _teardown_peer_env "$tmpdir"
+    if (( failed == 0 )); then
+        test_pass
+    else
+        test_fail "the peer commands are not plain POSIX shell"
+    fi
+}
+
+test_dry_run_all_nodes_touches_no_peer() {
+    test_start "--dry-run --all-nodes names the peer command and makes no ssh call"
+    local tmpdir errf rc=0 failed=0 want
+    _setup_peer_env tmpdir
+    errf="$tmpdir/main.err"
+    cat > "$tmpdir/etc/zfsutilities-node.conf" <<'EOF'
+NODE_MODE="two-node"
+STORAGE_HOST="storage"
+COMPUTE_HOST="compute"
+EOF
+    export ZFSUTILITIES_NODE_CONF="$tmpdir/etc/zfsutilities-node.conf"
+    hostname() {
+        if [[ "$1" == "-s" ]]; then
+            echo "storage"
+        else
+            command hostname "$@"
+        fi
+    }
+
+    main --yes --all-nodes --dry-run > /dev/null 2> "$errf" || rc=$?
+    unset -f hostname 2>/dev/null || true
+    unset ZFSUTILITIES_NODE_CONF
+
+    if (( rc != 0 )); then
+        failed=1
+        echo "    expected rc=0, got $rc"
+    fi
+    if (( ${#_ssh_calls[@]} != 0 )) || [[ -s "$_ssh_log" ]]; then
+        failed=1
+        echo "    ssh was used in a dry run: ${_ssh_calls[*]}"
+    fi
+    want="[DRY-RUN] ssh root@compute"
+    want+=" /usr/local/lib/zfsutilities/current/bin/uninstall-zfsutilities --yes --dry-run"
+    _peer_said "$want" "$errf" \
+        || { failed=1; echo "    the peer command was not named"; }
+    if [[ -n "$(_peer_run_dirs)" ]]; then
+        failed=1
+        echo "    a dry run made a peer run directory"
+    fi
+
+    _teardown_peer_env "$tmpdir"
+    if (( failed == 0 )); then
+        test_pass
+    else
+        test_fail "a dry run reached the peer"
     fi
 }
 
@@ -967,6 +1557,16 @@ test_interactive_dialog_real_read_piped_stdin
 test_missing_bashinit_fallback
 test_restartability_partial_uninstall
 test_all_nodes_ssh
+test_peer_run_is_detached_and_followed_once
+test_peer_run_failure_keeps_its_directory
+test_peer_run_that_cannot_start_leaves_a_status
+test_peer_run_lost_contact_leaves_the_run_going
+test_peer_run_wait_runs_out_leaves_the_run_going
+test_peer_run_survives_the_follower_being_stopped
+test_peer_without_deployed_copy_runs_a_shipped_copy
+test_ship_bundle_refuses_without_the_files
+test_peer_commands_run_under_a_posix_shell
+test_dry_run_all_nodes_touches_no_peer
 test_missing_desktop_lib_tolerated
 test_config_load_survives_unset_legacy_vars
 
